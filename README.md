@@ -4,18 +4,16 @@
 
 **Turnkey deployment for 594B `Inkling-2-Small` on `2x RTX PRO 6000 Blackwell (sm_120)` and `2x NVIDIA DGX Spark GB10 (sm_121)` — unified `0001–0099` patch stack**
 
-[2x RTX PRO 6000 Quick Start](#quick-start-2x-rtx-pro-6000-blackwell-sm_120) | [2x DGX Spark Quick Start](#quick-start-2x-nvidia-dgx-spark-gb10-sm_121) | [Unified Patch Stack](#unified-patch-stack-00010099) | [Verify Endpoint](#verify-your-deployment) | [R&D Lab & 194 Receipts](https://github.com/ZReich/local-ai-lab)
+[2x RTX PRO 6000 Quick Start](#quick-start-2x-rtx-pro-6000-blackwell-sm_120) | [2x DGX Spark Quick Start](#quick-start-2x-nvidia-dgx-spark-gb10-sm_121) | [Unified Patch Stack](#unified-patch-stack-00010099) | [Verify Endpoint](#verify-your-deployment) | [Attribution](#attribution--license)
 
 </div>
 
 ---
 
-This is the **slim, turnkey deployment repository** for running the 594-billion-parameter **`Inkling-2-Small`** MoE model at full local speed on **both** NVIDIA Blackwell desktop platforms:
+Turnkey deployment repository for running the 594-billion-parameter **`Inkling-2-Small`** MoE model at full local speed on **both** NVIDIA Blackwell desktop platforms:
 
-1. **`2x NVIDIA RTX PRO 6000 Blackwell Max-Q (sm_120)`** — `192 GiB` GDDR7, strictly locked at `300 W/card`, `2.15 bpw` sensitivity-weighted EXL3, **`1M` context**, **`368.8 tok/s` agentic `GEO_ALL`**, **`372.5 tok/s` `diff_patch_zig`**, **`525–565 tok/s` JSON tool calls**, **`9,335 tok/s` 16k prefill**.
-2. **`2x NVIDIA DGX Spark GB10 (sm_121)`** — `256 GB` unified LPDDR5X over `200 GbE` RoCE v2, `2.55 bpw` EXL3, **`512K` context (`2.0x` stock)**, **`105.2 tok/s` peak `C3`**, **`109.4 tok/s` `GEO_JSON`**, **`2,673 tok/s` 16k prefill**, sub-60s `135k` Needle PASS.
-
-> **Looking for the full R&D notebook, all 194 indexed experiment receipts, raw A-B-B-A logs, and honest kill-tests?** Everything research-related lives in **[ZReich/local-ai-lab](https://github.com/ZReich/local-ai-lab)** and the live interactive dashboard at **[zreich.github.io/local-ai-lab](https://zreich.github.io/local-ai-lab/)**. This repo stays strictly focused on building, quantizing, launching, and verifying `Inkling-2-Small`.
+1. **`2x NVIDIA RTX PRO 6000 Blackwell Max-Q (sm_120)`** — `192 GiB` GDDR7, locked at `300 W/card`, `2.15 bpw` sensitivity-weighted EXL3, **`1M` context**, **`370.5–375.6 tok/s` agentic `GEO_ALL`**, **`384.2 tok/s` `GEO_JSON`** (`525–565` single-stream), **`346.1 tok/s` `diff_patch`** (`372.5` Zig), **`422.5 tok/s` `C3`**, **`9,758 tok/s` PF16k / `9,792 tok/s` PF32k**.
+2. **`2x NVIDIA DGX Spark GB10 (sm_121)`** — `256 GB` unified LPDDR5X over `200 GbE` RoCE v2, `2.55 bpw` EXL3, **`512K` context (`2.0x` stock)**, **`113.2 tok/s` `GEO_JSON` (`+57.2%` vs stock)**, **`113.0 tok/s` `diff_patch_zig` (`+57.8%`)**, **`110.1 tok/s` `GEO_ALL`**, **`105.2 pk` `C3`**, **`2,929 tok/s` PF16k (`+25.7%`) / `2,923.9 tok/s` PF32k**, `135k` Needle PASS in `52.63s`.
 
 ---
 
@@ -23,15 +21,15 @@ This is the **slim, turnkey deployment repository** for running the 594-billion-
 
 ![594B Inkling-2-Small Speed Climb on 2x RTX PRO 6000 and 2x DGX Spark](assets/hero_blackwell_speed.svg)
 
-| Benchmark | 2x DGX Spark (`spark-r9`, **`512K`**) | 2x PRO 6000 Baseline | 2x RTX PRO 6000 (`0001–0098`, **`1M`**) | Quality / Exactness |
+| Benchmark | 2x DGX Spark (`spark-r11`, **`512K`**) | 2x PRO 6000 Baseline | 2x RTX PRO 6000 (`0001–0098`, **`1M`**) | Quality / Exactness |
 | :--- | :---: | :---: | :---: | :--- |
-| **1x JSON Tool Calls (`P0094`)** | **`109.4 tok/s`** *(+51.9% vs Mia 72.0)* | `~360 tok/s` | **`525–565 tok/s`** *(+51.4%)* | **100% Bit-Exact** (`9/9` & `8/8` SHA) |
-| **3x Code Batch (`P0091+95+99`)** | **`100.6 avg / 105.2 pk`** *(+58.9% pk)* | `283.1 tok/s` | **`414.6 tok/s`** *(eval 3x `342.0` on P0097)* | `Math 90%` · `Code 100%` |
-| **`diff_patch` Zig / Avg (`P0098`)** | Queued behind R10 | `227.9 / 225.8` | **`372.5 Zig / 338.0 avg`** *(+63.5% / +49.7%)* | **100% Lossless** (target-verified) |
-| **8-Task Agentic `GEO_ALL` (`P0098`)** | **`97.0 tok/s`** | `295.0 / 336.3` | **`368.8 tok/s`** *(GEO_RAW `360.0`, +21.4%)* | `Hard-20 17/20` · `0` CUDA changes |
-| **Decode Geomean (`DEC_GEO`)** | **`71.15 avg / 72.7 pk`** *(+45.8%)* | `204.1 tok/s` | **`267.1 tok/s`** *(+30.9%)* | `300.00 W/GPU` locked on PRO 6000 |
-| **16k / 32k Prompt Prefill (`P0096-v2`)** | **`2,673 pk` / `2,663 pk`** *(+14.7% pk)* | `5,530 tok/s` | **`9,335` PF16k · `9,213–9,724` PF32k** | `0%` skip on all 9 Global/AttnRes anchors |
-| **Long-Context Needles** | **`78.5k` & `135k` PASS (`57.83s`)** | `1M` INT4 KV | **`135k` / `170k` / `205k` PASS** | `-4.48 GiB` VRAM freed (`P0095-v2`) |
+| **JSON Tool Calls (`P0094`)** | **`113.2 tok/s`** *(+57.2% vs stock 72.0)* | `~360 tok/s` | **`384.2 GEO_JSON` / `525–565` 1x** | **100% Bit-Exact** (identical SHA) |
+| **3x Code Batch (`P0091+95+99`)** | **`100.6 avg / 105.2 pk`** *(+58.9% pk)* | `283.1 tok/s` | **`414.6–422.5 tok/s`** *(eval 3x `342.0`)* | `Math 90%` · `Code 100%` |
+| **`diff_patch` Zig / Avg (`P0098`)** | **`113.0 Zig / 102.9 avg`** *(+57.8% / +49.8%)* | `227.9 / 225.8` | **`372.5 Zig / 346.1 avg`** *(+63.5% / +49.7%)* | **100% Lossless** (target-verified) |
+| **8-Task Agentic `GEO_ALL` (`P0098`)** | **`110.1 tok/s`** *(+10.96%)* | `295.0 / 336.3` | **`370.5–375.6 tok/s`** *(GEO_RAW `360.0`)* | `Hard-20 17/20` · `0` CUDA changes |
+| **Decode Geomean (`DEC_GEO`)** | **`71.15 avg / 72.7 pk`** *(+45.8%)* | `204.1 tok/s` | **`256.7–267.1 tok/s`** *(+30.9%)* | `300.00 W/GPU` locked on PRO 6000 |
+| **16k / 32k Prompt Prefill (`P0096-v2`)** | **`2,929` PF16k / `2,923.9` PF32k** *(+25.7%)* | `5,530 tok/s` | **`9,758` PF16k · `9,760–9,792` PF32k** | `0%` skip on all 9 Global/AttnRes anchors |
+| **Long-Context Needles** | **`78.5k` (`28.7s`) & `135k` (`52.6s`) PASS** | `1M` INT4 KV | **`135k` / `170k` / `205k` PASS** | `-4.48 GiB` VRAM freed (`P0095-v2`) |
 
 ---
 
@@ -152,4 +150,3 @@ LICENSE                Apache-2.0
 Licensed under **Apache-2.0** ([`LICENSE`](LICENSE)). Built standing on the shoulders of:
 - **[`ashhart/TensorFold`](https://github.com/ashhart/TensorFold)** (and `ajensenwaud/TensorFold` @ `29b5f9385`)
 - **[`MiaAI-Lab/Inkling-2-Small-DGX-Sparks`](https://github.com/MiaAI-Lab/Inkling-2-Small-DGX-Sparks)** (base patches `0001–0085` and `dgx-sparks/` cluster scripts)
-- **[`ZReich/local-ai-lab`](https://github.com/ZReich/local-ai-lab)** — full open R&D lab with all 194 experiment receipts, raw logs, and honest kill-tests

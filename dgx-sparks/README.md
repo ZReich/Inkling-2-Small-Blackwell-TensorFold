@@ -1,21 +1,21 @@
 # Inkling-2-Small on 2x NVIDIA DGX Spark GB10 (`sm_121`, 200G RoCE)
 
-Turnkey deployment guide for running **594B `Inkling-2-Small` (`2.55 bpw` EXL3)** across **2x NVIDIA DGX Spark GB10 (`sm_121a`, 256 GB unified LPDDR5X, 200 GbE RoCE v2)** using our unified **`0001–0099`** TensorFold patch stack (`spark-r9` live champion).
+Turnkey deployment guide for running **594B `Inkling-2-Small` (`2.55 bpw` EXL3)** across **2x NVIDIA DGX Spark GB10 (`sm_121a`, 256 GB unified LPDDR5X, 200 GbE RoCE v2)** using our unified TensorFold patch stack (`spark-r11` live champion).
 
-## Verified Live Scorecard (`spark-r9` vs Stock MiaAI-Lab Baseline)
+## Verified Live Scorecard (`spark-r11` vs Stock Baseline)
 
 Measured on the exact same `2x DGX Spark GB10` cluster (`2.55 bpw` EXL3 `shared_gu_in`):
 
-| Metric | Stock MiaAI-Lab (`262K` ctx) | Live `spark-r9` (**`512K` ctx**) | Gain |
+| Metric | Stock Baseline (`262K` ctx) | Live `spark-r11` (**`512K` ctx**) | Gain |
 | :--- | :---: | :---: | :---: |
 | **Context Window** | `262K` (`int4` KV) | **`512K` (`2.25b` Anchor2 KV)** | **`2.0x`** (`7.6 / 13 GiB` free RAM) |
-| **1x JSON Tool Calls (`GEO_JSON`)** | `72.0 tok/s` | **`109.4 tok/s`** *(7/8 exact SHA)* | **`+51.9%`** |
+| **JSON Tool Calls (`GEO_JSON`)** | `72.0 tok/s` | **`113.2 tok/s`** | **`+57.2%`** |
+| **`diff_patch` Zig / Avg (`P0098`)** | `68.7 tok/s` | **`113.0 Zig / 102.9 avg tok/s`** *(exact SHA)* | **`+57.8%` / `+49.8%`** |
+| **8-Task Agentic `GEO_ALL`** | `97.0 tok/s` (r9) | **`110.1 tok/s`** | **`+10.96%`** |
 | **3x Code Batch (`C3`)** | `66.2 tok/s` | **`100.6 avg / 105.2 peak tok/s`** | **`+58.9% peak`** |
-| **2x Code Batch (`C2`)** | `45.5 tok/s` | **`88.0–94.2 tok/s`** | **`+93%..+107%`** |
-| **1x Code Stream (`C1`)** | `62.0 tok/s` | **`77.8 tok/s`** | **`+25.5%`** |
 | **Decode Geomean (`DEC_GEO`)** | `49.9 tok/s` | **`71.15 avg / 72.7 peak tok/s`** | **`+45.8%`** |
-| **16k / 32k / 64k Prefill** | `2,330` / — / `2,357` | **`2,673 pk` / `2,663 pk` / `2,610 pk`** | **`+10.7%..+14.7%`** |
-| **Quality & Needles** | Baseline | **`Math 90% (9/10)` · `Code 100% (5/5)`** | **`78.5k` & `135k` PASS (`57.8s`)** |
+| **16k / 32k / 64k Prefill** | `2,330` / — / `2,357` | **`2,929` / `2,923.9` / `2,827.2 tok/s`** | **`+25.7%` PF16k** |
+| **Quality & Needles** | Baseline | **`Math 90% (9/10)` · `Code 100% (5/5)`** | **`78.5k` (`28.7s`) & `135k` (`52.6s`) PASS** |
 
 ## Active Spark Patch Stack (`0001–0085` + Blackwell Speed-Climb)
 
@@ -61,4 +61,4 @@ export TF_INKLING2_DSPARK_GRANT=1
 > python scripts/verify_endpoint.py --base-url http://127.0.0.1:8000/v1 --concurrency 1,2,3
 > ```
 
-For full experiment receipts, raw A-B-B-A logs, and honest kill-tests (including what did *not* help on Sparks), see **[ZReich/local-ai-lab](https://github.com/ZReich/local-ai-lab)**.
+*(Note: the coalesced 200G RoCE prefill compression patch used in `spark-r10`/`r11` will be bundled in the next patch sync once final long-context validation completes.)*

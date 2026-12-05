@@ -99,5 +99,5 @@
   <rect x="186" y="461" width="278.0" height="9" rx="4" fill="url(#emeraldGrad)"/>
   <text x="472.0" y="469" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.8" font-weight="700" fill="#2dd49a">267.1</text>
   <text x="814" y="461" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12" font-weight="700" fill="#cbd5e1">+31% vs base</text>
-  <text x="32" y="494" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11" fill="#6c778b">github.com/ZReich/local-ai-lab · Patches 0091 (EXP-030) + 0094 (EXP-031, 9/9 SHA256 exact) + 0095-v2 (2.25b KV, PF32k 8,660) live on both rigs</text>
+  <text x="32" y="494" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11" fill="#6c778b">github.com/ZReich/Inkling-2-Small-Blackwell-TensorFold · Unified Patches 0001–0099 live on 2x RTX PRO 6000 (1M KV) &amp; 2x DGX Spark (512K KV)</text>
 </svg>
