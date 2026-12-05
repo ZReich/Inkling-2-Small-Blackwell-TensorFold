@@ -51,7 +51,11 @@ if [[ $REBUILD -eq 1 || "$built_hash" != "$PATCHES_HASH" ]]; then
   ctx=$(mktemp -d "$STATE_DIR/build.XXXXXX")
   trap 'rm -rf -- "$ctx"' EXIT
   mkdir -p "$ctx/patches"
-  compgen -G 'patches/*.patch' >/dev/null && cp -- patches/*.patch "$ctx/patches/"
+  if compgen -G '../patches/*.patch' >/dev/null; then
+    cp -- ../patches/*.patch "$ctx/patches/"
+  elif compgen -G 'patches/*.patch' >/dev/null; then
+    cp -- patches/*.patch "$ctx/patches/"
+  fi
   nocache=(); [[ $REBUILD -eq 1 ]] && nocache=(--no-cache)
   # shellcheck disable=SC2086
   docker build ${DOCKER_BUILD_ARGS:-} "${nocache[@]}" -t "$IMAGE" --build-arg BASE_IMAGE="$BASE_IMAGE" \

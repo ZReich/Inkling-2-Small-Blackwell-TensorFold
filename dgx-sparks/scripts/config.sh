@@ -114,7 +114,11 @@ TF_TAG="tp4-${TF_REF:0:7}"
 IMAGE="${IMAGE:-tensorfold-inkling2-small:${TF_TAG}}"
 image_hash() {
   ( cd "$(dirname "${BASH_SOURCE[0]}")/.." || exit 1
-    cat patches/*.patch 2>/dev/null
+    if compgen -G '../patches/*.patch' >/dev/null; then
+      cat ../patches/*.patch 2>/dev/null
+    else
+      cat patches/*.patch 2>/dev/null
+    fi
     sed -n "/<<'DOCKERFILE'/,/^DOCKERFILE\$/p" scripts/prepare.sh
     echo "$TF_REPO $TF_REF zig-$ZIG_VERSION $ZIG_SHA256 $BASE_IMAGE xgrammar-$XGRAMMAR_TAG-$XGRAMMAR_REF"
   ) | sha256sum | cut -c1-12
@@ -124,10 +128,10 @@ CONTAINER_NAME="${CONTAINER_NAME:-inkling2-small-tf}"
 SERVED_NAME="${SERVED_NAME:-$MODEL_LABEL}"
 HOST="${HOST:-0.0.0.0}"
 PORT="${PORT:-8000}"
-CONTEXT="${CONTEXT:-524288}"
-# Default streams: 4 concurrent streams sharing a 1M-token paged global int4 KV pool (patch 0065).
+CONTEXT="${CONTEXT:-1048576}"
+# Default streams: 4 concurrent streams sharing a 1M-token paged global KV pool (patch 0065 + 0095-v2 Anchor2).
 PARALLEL="${PARALLEL:-4}"
-# Attention cache format: int4 (patch 0009: H-rotated int4 codes, an fp16 scale per 32 dims), fp8 (patch 0002) or bf16.
+# Attention cache format: int4 (patch 0009; upgraded to 2.25b Anchor2 when TF_INKLING2_KV_ANCHOR2=1), fp8 or bf16.
 KV_DTYPE="${KV_DTYPE:-int4}"
 # Total pooled global KV tokens shared across all concurrent streams (1024-token pages, patch 0065; 0 = legacy per-slot).
 export TF_INKLING2_GLOBAL_POOL_TOKENS="${TF_INKLING2_GLOBAL_POOL_TOKENS:-1048576}"
@@ -169,13 +173,31 @@ REASONING_EFFORT="${REASONING_EFFORT:-}"
 TEMPERATURE="${TEMPERATURE:-1.0}"
 TOP_P="${TOP_P:-1.0}"
 TOP_K="${TOP_K:-0}"
-# Memory the engine leaves free on each rank: 9 GiB at TP=4; 6 GiB at TP=2, where ~97 GiB of weights leave less room
-# (spark1 idles at ~115 GiB MemAvailable; TP=2's estimate at 262K x 2 streams is 109 GiB with int4 KV and 8-bit
-# dense/head, 113 with them off, see mem_need_gib; at CONTEXT=1048576 TP=2 fits one stream, PARALLEL=1).
+# Memory the engine leaves free on each rank: 9 GiB at TP=4; 4 GiB at TP=2 (verified 1M context with Anchor2 KV
+# leaves ~5.0 GiB min MemAvailable on rank 0 during 981K needle and ~10.5 GiB on rank 1).
 if [[ "$TP" == 2 ]]; then
-  export TENSORFOLD_MEMORY_RESERVE_GIB="${TENSORFOLD_MEMORY_RESERVE_GIB:-6}"
+  export TENSORFOLD_MEMORY_RESERVE_GIB="${TENSORFOLD_MEMORY_RESERVE_GIB:-4}"
 else
   export TENSORFOLD_MEMORY_RESERVE_GIB="${TENSORFOLD_MEMORY_RESERVE_GIB:-9}"
+fi
+# Verified spark-r11 1M TP=2 speed-climb defaults (Patches 0091..0100; override any flag to 0 for strict bit-exact):
+if [[ "$TP" == 2 ]]; then
+  export TF_INKLING2_KV_ANCHOR2="${TF_INKLING2_KV_ANCHOR2:-1}"
+  export TF_INKLING2_FREE_RIDE="${TF_INKLING2_FREE_RIDE:-1}"
+  export TF_INKLING2_FREE_RIDE_KMIN="${TF_INKLING2_FREE_RIDE_KMIN:-2}"
+  export TF_INKLING2_FREE_RIDE_PCORE="${TF_INKLING2_FREE_RIDE_PCORE:-75}"
+  export TF_INKLING2_FREE_RIDE_RENORM="${TF_INKLING2_FREE_RIDE_RENORM:-0}"
+  export TF_INKLING2_MXFP8_CACHE="${TF_INKLING2_MXFP8_CACHE:-1}"
+  export TF_INKLING2_COPY_DRAFTS="${TF_INKLING2_COPY_DRAFTS:-1}"
+  export TF_INKLING2_JSON_COPY="${TF_INKLING2_JSON_COPY:-1}"
+  export TF_INKLING2_DIFF_MIRROR="${TF_INKLING2_DIFF_MIRROR:-1}"
+  export TF_INKLING2_PREFILL_MOE_SKIP_TIERA="${TF_INKLING2_PREFILL_MOE_SKIP_TIERA:-2}"
+  export TF_INKLING2_EXL3_DEC_DOWN_NK="${TF_INKLING2_EXL3_DEC_DOWN_NK:-1}"
+  export TF_INKLING2_ROCE_COMP="${TF_INKLING2_ROCE_COMP:-2}"
+  export TF_INKLING2_L2_STAGE="${TF_INKLING2_L2_STAGE:-1}"
+  export TF_INKLING2_L2_PREFETCH="${TF_INKLING2_L2_PREFETCH:-1}"
+  export TF_INKLING2_EXL3_DEC_SWAP="${TF_INKLING2_EXL3_DEC_SWAP:-1}"
+  export TF_INKLING2_DSPARK_GRANT="${TF_INKLING2_DSPARK_GRANT:-1}"
 fi
 # Opt-in lossy kernels (patches 0005, 0012), exported so start.sh passes the same value to every rank:
 #   TF_INKLING2_DENSE_FP8=1   (0012) q, k, v, r, gate and o load as 8-bit weights (int8 codes, an fp32 scale a
@@ -227,7 +249,13 @@ GLOBAL_KV_HEADS=8
 kv_bytes_per_token() {
   local heads=$(( GLOBAL_KV_HEADS / TP ))
   case "$KV_DTYPE" in
-    int4) echo $(( heads * 8 * 144 )) ;;
+    int4)
+      if [[ "${TF_INKLING2_KV_ANCHOR2:-0}" == 1 ]]; then
+        echo $(( heads * 8 * 76 ))
+      else
+        echo $(( heads * 8 * 144 ))
+      fi
+      ;;
     fp8)  echo $(( heads * 8 * 264 )) ;;
     *)    echo $(( heads * 8 * 512 )) ;;
   esac

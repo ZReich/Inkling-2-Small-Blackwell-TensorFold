@@ -1,0 +1,535 @@
+From 700958dc4e39f109cebb094321f6cd0764c49f3c Mon Sep 17 00:00:00 2001
+From: Zach Reichert <ZReich@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 02:23:43 +0000
+Subject: [PATCH] 0099: inkling2: EXP-139 LAPR-AR coalesced FP8 and WHT32-INT4
+ RoCE prefill all-reduce (TF_INKLING2_ROCE_COMP)
+
+---
+ zig/kernels/cuda/roce_gather.cu       | 300 +++++++++++++++++++++++++-
+ zig/src/cuda/roce.zig                 |  30 ++-
+ zig/src/cuda/tp_group.zig             |  10 +
+ zig/src/families/inkling2/engine.zig  |   1 +
+ zig/src/families/inkling2/forward.zig |  21 +-
+ zig/src/families/inkling2/ops.zig     |   4 +-
+ zig/src/platform/environment.zig      |   1 +
+ 7 files changed, 360 insertions(+), 7 deletions(-)
+
+diff --git a/zig/kernels/cuda/roce_gather.cu b/zig/kernels/cuda/roce_gather.cu
+index bf7e948..332da67 100644
+--- a/zig/kernels/cuda/roce_gather.cu
++++ b/zig/kernels/cuda/roce_gather.cu
+@@ -2,13 +2,14 @@
+ 
+ #include <stdint.h>
+ #include <cuda_bf16.h>
++#include <cuda_fp8.h>
+ 
+ namespace {
+ 
+ constexpr int C_SEQ = 0, C_NBYTES = 1, C_ERROR = 3, C_HCA = 4, C_PEER = 5;  // ctrl words (C_NBYTES + slot)
+ constexpr int FLAG_STRIDE = 128;
+ // counters (device memory, u32): epoch, poison, then stage and tail arrivals for each grid size class
+-constexpr int K_EPOCH = 0, K_POISON = 1, K_CLASSES = 4;
++constexpr int K_EPOCH = 0, K_POISON = 1, K_CLASSES = 7;
+ 
+ __device__ __forceinline__ uint32_t ld_relaxed_gpu(const uint32_t* p) {
+     uint32_t v;
+@@ -25,6 +26,11 @@ __device__ __forceinline__ uint32_t ld_acquire_sys(const uint32_t* p) {
+     asm volatile("ld.acquire.sys.global.u32 %0, [%1];" : "=r"(v) : "l"(p) : "memory");
+     return v;
+ }
++__device__ __forceinline__ uint16_t ld_relaxed_sys_u16(const uint16_t* p) {
++    uint16_t v;
++    asm volatile("ld.relaxed.sys.global.u16 %0, [%1];" : "=h"(v) : "l"(p) : "memory");
++    return v;
++}
+ __device__ __forceinline__ uint4 ld_relaxed_sys4(const uint4* p) {
+     uint4 v;
+     asm volatile("ld.relaxed.sys.global.v4.u32 {%0, %1, %2, %3}, [%4];"
+@@ -274,3 +280,295 @@ extern "C" __global__ void __launch_bounds__(512) roce_allreduce_f32_to_bf16(
+         if (ld_relaxed_sys(ctrl + C_ERROR) == 0u) st_release_gpu(counters + K_EPOCH, seq);
+     }
+ }
++
++// Coalesced 2-rank FP8-E4M3 RoCE all-reduce (128-block CTA tiles, 1.88x wire cut, bit-identical across ranks).
++extern "C" __global__ void __launch_bounds__(512) roce_allreduce_fp8_bf16(
++    const uint4* __restrict__ in, uint4* __restrict__ out, int packs, int rank, char* recv, char* flags, char* send,
++    uint32_t* ctrl, long long slot_bytes, uint32_t* counters, int klass, uint32_t spin_limit, int n_hca, int world) {
++    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
++    const int peers = world - 1;
++    uint32_t* stage = counters + 2 + klass;
++    uint32_t* tail = counters + 2 + K_CLASSES + klass;
++    if (ld_relaxed_gpu(counters + K_POISON) != 0u) return;
++    const uint32_t seq = ld_relaxed_gpu(counters + K_EPOCH) + 1u;
++    const uint32_t slot = seq & 1u;
++    const int nb = packs >> 2;
++    const int ntiles = (nb + 127) >> 7;
++    const size_t soff = (size_t)nb * 32u;
++    const uint32_t wire_bytes = (uint32_t)(((size_t)nb * 34u + 15u) & ~15u);
++
++    char* mine_base = send + (long long)slot * slot_bytes;
++    uint4* mq = reinterpret_cast<uint4*>(mine_base);
++    uint16_t* ms = reinterpret_cast<uint16_t*>(mine_base + soff);
++    const __nv_bfloat16* xi = reinterpret_cast<const __nv_bfloat16*>(in);
++    __shared__ uint4 sh_q0[256], sh_q1[256];
++    __shared__ uint16_t sh_s0[128], sh_s1[128];
++
++    for (int tile = blockIdx.x; tile < ntiles; tile += gridDim.x) {
++        const int b0_tile = tile * 128;
++#pragma unroll
++        for (int s = 0; s < 8; ++s) {
++            const int bi = s * 16 + warp;
++            const int b = b0_tile + bi;
++            if (b < nb) {
++                float v = __bfloat162float(xi[(size_t)b * 32 + lane]);
++                float amax = fabsf(v);
++#pragma unroll
++                for (int off = 16; off >= 1; off >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, off));
++                __nv_bfloat16 sc_bf = __float2bfloat16(amax * (1.0f / 448.0f));
++                float sc = __bfloat162float(sc_bf);
++                float inv = (sc > 0.f) ? (1.0f / sc) : 0.f;
++                uint32_t q = (uint32_t)__nv_cvt_float_to_fp8(v * inv, __NV_SATFINITE, __NV_E4M3) & 0xFFu;
++                uint32_t w = q | (__shfl_down_sync(0xffffffffu, q, 1) << 8)
++                               | (__shfl_down_sync(0xffffffffu, q, 2) << 16)
++                               | (__shfl_down_sync(0xffffffffu, q, 3) << 24);
++                uint4 p0 = make_uint4(__shfl_sync(0xffffffffu, w, 0), __shfl_sync(0xffffffffu, w, 4),
++                                      __shfl_sync(0xffffffffu, w, 8), __shfl_sync(0xffffffffu, w, 12));
++                uint4 p1 = make_uint4(__shfl_sync(0xffffffffu, w, 16), __shfl_sync(0xffffffffu, w, 20),
++                                      __shfl_sync(0xffffffffu, w, 24), __shfl_sync(0xffffffffu, w, 28));
++                if (lane == 0) {
++                    sh_q0[2 * bi] = p0;
++                    sh_q0[2 * bi + 1] = p1;
++                    sh_s0[bi] = __bfloat16_as_ushort(sc_bf);
++                }
++            }
++        }
++        __syncthreads();
++        if (tid < 256 && (b0_tile + (tid >> 1)) < nb) mq[(size_t)b0_tile * 2 + tid] = sh_q0[tid];
++        if ((b0_tile + 127) < nb) {
++            if (tid >= 256 && tid < 272) {
++                const int j = tid - 256;
++                reinterpret_cast<uint4*>(ms)[(size_t)tile * 16 + j] = reinterpret_cast<const uint4*>(sh_s0)[j];
++            }
++        } else if (tid < 128 && (b0_tile + tid) < nb) {
++            ms[b0_tile + tid] = sh_s0[tid];
++        }
++        __syncthreads();
++    }
++    if (tid == 0) {
++        fence_sys();
++        if ((arrive(stage) + 1u) % gridDim.x == 0u) {
++            st_relaxed_sys(ctrl + C_NBYTES + slot, wire_bytes);
++            fence_sys();
++            st_relaxed_sys(ctrl + C_SEQ, seq);
++        }
++    }
++    if (tid < peers * n_hca) {
++        const int p = tid / n_hca, h = tid - p * n_hca;
++        const uint32_t* flag = reinterpret_cast<const uint32_t*>(flags + (((long long)slot * peers + p) * n_hca + h) * FLAG_STRIDE);
++        uint32_t polls = 0;
++        while (ld_acquire_sys(flag) != seq) {
++            if (++polls >= spin_limit) {
++                st_relaxed_sys(ctrl + C_HCA, (uint32_t)h);
++                st_relaxed_sys(ctrl + C_PEER, (uint32_t)(p < rank ? p : p + 1));
++                st_relaxed_sys(ctrl + C_ERROR, seq);
++                st_release_gpu(counters + K_POISON, seq);
++                break;
++            }
++        }
++    }
++    __syncthreads();
++    if (ld_relaxed_gpu(counters + K_POISON) == 0u) {
++        __nv_bfloat16* xo = reinterpret_cast<__nv_bfloat16*>(out);
++        const int wi = lane >> 2, bs = (lane & 3) * 8;
++        const char* r0_base = (rank == 0) ? mine_base : (recv + (long long)slot * slot_bytes);
++        const char* r1_base = (rank == 1) ? mine_base : (recv + (long long)slot * slot_bytes);
++        for (int tile = blockIdx.x; tile < ntiles; tile += gridDim.x) {
++            const int b0_tile = tile * 128;
++            const bool full = (b0_tile + 127) < nb;
++            if (tid < 256) {
++                if (b0_tile + (tid >> 1) < nb) sh_q0[tid] = ld_relaxed_sys4(reinterpret_cast<const uint4*>(r0_base) + (size_t)b0_tile * 2 + tid);
++            } else {
++                const int j = tid - 256;
++                if (b0_tile + (j >> 1) < nb) sh_q1[j] = ld_relaxed_sys4(reinterpret_cast<const uint4*>(r1_base) + (size_t)b0_tile * 2 + j);
++            }
++            if (full) {
++                if (tid < 16) {
++                    reinterpret_cast<uint4*>(sh_s0)[tid] = ld_relaxed_sys4(reinterpret_cast<const uint4*>(r0_base + soff) + (size_t)tile * 16 + tid);
++                } else if (tid >= 256 && tid < 272) {
++                    const int j = tid - 256;
++                    reinterpret_cast<uint4*>(sh_s1)[j] = ld_relaxed_sys4(reinterpret_cast<const uint4*>(r1_base + soff) + (size_t)tile * 16 + j);
++                }
++            } else {
++                if (tid < 128 && b0_tile + tid < nb) sh_s0[tid] = ld_relaxed_sys_u16(reinterpret_cast<const uint16_t*>(r0_base + soff) + b0_tile + tid);
++                else if (tid >= 256 && tid < 384 && b0_tile + (tid - 256) < nb) sh_s1[tid - 256] = ld_relaxed_sys_u16(reinterpret_cast<const uint16_t*>(r1_base + soff) + b0_tile + (tid - 256));
++            }
++            __syncthreads();
++#pragma unroll
++            for (int s = 0; s < 8; ++s) {
++                const int bi = s * 16 + warp;
++                const int b = b0_tile + bi;
++                if (b < nb) {
++                    uint4 a0 = sh_q0[2 * bi], a1 = sh_q0[2 * bi + 1];
++                    uint4 c0 = sh_q1[2 * bi], c1 = sh_q1[2 * bi + 1];
++                    auto getb = [&](uint4 p0, uint4 p1) -> uint8_t {
++                        uint32_t w = (wi < 4) ? ((wi < 2) ? (wi == 0 ? p0.x : p0.y) : (wi == 2 ? p0.z : p0.w))
++                                              : ((wi < 6) ? (wi == 4 ? p1.x : p1.y) : (wi == 6 ? p1.z : p1.w));
++                        return (uint8_t)((w >> bs) & 0xFFu);
++                    };
++                    float s0 = __bfloat162float(__ushort_as_bfloat16(sh_s0[bi]));
++                    float s1 = __bfloat162float(__ushort_as_bfloat16(sh_s1[bi]));
++                    float acc = __half2float(__nv_cvt_fp8_to_halfraw((__nv_fp8_storage_t)getb(a0, a1), __NV_E4M3)) * s0
++                              + __half2float(__nv_cvt_fp8_to_halfraw((__nv_fp8_storage_t)getb(c0, c1), __NV_E4M3)) * s1;
++                    xo[(size_t)b * 32 + lane] = __float2bfloat16(acc);
++                }
++            }
++            __syncthreads();
++        }
++    }
++    fence_gpu();
++    __syncthreads();
++    if (tid == 0 && (arrive(tail) + 1u) % gridDim.x == 0u) {
++        fence_gpu();
++        if (ld_relaxed_sys(ctrl + C_ERROR) == 0u) st_release_gpu(counters + K_EPOCH, seq);
++    }
++}
++
++// Coalesced 2-rank WHT32-INT4 RoCE all-reduce (EXP-139, 256-block CTA tiles, 3.56x wire cut, bit-identical).
++extern "C" __global__ void __launch_bounds__(512) roce_allreduce_wht32_i4_bf16(
++    const uint4* __restrict__ in, uint4* __restrict__ out, int packs, int rank, char* recv, char* flags, char* send,
++    uint32_t* ctrl, long long slot_bytes, uint32_t* counters, int klass, uint32_t spin_limit, int n_hca, int world) {
++    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
++    const int peers = world - 1;
++    uint32_t* stage = counters + 2 + klass;
++    uint32_t* tail = counters + 2 + K_CLASSES + klass;
++    if (ld_relaxed_gpu(counters + K_POISON) != 0u) return;
++    const uint32_t seq = ld_relaxed_gpu(counters + K_EPOCH) + 1u;
++    const uint32_t slot = seq & 1u;
++    const int nb = packs >> 2;
++    const int ntiles = (nb + 255) >> 8;
++    const size_t soff = (size_t)nb * 16u;
++    const uint32_t wire_bytes = (uint32_t)(((size_t)nb * 18u + 15u) & ~15u);
++
++    char* mine_base = send + (long long)slot * slot_bytes;
++    uint4* mq = reinterpret_cast<uint4*>(mine_base);
++    uint16_t* ms = reinterpret_cast<uint16_t*>(mine_base + soff);
++    const __nv_bfloat16* xi = reinterpret_cast<const __nv_bfloat16*>(in);
++    __shared__ uint4 sh_q0[256], sh_q1[256];
++    __shared__ uint16_t sh_s0[256], sh_s1[256];
++
++    for (int tile = blockIdx.x; tile < ntiles; tile += gridDim.x) {
++        const int b0_tile = tile * 256;
++#pragma unroll
++        for (int s = 0; s < 16; ++s) {
++            const int bi = s * 16 + warp;
++            const int b = b0_tile + bi;
++            if (b < nb) {
++                float v = __bfloat162float(xi[(size_t)b * 32 + lane]);
++#pragma unroll
++                for (int off = 1; off < 32; off <<= 1) {
++                    float o = __shfl_xor_sync(0xffffffffu, v, off);
++                    v = (lane & off) ? (o - v) : (v + o);
++                }
++                v *= 0.17677669529663688f;
++                float amax = fabsf(v);
++#pragma unroll
++                for (int off = 16; off >= 1; off >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, off));
++                __nv_bfloat16 sc_bf = __float2bfloat16(amax * (1.0f / 7.0f));
++                float sc = __bfloat162float(sc_bf);
++                float inv = (sc > 0.f) ? (1.0f / sc) : 0.f;
++                int qi = __float2int_rn(v * inv);
++                qi = qi < -7 ? -7 : (qi > 7 ? 7 : qi);
++                uint32_t nib = (uint32_t)(qi + 8);
++                uint32_t x0 = (nib & 0xFu) | ((__shfl_down_sync(0xffffffffu, nib, 1) & 0xFu) << 4);
++                uint32_t w = x0 | (__shfl_down_sync(0xffffffffu, x0, 2) << 8)
++                                | (__shfl_down_sync(0xffffffffu, x0, 4) << 16)
++                                | (__shfl_down_sync(0xffffffffu, x0, 6) << 24);
++                uint4 pkg = make_uint4(__shfl_sync(0xffffffffu, w, 0), __shfl_sync(0xffffffffu, w, 8),
++                                       __shfl_sync(0xffffffffu, w, 16), __shfl_sync(0xffffffffu, w, 24));
++                if (lane == 0) {
++                    sh_q0[bi] = pkg;
++                    sh_s0[bi] = __bfloat16_as_ushort(sc_bf);
++                }
++            }
++        }
++        __syncthreads();
++        if (tid < 256 && (b0_tile + tid) < nb) mq[b0_tile + tid] = sh_q0[tid];
++        if ((b0_tile + 255) < nb) {
++            if (tid >= 256 && tid < 288) {
++                const int j = tid - 256;
++                reinterpret_cast<uint4*>(ms)[(size_t)tile * 32 + j] = reinterpret_cast<const uint4*>(sh_s0)[j];
++            }
++        } else if (tid < 256 && (b0_tile + tid) < nb) {
++            ms[b0_tile + tid] = sh_s0[tid];
++        }
++        __syncthreads();
++    }
++    if (tid == 0) {
++        fence_sys();
++        if ((arrive(stage) + 1u) % gridDim.x == 0u) {
++            st_relaxed_sys(ctrl + C_NBYTES + slot, wire_bytes);
++            fence_sys();
++            st_relaxed_sys(ctrl + C_SEQ, seq);
++        }
++    }
++    if (tid < peers * n_hca) {
++        const int p = tid / n_hca, h = tid - p * n_hca;
++        const uint32_t* flag = reinterpret_cast<const uint32_t*>(flags + (((long long)slot * peers + p) * n_hca + h) * FLAG_STRIDE);
++        uint32_t polls = 0;
++        while (ld_acquire_sys(flag) != seq) {
++            if (++polls >= spin_limit) {
++                st_relaxed_sys(ctrl + C_HCA, (uint32_t)h);
++                st_relaxed_sys(ctrl + C_PEER, (uint32_t)(p < rank ? p : p + 1));
++                st_relaxed_sys(ctrl + C_ERROR, seq);
++                st_release_gpu(counters + K_POISON, seq);
++                break;
++            }
++        }
++    }
++    __syncthreads();
++    if (ld_relaxed_gpu(counters + K_POISON) == 0u) {
++        __nv_bfloat16* xo = reinterpret_cast<__nv_bfloat16*>(out);
++        const int ns = (lane & 7) * 4;
++        const char* r0_base = (rank == 0) ? mine_base : (recv + (long long)slot * slot_bytes);
++        const char* r1_base = (rank == 1) ? mine_base : (recv + (long long)slot * slot_bytes);
++        for (int tile = blockIdx.x; tile < ntiles; tile += gridDim.x) {
++            const int b0_tile = tile * 256;
++            const bool full = (b0_tile + 255) < nb;
++            if (tid < 256) {
++                if (b0_tile + tid < nb) sh_q0[tid] = ld_relaxed_sys4(reinterpret_cast<const uint4*>(r0_base) + b0_tile + tid);
++            } else {
++                const int j = tid - 256;
++                if (b0_tile + j < nb) sh_q1[j] = ld_relaxed_sys4(reinterpret_cast<const uint4*>(r1_base) + b0_tile + j);
++            }
++            if (full) {
++                if (tid < 32) {
++                    reinterpret_cast<uint4*>(sh_s0)[tid] = ld_relaxed_sys4(reinterpret_cast<const uint4*>(r0_base + soff) + (size_t)tile * 32 + tid);
++                } else if (tid >= 256 && tid < 288) {
++                    const int j = tid - 256;
++                    reinterpret_cast<uint4*>(sh_s1)[j] = ld_relaxed_sys4(reinterpret_cast<const uint4*>(r1_base + soff) + (size_t)tile * 32 + j);
++                }
++            } else {
++                if (tid < 256 && b0_tile + tid < nb) sh_s0[tid] = ld_relaxed_sys_u16(reinterpret_cast<const uint16_t*>(r0_base + soff) + b0_tile + tid);
++                else if (tid >= 256 && b0_tile + (tid - 256) < nb) sh_s1[tid - 256] = ld_relaxed_sys_u16(reinterpret_cast<const uint16_t*>(r1_base + soff) + b0_tile + (tid - 256));
++            }
++            __syncthreads();
++#pragma unroll
++            for (int s = 0; s < 16; ++s) {
++                const int bi = s * 16 + warp;
++                const int b = b0_tile + bi;
++                if (b < nb) {
++                    uint4 p0 = sh_q0[bi], p1 = sh_q1[bi];
++                    float s0 = __bfloat162float(__ushort_as_bfloat16(sh_s0[bi]));
++                    float s1 = __bfloat162float(__ushort_as_bfloat16(sh_s1[bi]));
++                    uint32_t wd0 = (lane < 16) ? ((lane < 8) ? p0.x : p0.y) : ((lane < 24) ? p0.z : p0.w);
++                    uint32_t wd1 = (lane < 16) ? ((lane < 8) ? p1.x : p1.y) : ((lane < 24) ? p1.z : p1.w);
++                    float acc = (float)((int)((wd0 >> ns) & 0xFu) - 8) * s0 + (float)((int)((wd1 >> ns) & 0xFu) - 8) * s1;
++#pragma unroll
++                    for (int off = 1; off < 32; off <<= 1) {
++                        float o = __shfl_xor_sync(0xffffffffu, acc, off);
++                        acc = (lane & off) ? (o - acc) : (acc + o);
++                    }
++                    xo[(size_t)b * 32 + lane] = __float2bfloat16(acc * 0.17677669529663688f);
++                }
++            }
++            __syncthreads();
++        }
++    }
++    fence_gpu();
++    __syncthreads();
++    if (tid == 0 && (arrive(tail) + 1u) % gridDim.x == 0u) {
++        fence_gpu();
++        if (ld_relaxed_sys(ctrl + C_ERROR) == 0u) st_release_gpu(counters + K_EPOCH, seq);
++    }
++}
+diff --git a/zig/src/cuda/roce.zig b/zig/src/cuda/roce.zig
+index 01022ec..e016006 100644
+--- a/zig/src/cuda/roce.zig
++++ b/zig/src/cuda/roce.zig
+@@ -27,8 +27,9 @@ const max_peers = max_world - 1;
+ const send_depth = 256;
+ const port_num: u8 = 1;
+ const threads = 512;
+-const max_blocks = 8; // the largest grid; smaller shards launch fewer (a power of two)
+-const classes = 4; // grid size classes 1, 2, 4, 8 (each its own arrival counters)
++const max_blocks = 8;
++const comp_klass: i32 = 6; // the largest grid; smaller shards launch fewer (a power of two)
++const classes = 7; // grid size classes 1, 2, 4, 8 (each its own arrival counters)
+ const idle_spins: u64 = 20_000_000; // doorbell polls before the proxy naps between them (a model's gaps are short)
+ const spin_limit: u32 = 100_000_000; // the kernel's flag polls before it gives up and poisons the exchange
+ const probe_naps: u32 = 250_000; // 20 us naps a connect probe waits for every peer's token (about 5 s) before refusing
+@@ -97,6 +98,9 @@ pub const Gather = struct {
+     f: Function,
+     f_ar_bf16: Function,
+     f_ar_f32_bf16: Function,
++    f_ar_fp8_bf16: Function,
++    f_ar_wht32_i4_bf16: Function,
++    comp_grid: u32 = 96,
+     max_bytes: usize,
+     peer_addr: [max_peers]u64 = @splat(0), // by peerIndex
+     peer_rkey: [max_peers][verbs.max_hcas]u32 = @splat(@splat(0)), // by peerIndex, then stripe
+@@ -195,7 +199,7 @@ pub const Gather = struct {
+     }
+ 
+     fn setup(g: *Gather, gpa: std.mem.Allocator, io: std.Io, d: *const Driver, rank: u8, world: u8, max_bytes: usize) !void {
+-        g.* = .{ .gpa = gpa, .d = d, .lib = undefined, .api = undefined, .rank = rank, .world = world, .layout = .of(max_bytes, world), .region = undefined, .region_dev = 0, .counters = undefined, .module = undefined, .f = undefined, .f_ar_bf16 = undefined, .f_ar_f32_bf16 = undefined, .max_bytes = max_bytes };
++        g.* = .{ .gpa = gpa, .d = d, .lib = undefined, .api = undefined, .rank = rank, .world = world, .layout = .of(max_bytes, world), .region = undefined, .region_dev = 0, .counters = undefined, .module = undefined, .f = undefined, .f_ar_bf16 = undefined, .f_ar_f32_bf16 = undefined, .f_ar_fp8_bf16 = undefined, .f_ar_wht32_i4_bf16 = undefined, .max_bytes = max_bytes };
+         g.lib = platform.DynLib.open("libibverbs.so.1") catch return platform.optional_libraries.unavailable(.verbs);
+         errdefer g.lib.close();
+         const info = @typeInfo(verbs.Api).@"struct";
+@@ -218,6 +222,8 @@ pub const Gather = struct {
+         g.f = try g.module.function("roce_gather");
+         g.f_ar_bf16 = try g.module.function("roce_allreduce_bf16");
+         g.f_ar_f32_bf16 = try g.module.function("roce_allreduce_f32_to_bf16");
++        g.f_ar_fp8_bf16 = try g.module.function("roce_allreduce_fp8_bf16");
++        g.f_ar_wht32_i4_bf16 = try g.module.function("roce_allreduce_wht32_i4_bf16");
+         errdefer g.closeHcas();
+         for (0..g.n_hca) |h| try g.openHca(io, gpa, h, names[h][0..lens[h]]);
+     }
+@@ -495,12 +501,30 @@ pub const Gather = struct {
+         return g.launchOp(g.f_ar_f32_bf16, stream, in, out, bf16_bytes);
+     }
+ 
++    /// One-round coalesced FP8-E4M3 RoCE all-reduce (2 ranks, 1.88x wire cut, 64B-aligned BF16 payload).
++    pub fn allReduceFp8Bf16(g: *Gather, stream: abi.Stream, in: abi.DevicePtr, out: abi.DevicePtr, bytes: usize) !void {
++        if (g.world != 2) return g.allReduceBf16(stream, in, out, bytes);
++        return g.launchOpFixed(g.f_ar_fp8_bf16, stream, in, out, bytes, g.comp_grid, comp_klass);
++    }
++
++    /// One-round coalesced WHT32-INT4 RoCE all-reduce (2 ranks, EXP-139, 3.56x wire cut, 64B-aligned BF16).
++    pub fn allReduceWht32I4Bf16(g: *Gather, stream: abi.Stream, in: abi.DevicePtr, out: abi.DevicePtr, bytes: usize) !void {
++        if (g.world != 2) return g.allReduceBf16(stream, in, out, bytes);
++        return g.launchOpFixed(g.f_ar_wht32_i4_bf16, stream, in, out, bytes, g.comp_grid, comp_klass);
++    }
++
+     fn launchOp(g: *Gather, func: Function, stream: abi.Stream, send: abi.DevicePtr, recv: abi.DevicePtr, bytes: usize) !void {
+         if (send % 16 != 0 or recv % 16 != 0) return error.Misaligned;
+         const packs = bytes / 16;
+         const need = @max(1, std.math.divCeil(usize, packs, 2 * threads) catch unreachable);
+         const grid: u32 = @intCast(@min(std.math.ceilPowerOfTwo(usize, need) catch max_blocks, max_blocks));
+         const klass: i32 = @intCast(std.math.log2_int(u32, grid));
++        return g.launchOpFixed(func, stream, send, recv, bytes, grid, klass);
++    }
++
++    fn launchOpFixed(g: *Gather, func: Function, stream: abi.Stream, send: abi.DevicePtr, recv: abi.DevicePtr, bytes: usize, grid: u32, klass: i32) !void {
++        if (send % 16 != 0 or recv % 16 != 0) return error.Misaligned;
++        const packs = bytes / 16;
+         const base = g.region_dev;
+         var a: launch.Args = .{};
+         a.add(send);
+diff --git a/zig/src/cuda/tp_group.zig b/zig/src/cuda/tp_group.zig
+index d0d405f..94d475c 100644
+--- a/zig/src/cuda/tp_group.zig
++++ b/zig/src/cuda/tp_group.zig
+@@ -105,6 +105,16 @@ pub const Group = struct {
+         return g.fast.?.allReduceBf16(s.handle, in, out, bf16_bytes);
+     }
+ 
++    /// One-round FP8-E4M3 RoCE all-reduce of `bf16_bytes` (64B-aligned) from `in` into `out`, on `s`.
++    pub fn allReduceFp8Bf16(g: *const Group, s: Stream, in: u64, out: u64, bf16_bytes: usize) !void {
++        return g.fast.?.allReduceFp8Bf16(s.handle, in, out, bf16_bytes);
++    }
++
++    /// One-round WHT32-INT4 RoCE all-reduce of `bf16_bytes` (64B-aligned) from `in` into `out`, on `s`.
++    pub fn allReduceWht32I4Bf16(g: *const Group, s: Stream, in: u64, out: u64, bf16_bytes: usize) !void {
++        return g.fast.?.allReduceWht32I4Bf16(s.handle, in, out, bf16_bytes);
++    }
++
+     /// One-round FP32->BF16 RoCE all-reduce of `2 * bf16_bytes` FP32 at `in` into `bf16_bytes` BF16 at `out`, on `s`.
+     pub fn allReduceF32ToBf16(g: *const Group, s: Stream, in: u64, out: u64, bf16_bytes: usize) !void {
+         return g.fast.?.allReduceF32ToBf16(s.handle, in, out, bf16_bytes);
+diff --git a/zig/src/families/inkling2/engine.zig b/zig/src/families/inkling2/engine.zig
+index de293eb..f98cba1 100644
+--- a/zig/src/families/inkling2/engine.zig
++++ b/zig/src/families/inkling2/engine.zig
+@@ -128,6 +128,7 @@ pub const Engine = struct {
+         if (lp.l2_stage) std.log.info("inkling2: TF_INKLING2_L2_STAGE=1: decode stages each layer's 8-bit o and its router into L2 from the side stream (hints, the same bits)", .{});
+         std.log.info("inkling2: TF_INKLING2_MOE_PIPE={d}: {s}", .{ @intFromBool(e.m.ops.moe_pipe), if (e.m.ops.moe_pipe) "prompt experts exchanges run in row chunks beside their slot combines (the same bits)" else "prompt experts exchanges follow their slot combines" });
+         if (e.m.ops.free_ride_on) std.log.info("inkling2: TF_INKLING2_FREE_RIDE=1: batch-aware singleton tail pruning (k_min={d}, p_core={d}%, g_kmin={d}, g_pcore={d}%, renorm={d}, b1={d})", .{ e.m.ops.free_ride_kmin, @as(u32, @intFromFloat(@round(e.m.ops.free_ride_pcore * 100.0))), e.m.ops.free_ride_gkmin, @as(u32, @intFromFloat(@round(e.m.ops.free_ride_gpcore * 100.0))), @intFromBool(e.m.ops.free_ride_renorm), @intFromBool(e.m.ops.free_ride_b1) });
++        if (e.m.ops.roce_comp > 0) std.log.info("inkling2: TF_INKLING2_ROCE_COMP={d} (EXP-139): coalesced compressed RoCE prefill all-reduce (rows>=256, L0/Llast exact BF16)", .{e.m.ops.roce_comp});
+         if (e.m.ops.prefill_moe_skip_tiera > 0) {
+             const mid: u32 = switch (e.m.ops.prefill_moe_skip_tiera) { 1 => 50, 2 => 55, else => 60 };
+             std.log.info("inkling2: TF_INKLING2_PREFILL_MOE_SKIP_TIERA={d} (EXP-069): global-boundary-protected Tier-A skip (40/{d}/45/30%, 0% global, rows>=256)", .{ e.m.ops.prefill_moe_skip_tiera, mid });
+diff --git a/zig/src/families/inkling2/forward.zig b/zig/src/families/inkling2/forward.zig
+index 556f8ee..c3cecbd 100644
+--- a/zig/src/families/inkling2/forward.zig
++++ b/zig/src/families/inkling2/forward.zig
+@@ -1003,6 +1003,23 @@ pub const Forward = struct {
+     }
+ 
+     /// Whether one-round BF16 RoCE all-reduce handles `n` rows on this group (TF_INKLING2_ROCE_AR_BF16).
++    /// EXP-139 LAPR-AR prefill RoCE dispatch (0=BF16, 1=FP8, 2=LAPR-AR; L0/Llast always exact BF16).
++    fn roceArPrefill(f: Forward, s: cuda.Stream, in: u64, out: u64, n: usize, h: usize, layer: usize, global: bool, is_mlp: bool) !void {
++        const bytes = n * h * 2;
++        const mode = f.m.ops.roce_comp;
++        const g = f.exchange.nccl.group.?;
++        if (mode == 0 or f.decode or n < 256 or (bytes % 64 != 0) or layer == 0 or layer + 1 == f.w.layers.len) {
++            return g.allReduceBf16(s, in, out, bytes);
++        }
++        const use_i4 = switch (mode) {
++            1 => false,
++            2 => is_mlp or !global,
++            else => !global,
++        };
++        if (use_i4) return g.allReduceWht32I4Bf16(s, in, out, bytes);
++        return g.allReduceFp8Bf16(s, in, out, bytes);
++    }
++
+     fn canRoceAr(f: Forward, n: usize) bool {
+         if (!f.m.ops.roce_ar_bf16 or f.w.share.world <= 1) return false;
+         const x = switch (f.exchange) {
+@@ -1455,7 +1472,7 @@ pub const Forward = struct {
+                 try ops.l2Prefetch(k, sd.stream, l.router, @as(usize, c.experts) * h * 2);
+             }
+             const ao: Parts = if (ar_bf16) blk: {
+-                try f.exchange.nccl.group.?.allReduceBf16(s, b.ao, b.ao, n * h * 2);
++                try f.roceArPrefill(s, b.ao, b.ao, n, h, i, global, false);
+                 break :blk .{ .x = b.ao, .parts = 1, .stride = 0, .bf16 = true };
+             } else try f.summed(b.ao, n, b.moe);
+             const boundary = i % c.block_layers == 0;
+@@ -1522,7 +1539,7 @@ pub const Forward = struct {
+                 else => {},
+             };
+             const mo: Parts = if (moe_is_bf16) blk: {
+-                try f.exchange.nccl.group.?.allReduceBf16(f.stream, out, b.moe, n * h * 2);
++                try f.roceArPrefill(f.stream, out, b.moe, n, h, i, global, true);
+                 break :blk .{ .x = b.moe, .parts = 1, .stride = 0, .bf16 = true };
+             } else if (pending) |cmb| (if (k.moe_half) try f.halfReduce(cmb, n, b.moe, b.ao) else try f.pipedReduce(cmb, n, b.moe, b.ao)) else try f.summed(b.moe, n, b.ao);
+             try ops.conv(k, s, .{ .hist = histAt(hs, i, 3), .x = mo.x, .parts = mo.parts, .part_stride = mo.stride, .x_bf16 = @intFromBool(mo.bf16), .state = cv[3], .w = l.mlp_conv, .resid = b.resid, .out = b.x, .round_in = @intFromBool(!mo.bf16), .c = @intCast(h), .rows = @intCast(n), .mode = 2, .segs = conv_segs, .state_stride = @intCast(3 * h) }, streams);
+diff --git a/zig/src/families/inkling2/ops.zig b/zig/src/families/inkling2/ops.zig
+index 767fafb..320b9d6 100644
+--- a/zig/src/families/inkling2/ops.zig
++++ b/zig/src/families/inkling2/ops.zig
+@@ -66,7 +66,8 @@ pub const Kernels = struct {
+     rowdot_tiles2: cuda.Function, // tf_ink2_rowdot_tiles2: rowdot_tiles's bits, 1.9x on GB10
+     tiles2: bool, // TF_INKLING2_ROUTER_TILES2 (default on): prompt rows take rowdot_tiles2
+     row_reduce: bool, // TF_INKLING2_ROW_REDUCE (default on): ordered prompt reduces own whole rows (forward.zig)
+-    roce_ar_bf16: bool, // TF_INKLING2_ROCE_AR_BF16 (default on): 1-round BF16 RoCE all-reduce for o_proj and MoE down
++    roce_ar_bf16: bool,
++    roce_comp: u32, // TF_INKLING2_ROCE_COMP (0=BF16, 1=FP8, 2=LAPR-AR, 3=FP8-global) // TF_INKLING2_ROCE_AR_BF16 (default on): 1-round BF16 RoCE all-reduce for o_proj and MoE down
+     moe_pipe: bool, // TF_INKLING2_MOE_PIPE: the experts' exchange in row chunks beside their slot combines (forward.zig)
+     moe_half: bool, // TF_INKLING2_MOE_HALF: the experts' whole swap beside the combine of this rank's own rows
+     prompt_tail: cuda.Function,
+@@ -149,6 +150,7 @@ pub const Kernels = struct {
+             .tiles2 = try @import("sys").environment.read(bool, "TF_INKLING2_ROUTER_TILES2", true),
+             .row_reduce = try @import("sys").environment.read(bool, "TF_INKLING2_ROW_REDUCE", true),
+             .roce_ar_bf16 = try @import("sys").environment.read(bool, "TF_INKLING2_ROCE_AR_BF16", true),
++            .roce_comp = @min(@as(u32, 3), try @import("sys").environment.read(u32, "TF_INKLING2_ROCE_COMP", 0)),
+             .moe_pipe = try @import("sys").environment.read(bool, "TF_INKLING2_MOE_PIPE", false),
+             .moe_half = try @import("sys").environment.read(bool, "TF_INKLING2_MOE_HALF", false),
+             .prompt_tail = try rows_mod.function("tf_ink2_prompt_tail"),
+diff --git a/zig/src/platform/environment.zig b/zig/src/platform/environment.zig
+index 2254cd6..28f8401 100644
+--- a/zig/src/platform/environment.zig
++++ b/zig/src/platform/environment.zig
+@@ -264,6 +264,7 @@ pub const rules = [_]Rule{
+     .{ .name = "TF_INKLING2_PREFILL_MOE_SKIP_TIERA", .scope = .inkling2, .kind = .u32, .forms = "0 to 3: EXP-069 global-boundary-protected Tier-A prefill MoE skip schedule (0: off, 1: 40/50/45/30, 2: 40/55/45/30, 3: 40/60/45/30; 0% on global layers)" },
+     .{ .name = "TF_INKLING2_ROW_REDUCE", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: a prompt call's ordered TP reduce gives each rank whole rows, no column split or join, the same bits; unset or blank is 1)" },
+     .{ .name = "TF_INKLING2_ROCE_AR_BF16", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: one-round BF16 RoCE all-reduce for o_proj and MoE down when the BF16 payload fits the RoCE buffer, outputting BF16 directly from o_proj; unset or blank is 1)" },
++    .{ .name = "TF_INKLING2_ROCE_COMP", .scope = .inkling2, .kind = .u32, .forms = "0 to 3: EXP-139 coalesced compressed RoCE prefill all-reduce (0: BF16, 1: FP8, 2: LAPR-AR, 3: FP8-global/INT4-SWA; L0/Llast BF16)" },
+     .{ .name = "TF_INKLING2_ROUTER_TILES2", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: prompt rows' router and conv-tap row dots take tf_ink2_rowdot_tiles2, the same bits; unset or blank is 1)" },
+     .{ .name = "TF_INKLING2_Q8_MERGE", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: a decode row's 8-bit q, gate, r, k and v projections in one grid, the same bits; unset or blank is 1)" },
+     .{ .name = "TF_INKLING2_Q8_TC", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1 from sm_80: single-pass Tensor Core int8 GEMM for 1..16 decode rows and fused q/gate/r/k/v set; unset or blank is 1)" },
+-- 
+2.43.0
+
