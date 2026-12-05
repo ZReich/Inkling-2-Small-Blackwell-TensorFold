@@ -12,24 +12,26 @@
 
 Turnkey deployment repository for running the 594-billion-parameter **`Inkling-2-Small`** MoE model at full local speed on **both** NVIDIA Blackwell desktop platforms:
 
-1. **`2x NVIDIA RTX PRO 6000 Blackwell Max-Q (sm_120)`** — `192 GiB` GDDR7, locked at `300 W/card`, `2.15 bpw` sensitivity-weighted EXL3, **`1M` context**, **`370.5–375.6 tok/s` agentic `GEO_ALL`**, **`384.2 tok/s` `GEO_JSON`** (`525–565` single-stream), **`346.1 tok/s` `diff_patch`** (`372.5` Zig), **`422.5 tok/s` `C3`**, **`9,758 tok/s` PF16k / `9,792 tok/s` PF32k**.
-2. **`2x NVIDIA DGX Spark GB10 (sm_121)`** — `256 GB` unified LPDDR5X over `200 GbE` RoCE v2, `2.55 bpw` EXL3, **`512K` context (`2.0x` stock)**, **`113.2 tok/s` `GEO_JSON` (`+57.2%` vs stock)**, **`113.0 tok/s` `diff_patch_zig` (`+57.8%`)**, **`110.1 tok/s` `GEO_ALL`**, **`105.2 pk` `C3`**, **`2,929 tok/s` PF16k (`+25.7%`) / `2,923.9 tok/s` PF32k**, `135k` Needle PASS in `52.63s`.
+1. **`2x NVIDIA RTX PRO 6000 Blackwell Max-Q (sm_120)`** — `192 GiB` GDDR7, locked at `300 W/card`, `2.15 bpw` sensitivity-weighted EXL3, **`1M` context (`512K` & `989K` ~1M Needles PASS!)**, **`370.5–375.6 tok/s` agentic `GEO_ALL`**, **`384.2 tok/s` `GEO_JSON`** (`525–565` single-stream), **`346.1 tok/s` `diff_patch`** (`372.5` Zig), **`422.5 tok/s` `C3`**, **`9,758 tok/s` PF16k / `9,792 tok/s` PF32k**.
+2. **`2x NVIDIA DGX Spark GB10 (sm_121)`** — `256 GB` unified LPDDR5X over `200 GbE` RoCE v2, `2.55 bpw` EXL3, **`1M` context (`4.0x` stock, `512K` & `981K` ~1M Needles PASS!)**, **`113.2 tok/s` `GEO_JSON` (`+57.2%` vs stock)**, **`104.1 tok/s` `C3` at 1M (`105.2` pk)**, **`102.9 tok/s` `diff_patch` (`113.0` Zig)**, **`72.2 tok/s` `DEC_GEO` (`80.0` C1)**, **`2,878 tok/s` PF16k / `2,901 tok/s` PF32k** (`2,929` pk).
 
 ---
 
-## Live Dual-Cluster Scoreboard
+## Live Dual-Cluster Scoreboard (`1M` Context Verified on Both Platforms)
 
-![594B Inkling-2-Small Speed Climb on 2x RTX PRO 6000 and 2x DGX Spark](assets/hero_blackwell_speed.svg)
+| 2× NVIDIA DGX Sparks (`256 GB` · `1M` Context) | 2× NVIDIA RTX PRO 6000 (`192 GB` · `300 W` · `1M` Context) |
+| :---: | :---: |
+| ![2x NVIDIA DGX Sparks 1M Context Benchmarks](assets/bench_dgx_sparks_1m.png) | ![2x NVIDIA RTX PRO 6000 1M Context Benchmarks](assets/bench_rtx_pro_6000_1m.png) |
 
-| Benchmark | 2x DGX Spark (`spark-r11`, **`512K`**) | 2x PRO 6000 Baseline | 2x RTX PRO 6000 (`0001–0098`, **`1M`**) | Quality / Exactness |
+| Benchmark | 2x DGX Spark (`spark-r11`, **`1M` ctx**) | 2x PRO 6000 Baseline | 2x RTX PRO 6000 (`0001–0098`, **`1M` ctx**) | Quality / Exactness |
 | :--- | :---: | :---: | :---: | :--- |
+| **Context Window (`P0095-v2`)** | **`1M` (`1,048,576`, `4.0x` stock)** | `1M` INT4 KV | **`1M` (`1,048,576`)** | `-4.48 GiB` VRAM freed · `5.0+ GiB` Spark RAM free |
 | **JSON Tool Calls (`P0094`)** | **`113.2 tok/s`** *(+57.2% vs stock 72.0)* | `~360 tok/s` | **`384.2 GEO_JSON` / `525–565` 1x** | **100% Bit-Exact** (identical SHA) |
-| **3x Code Batch (`P0091+95+99`)** | **`100.6 avg / 105.2 pk`** *(+58.9% pk)* | `283.1 tok/s` | **`414.6–422.5 tok/s`** *(eval 3x `342.0`)* | `Math 90%` · `Code 100%` |
-| **`diff_patch` Zig / Avg (`P0098`)** | **`113.0 Zig / 102.9 avg`** *(+57.8% / +49.8%)* | `227.9 / 225.8` | **`372.5 Zig / 346.1 avg`** *(+63.5% / +49.7%)* | **100% Lossless** (target-verified) |
-| **8-Task Agentic `GEO_ALL` (`P0098`)** | **`110.1 tok/s`** *(+10.96%)* | `295.0 / 336.3` | **`370.5–375.6 tok/s`** *(GEO_RAW `360.0`)* | `Hard-20 17/20` · `0` CUDA changes |
-| **Decode Geomean (`DEC_GEO`)** | **`71.15 avg / 72.7 pk`** *(+45.8%)* | `204.1 tok/s` | **`256.7–267.1 tok/s`** *(+30.9%)* | `300.00 W/GPU` locked on PRO 6000 |
-| **16k / 32k Prompt Prefill (`P0096-v2`)** | **`2,929` PF16k / `2,923.9` PF32k** *(+25.7%)* | `5,530 tok/s` | **`9,758` PF16k · `9,760–9,792` PF32k** | `0%` skip on all 9 Global/AttnRes anchors |
-| **Long-Context Needles** | **`78.5k` (`28.7s`) & `135k` (`52.6s`) PASS** | `1M` INT4 KV | **`135k` / `170k` / `205k` PASS** | `-4.48 GiB` VRAM freed (`P0095-v2`) |
+| **3x Code Batch (`P0091+95+99`)** | **`104.1 tok/s @ 1M`** *(+57.3%, `105.2` pk)* | `283.1 tok/s` | **`414.6–422.5 tok/s`** *(eval 3x `342.0`)* | `Math 90%` · `Code 100%` |
+| **`diff_patch` Zig / Avg (`P0098`)** | **`113.0 Zig / 102.9 avg tok/s`** *(+57.8% / +49.8%)* | `227.9 / 225.8` | **`372.5 Zig / 346.1 avg`** *(+63.5% / +49.7%)* | **100% Lossless** (target-verified) |
+| **Decode Geomean (`DEC_GEO`)** | **`72.2 tok/s @ 1M`** *(+44.7%, `80.0` C1)* | `204.1 tok/s` | **`256.7–267.1 tok/s`** *(+30.9%)* | `300.00 W/GPU` locked on PRO 6000 |
+| **16k / 32k Prompt Prefill (`P0096-v2`)** | **`2,878` PF16k / `2,901` PF32k** *(`2,929` pk)* | `5,530 tok/s` | **`9,758` PF16k · `9,760–9,792` PF32k** | `0%` skip on all 9 Global/AttnRes anchors |
+| **`512K` & `~1M` Needles (Verbatim)** | **`511K` (`1,825 tok/s`) & `981K` (`1,285 tok/s`) PASS** | `—` | **`512K` (`5,293 tok/s`) & `989K` (`3,343 tok/s`) PASS** | **100% Verbatim Recall at ~1M** (`35.7 tok/s` decode) |
 
 ---
 
@@ -86,7 +88,7 @@ PORT=8000 \
 
 ## Quick Start: 2x NVIDIA DGX Spark GB10 (`sm_121`)
 
-Full walkthrough and `spark-r9` launch environment (`512K` context, `105.2 pk` C3, `109.4` `GEO_JSON`, `2,673 pk` PF16k, `135k` Needle PASS in `57.83s`) live in **[`dgx-sparks/README.md`](dgx-sparks/README.md)**.
+Full walkthrough and `spark-r11` launch environment (**`1M` context (`4.0x` stock)**, `113.2` `GEO_JSON`, `104.1` `C3` at `1M` / `105.2` pk, `2,878` PF16k / `2,901` PF32k, **`512K` & `~1M` (`981K`) Verbatim Needles PASS**) live in **[`dgx-sparks/README.md`](dgx-sparks/README.md)**.
 
 ```bash
 # Configure node hostnames & MODEL_DIR in dgx-sparks/scripts/config.sh, then:

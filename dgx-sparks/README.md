@@ -6,16 +6,16 @@ Turnkey deployment guide for running **594B `Inkling-2-Small` (`2.55 bpw` EXL3)*
 
 Measured on the exact same `2x DGX Spark GB10` cluster (`2.55 bpw` EXL3 `shared_gu_in`):
 
-| Metric | Stock Baseline (`262K` ctx) | Live `spark-r11` (**`512K` ctx**) | Gain |
+| Metric | Stock Baseline (`256K` / `262,144` ctx) | Live `spark-r11` (**`1M` / `1,048,576` ctx**) | Gain |
 | :--- | :---: | :---: | :---: |
-| **Context Window** | `262K` (`int4` KV) | **`512K` (`2.25b` Anchor2 KV)** | **`2.0x`** (`7.6 / 13 GiB` free RAM) |
+| **Context Window** | `256K` (`262,144`, `int4` KV) | **`1M` (`1,048,576`, `2.25b` Anchor2 KV)** | **`4.0x`** (`5.0 / 10.5 GiB` free RAM) |
 | **JSON Tool Calls (`GEO_JSON`)** | `72.0 tok/s` | **`113.2 tok/s`** | **`+57.2%`** |
-| **`diff_patch` Zig / Avg (`P0098`)** | `68.7 tok/s` | **`113.0 Zig / 102.9 avg tok/s`** *(exact SHA)* | **`+57.8%` / `+49.8%`** |
-| **8-Task Agentic `GEO_ALL`** | `97.0 tok/s` (r9) | **`110.1 tok/s`** | **`+10.96%`** |
-| **3x Code Batch (`C3`)** | `66.2 tok/s` | **`100.6 avg / 105.2 peak tok/s`** | **`+58.9% peak`** |
-| **Decode Geomean (`DEC_GEO`)** | `49.9 tok/s` | **`71.15 avg / 72.7 peak tok/s`** | **`+45.8%`** |
-| **16k / 32k / 64k Prefill** | `2,330` / — / `2,357` | **`2,929` / `2,923.9` / `2,827.2 tok/s`** | **`+25.7%` PF16k** |
-| **Quality & Needles** | Baseline | **`Math 90% (9/10)` · `Code 100% (5/5)`** | **`78.5k` (`28.7s`) & `135k` (`52.6s`) PASS** |
+| **3x Code Batch (`C3`)** | `66.2 tok/s` | **`104.1 tok/s @ 1M`** *(105.2 peak)* | **`+57.3%`** |
+| **`diff_patch` Zig / Avg (`P0098`)** | `68.7 tok/s` (avg) | **`102.9 avg / 113.0 Zig tok/s`** *(lossless)* | **`+49.8%` / `+57.8%`** |
+| **Decode Geomean (`DEC_GEO`)** | `49.9 tok/s` | **`72.2 tok/s @ 1M`** *(`80.0` C1)* | **`+44.7%`** |
+| **16k / 32k / 64k Prefill** | `2,330` / — / `2,357` | **`2,878` / `2,901` / `2,781 tok/s`** *(`2,929` pk)* | **`+23.5%` PF16k** |
+| **`512K` & `~1M` Verbatim Needles** | OOMs above `262K` | **`511,135` (`280s`, `1,825 tok/s`) & `981,321` (`764s`, `1,285 tok/s`) PASS** | **6/6 PASS (`78K` to `981K`)** |
+| **Quality** | Baseline | **`Math 90% (9/10)` · `Code 100% (5/5)`** | **Zero regression at `1M`** |
 
 ## Active Spark Patch Stack (`0001–0085` + Blackwell Speed-Climb)
 
@@ -32,7 +32,7 @@ All 99 patches in `../patches/` apply cleanly onto `TensorFold@29b5f9385`. On `2
 
 ## Recommended `spark-r9` Runtime Environment
 
-Set these alongside your standard `dgx-sparks/start.sh` RoCE cluster config (`--kv-cache int4`, `CONTEXT=524288`):
+Set these alongside your standard `dgx-sparks/start.sh` RoCE cluster config (`--kv-cache int4`, `CONTEXT=1048576` for full `1M` context, or `524288` for extra RAM headroom):
 
 ```bash
 export TF_ROCE=1
