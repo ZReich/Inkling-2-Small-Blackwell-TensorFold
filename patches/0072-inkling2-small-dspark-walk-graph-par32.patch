@@ -1,0 +1,359 @@
+From df56d2f661452bc1fe154a6d49c70b80b8c83e86 Mon Sep 17 00:00:00 2001
+From: MiaAI-Lab <MiaAI-Lab@users.noreply.github.com>
+Date: Tue, 1 Dec 2026 17:06:08 +0200
+Subject: [PATCH] 0072: DSpark walkBatch CUDA graph, 32-lane parallel
+ vocab8_pick (1.59x-1.84x), batched kappa_r7
+
+---
+ zig/kernels/cuda/inkling2/mtp.cu     | 153 ++++++++++++++++++++++-----
+ zig/src/families/inkling2/dspark.zig |  69 ++++++++++--
+ 2 files changed, 188 insertions(+), 34 deletions(-)
+
+diff --git a/zig/kernels/cuda/inkling2/mtp.cu b/zig/kernels/cuda/inkling2/mtp.cu
+index d37063c..c03954f 100644
+--- a/zig/kernels/cuda/inkling2/mtp.cu
++++ b/zig/kernels/cuda/inkling2/mtp.cu
+@@ -405,6 +405,88 @@ extern "C" __global__ void __launch_bounds__(256) tf_ink2s_kappa_r7(const uint16
+     kappaFixed<7, 4608>(hidden, f, W, bias, out, R);
+ }
+ 
++// Batched kappa_r7: computes kappa[b][0..6][o] for all B <= 4 streams in one launch, reading 14.94 MB W once
++// with coalesced uint4 loads (saves (B-1) * 14.94 MB DRAM and B-1 launches per hold).
++extern "C" __global__ void __launch_bounds__(256)
++tf_ink2s_kappa_r7_batch(const uint16_t* __restrict__ hidden, long long hidden_stride,
++                        const unsigned long long* __restrict__ newests,
++                        const uint16_t* __restrict__ W, const uint16_t* __restrict__ bias,
++                        float* __restrict__ out, long long out_stride, int B, int R) {
++    using namespace ink2s;
++    constexpr int RF = 7;
++    constexpr int CF = 4608;
++    constexpr int kMaxB = 4;
++    const int o = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5), lane = threadIdx.x & 31;
++    if (o >= 3 * R) return;
++    const uint16_t* w = W + static_cast<size_t>(o) * (2 * R + 2 * CF) + 2 * R;
++    float acc[kMaxB][RF];
++#pragma unroll
++    for (int b = 0; b < kMaxB; ++b)
++#pragma unroll
++        for (int r = 0; r < RF; ++r) acc[b][r] = 0.0f;
++    float fsum[kMaxB];
++#pragma unroll
++    for (int b = 0; b < kMaxB; ++b) fsum[b] = 0.0f;
++
++    const uint4* wv = reinterpret_cast<const uint4*>(w);
++    for (int k = lane; k < CF / 8; k += 32) {
++        const uint4 ww = wv[k];
++        const uint32_t wu[4] = {ww.x, ww.y, ww.z, ww.w};
++        float wf[8];
++#pragma unroll
++        for (int i = 0; i < 4; ++i) {
++            wf[2 * i]     = bf(static_cast<uint16_t>(wu[i] & 0xffffu));
++            wf[2 * i + 1] = bf(static_cast<uint16_t>(wu[i] >> 16));
++        }
++        for (int b = 0; b < B; ++b) {
++            const uint16_t* hb = hidden + static_cast<size_t>(b) * hidden_stride;
++#pragma unroll
++            for (int r = 0; r < RF; ++r) {
++                const uint4 hv = reinterpret_cast<const uint4*>(hb + static_cast<size_t>(r) * CF)[k];
++                const uint32_t hu[4] = {hv.x, hv.y, hv.z, hv.w};
++#pragma unroll
++                for (int i = 0; i < 4; ++i) {
++                    acc[b][r] += wf[2 * i]     * bf(static_cast<uint16_t>(hu[i] & 0xffffu));
++                    acc[b][r] += wf[2 * i + 1] * bf(static_cast<uint16_t>(hu[i] >> 16));
++                }
++            }
++        }
++    }
++
++    const uint4* wf_v = reinterpret_cast<const uint4*>(w + CF);
++    for (int k = lane; k < CF / 8; k += 32) {
++        const uint4 ww = wf_v[k];
++        const uint32_t wu[4] = {ww.x, ww.y, ww.z, ww.w};
++        float wf[8];
++#pragma unroll
++        for (int i = 0; i < 4; ++i) {
++            wf[2 * i]     = bf(static_cast<uint16_t>(wu[i] & 0xffffu));
++            wf[2 * i + 1] = bf(static_cast<uint16_t>(wu[i] >> 16));
++        }
++        for (int b = 0; b < B; ++b) {
++            const uint16_t* fb = reinterpret_cast<const uint16_t*>(newests[b]);
++            const uint4 fv = reinterpret_cast<const uint4*>(fb)[k];
++            const uint32_t fu[4] = {fv.x, fv.y, fv.z, fv.w};
++#pragma unroll
++            for (int i = 0; i < 4; ++i) {
++                fsum[b] += wf[2 * i]     * bf(static_cast<uint16_t>(fu[i] & 0xffffu));
++                fsum[b] += wf[2 * i + 1] * bf(static_cast<uint16_t>(fu[i] >> 16));
++            }
++        }
++    }
++
++    const float bo = bf(bias[o]);
++    for (int b = 0; b < B; ++b) {
++        const float fs = tf_common::warp_sum(fsum[b]);
++        float* ob = out + static_cast<size_t>(b) * out_stride;
++#pragma unroll
++        for (int r = 0; r < RF; ++r) {
++            const float s = tf_common::warp_sum(acc[b][r]);
++            if (lane == 0) ob[static_cast<size_t>(r) * 3 * R + o] = s + fs + bo;
++        }
++    }
++}
++
+ // A recurrence step's raw sums: raw[o] = ctx[j][o] + rnn_proj[o, :2R] . [state (0 at j = 0), w1[walk[j]]].
+ // A warp an output, 8 outputs a block (96 blocks for 3R = 768); blockIdx.y a held stream: its walk walks[y], its
+ // ctx rows ctx_stride floats apart, its state, raw and latent R, 3R and R apart.
+@@ -1299,32 +1381,42 @@ tf_ink2s_vocab8_pick(const uint16_t* __restrict__ base, long long base_stride,
+         lse[st] = 0.0f;
+     }
+ 
+-    for (int v = v0 + warp; v < v1; v += 8) {
+-        const uint2 pv = reinterpret_cast<const uint2*>(phi + static_cast<size_t>(v) * 256)[lane];
+-        float p[8];
++    // 4 batches of 32 vocab items per warp (= 128 items/warp, 1024 items/block): all 32 lanes run tanhf + __expf in parallel!
++    for (int vb = v0 + warp; vb < v1; vb += 8 * 32) {
++        float my_s[kMaxSt];
++        const int my_v = vb + 8 * lane;
++        for (int k = 0; k < 32; ++k) {
++            const int v = vb + 8 * k;
++            if (v >= v1) break;
++            const uint2 pv = reinterpret_cast<const uint2*>(phi + static_cast<size_t>(v) * 256)[lane];
++            float p[8];
+ #pragma unroll
+-        for (int i = 0; i < 4; ++i) {
+-            const __half2_raw r = __nv_cvt_fp8x2_to_halfraw2(
+-                static_cast<__nv_fp8x2_storage_t>(((i < 2 ? pv.x : pv.y) >> (16 * (i % 2))) & 0xffffu), __NV_E4M3);
+-            p[2 * i]     = __half2float(__half(__half_raw{r.x}));
+-            p[2 * i + 1] = __half2float(__half(__half_raw{r.y}));
+-        }
+-        const float bt = bf(beta[v]), sc = scales[v];
+-        for (int st = 0; st < n; ++st) {
+-            float s = 0.0f;
++            for (int i = 0; i < 4; ++i) {
++                const __half2_raw r = __nv_cvt_fp8x2_to_halfraw2(
++                    static_cast<__nv_fp8x2_storage_t>(((i < 2 ? pv.x : pv.y) >> (16 * (i % 2))) & 0xffffu), __NV_E4M3);
++                p[2 * i]     = __half2float(__half(__half_raw{r.x}));
++                p[2 * i + 1] = __half2float(__half(__half_raw{r.y}));
++            }
++            for (int st = 0; st < n; ++st) {
++                float s = 0.0f;
+ #pragma unroll
+-            for (int i = 0; i < 8; ++i) s += p[i] * lat[st][i];
+-            s = tf_common::warp_sum(s) * sc;
+-            if (lane == 0 && v < valid) {
+-                const float b = bfr(s + bt);
+-                const float xv = bfr(bf(base[static_cast<size_t>(st) * base_stride + v]) + b);
++                for (int i = 0; i < 8; ++i) s += p[i] * lat[st][i];
++                s = tf_common::warp_sum(s);
++                if (lane == k) my_s[st] = s;
++            }
++        }
++        if (my_v < v1 && my_v < valid) {
++            const float bt = bf(beta[my_v]), sc = scales[my_v];
++            for (int st = 0; st < n; ++st) {
++                const float b = bfr(my_s[st] * sc + bt);
++                const float xv = bfr(bf(base[static_cast<size_t>(st) * base_stride + my_v]) + b);
+                 const float val = bfr(tanhf(xv / cap) * cap);
+                 if (val > bv[st]) {
+                     if (sums) lse[st] = (bv[st] == -INFINITY ? 0.0f : lse[st] * __expf(bv[st] - val)) + 1.0f;
+                     bv[st] = val;
+-                    bi[st] = v;
++                    bi[st] = my_v;
+                 } else {
+-                    if (val == bv[st] && v < bi[st]) bi[st] = v;
++                    if (val == bv[st] && my_v < bi[st]) bi[st] = my_v;
+                     if (sums) lse[st] += __expf(val - bv[st]);
+                 }
+             }
+@@ -1334,11 +1426,24 @@ tf_ink2s_vocab8_pick(const uint16_t* __restrict__ base, long long base_stride,
+     __shared__ float sv[kMaxSt][8];
+     __shared__ int si[kMaxSt][8];
+     __shared__ float sl[kMaxSt][8];
+-    if (lane == 0) {
+-        for (int st = 0; st < n; ++st) {
+-            sv[st][warp] = bv[st];
+-            si[st][warp] = bi[st];
+-            sl[st][warp] = lse[st];
++    for (int st = 0; st < n; ++st) {
++        float m = bv[st];
++        int mi = bi[st];
++#pragma unroll
++        for (int off = 16; off > 0; off >>= 1) {
++            float om = __shfl_xor_sync(0xffffffffu, m, off);
++            int omi = __shfl_xor_sync(0xffffffffu, mi, off);
++            better(m, mi, om, omi);
++        }
++        float ls = 0.0f;
++        if (sums) {
++            ls = (bv[st] != -INFINITY && m != -INFINITY) ? lse[st] * __expf(bv[st] - m) : 0.0f;
++            ls = tf_common::warp_sum(ls);
++        }
++        if (lane == 0) {
++            sv[st][warp] = m;
++            si[st][warp] = mi;
++            sl[st][warp] = ls;
+         }
+     }
+     __syncthreads();
+diff --git a/zig/src/families/inkling2/dspark.zig b/zig/src/families/inkling2/dspark.zig
+index 3d8e3a9..8c5842f 100644
+--- a/zig/src/families/inkling2/dspark.zig
++++ b/zig/src/families/inkling2/dspark.zig
+@@ -154,6 +154,7 @@ const Kernels = struct {
+     swiglu: cuda.Function,
+     kappa: cuda.Function,
+     kappa_f: ?cuda.Function = null, // TF_INKLING2_KAPPA_FIXED: tf_ink2s_kappa_r7 (7 rows, C 4608 fixed)
++    kappa_batch: cuda.Function, // tf_ink2s_kappa_r7_batch: batched across B<=4 streams (reads 14.94 MB rnn once)
+     rnn_raw: cuda.Function,
+     rnn_gate: cuda.Function,
+     vocab: cuda.Function,
+@@ -206,6 +207,7 @@ const Kernels = struct {
+         k.attn_tc_fp8 = try mod.function("tf_ink2s_attn_tc_fp8");
+         k.resnorm_parts = try mod.function("tf_ink2s_resnorm_parts");
+         k.kappa_f = if (try @import("sys").environment.read(bool, "TF_INKLING2_KAPPA_FIXED", true)) try mod.function("tf_ink2s_kappa_r7") else null;
++        k.kappa_batch = try mod.function("tf_ink2s_kappa_r7_batch");
+         k.resnorm_parts_c = if (try @import("sys").environment.read(bool, "TF_INKLING2_RESNORM_PARTS_C", true)) try mod.function("tf_ink2s_resnorm_parts_c") else null;
+         k.pick_local = try mod.function("tf_ink2s_pick_local");
+         k.pick_join = try mod.function("tf_ink2s_pick_join");
+@@ -258,6 +260,8 @@ const LaneState = struct {
+     chance_n: u32 = 0, // how many of them are valid (0: none)
+ };
+ 
++const WalkKey = struct { B: u8, n: u8 };
++
+ pub const Drafter = struct {
+     gpa: std.mem.Allocator,
+     d: *const cuda.Driver,
+@@ -307,6 +311,7 @@ pub const Drafter = struct {
+     anchor: u64 = 0, // bf16 [max_batch][H]
+     pend: u64 = 0, // int32 [max_batch]: the held streams' pending tokens
+     walks: u64 = 0, // u64 [max_batch]: the held streams' walks
++    newests: u64 = 0, // u64 [max_batch]: the held streams' newest f rows (for batched kappa_r7)
+     qkv: u64 = 0,
+     q: u64 = 0,
+     att: u64 = 0,
+@@ -350,6 +355,9 @@ pub const Drafter = struct {
+     batch_ms: [max_batch]f64 = @splat(0), // a timed hold pass of 1..max_batch blocks
+     hold_costs: [max_batch]HoldCost = undefined,
+     phi_q4: bool = false,
++    walk_graph_on: bool = false,
++    walk_gengine: cuda.graph_cache.CudaEngine = undefined,
++    walk_graphs: cuda.graph_cache.Cache(WalkKey) = undefined,
+ 
+     fn alloc(x: *Drafter, bytes: usize) !u64 {
+         var b = try DeviceBuffer.alloc(x.d, @max(bytes, 256));
+@@ -525,6 +533,10 @@ pub const Drafter = struct {
+         }
+         x.fp8 = try @import("sys").environment.read(bool, "TF_INKLING2_DSPARK_FP8", true);
+         x.q4 = x.fp8 and try @import("sys").environment.read(bool, "TF_INKLING2_DSPARK_Q4", true) and try e.d.currentCapability() >= 80;
++        x.walk_graph_on = try @import("sys").environment.read(bool, "TF_INKLING2_DSPARK_WALK_GRAPH", true);
++        x.walk_gengine = .{ .d = e.d };
++        x.walk_graphs = .init(gpa, x.walk_gengine.engine(), .{});
++        x.walk_graphs.name = "dspark walk";
+         if (split) |sp| {
+             if (!x.fp8) return error.DSparkSplitFp8; // native.splitFor refuses this first
+             x.part = try Part.of(sp.rank, sp.world);
+@@ -693,6 +705,7 @@ pub const Drafter = struct {
+         x.anchor = try x.alloc(max_batch * H * 2);
+         x.pend = try x.alloc(max_batch * 4);
+         x.walks = try x.alloc(max_batch * 8);
++        x.newests = try x.alloc(max_batch * 8);
+         x.qkv = try x.alloc(M * (qw + 2 * kvw) * 2);
+         x.q = try x.alloc(M * qw * 2);
+         x.att = try x.alloc(M * qw * 2);
+@@ -764,6 +777,7 @@ pub const Drafter = struct {
+     }
+ 
+     pub fn deinit(x: *Drafter) void {
++        x.walk_graphs.deinit();
+         x.lanes.deinit(x.gpa);
+         if (x.page_table_dev) |*b| b.free();
+         if (x.page_table_host.len > 0) x.gpa.free(x.page_table_host);
+@@ -1326,12 +1340,15 @@ pub const Drafter = struct {
+         const T = B * block;
+         var pend: [max_batch]i32 = undefined;
+         var walks: [max_batch]u64 = undefined;
++        var newests: [max_batch]u64 = undefined;
+         for (items, 0..) |it, b| {
+             pend[b] = @intCast(it.pending);
+             walks[b] = it.sl.walk;
++            newests[b] = it.sl.newest;
+         }
+         try cuda.copy_source.enqueue(x.d, x.pend, std.mem.sliceAsBytes(pend[0..B]), x.s);
+         try cuda.copy_source.enqueue(x.d, x.walks, std.mem.sliceAsBytes(walks[0..B]), x.s);
++        try cuda.copy_source.enqueue(x.d, x.newests, std.mem.sliceAsBytes(newests[0..B]), x.s);
+         try ops.embed(x.ops_k, x.s, x.pend, B, x.target.embed, x.target.embed_norm, x.anchor, H, x.eps);
+         var a: cuda.Args = .{};
+         for ([_]u64{ x.anchor, x.mask, x.x }) |v| a.add(v);
+@@ -1427,27 +1444,59 @@ pub const Drafter = struct {
+         // rows 1..7 of every block: the head's base logits (stream b's step j at row b * 8 + j; the other blocks'
+         // row 0 between them unread), and each stream's Markov contexts with its newest f
+         if (x.split != null) try x.headRows(x.x + H * 2, T - 1, x.base) else try x.matmul(x.x + H * 2, T - 1, x.unembed, x.base, true);
+-        for (items, 0..) |it, b| {
++        if (depth == 7 and H == 4608 and B <= max_batch) {
+             var k: cuda.Args = .{};
+-            for ([_]u64{ x.x + (b * block + 1) * H * 2, it.sl.newest, x.rnn, x.rnn_bias, x.kappa + b * depth * 3 * rank * 4 }) |v| k.add(v);
+-            k.add(@as(i32, depth));
+-            k.add(@as(i32, H));
++            k.add(x.x + H * 2);
++            k.add(@as(i64, block * H));
++            for ([_]u64{ x.newests, x.rnn, x.rnn_bias, x.kappa }) |v| k.add(v);
++            k.add(@as(i64, depth * 3 * rank));
++            k.add(@as(i32, @intCast(B)));
+             k.add(@as(i32, rank));
+-            // TF_INKLING2_KAPPA_FIXED: 7 rows at H 4608 take the fixed-count kernel (same bits)
+-            const kf = if (x.k.kappa_f) |f| (if (depth == 7 and H == 4608) f else x.k.kappa) else x.k.kappa;
+-            try go(kf, x.s, .{ .x = 3 * rank / 8 }, 256, &k);
++            try go(x.k.kappa_batch, x.s, .{ .x = 3 * rank / 8 }, 256, &k);
++        } else {
++            for (items, 0..) |it, b| {
++                var k: cuda.Args = .{};
++                for ([_]u64{ x.x + (b * block + 1) * H * 2, it.sl.newest, x.rnn, x.rnn_bias, x.kappa + b * depth * 3 * rank * 4 }) |v| k.add(v);
++                k.add(@as(i32, depth));
++                k.add(@as(i32, H));
++                k.add(@as(i32, rank));
++                // TF_INKLING2_KAPPA_FIXED: 7 rows at H 4608 take the fixed-count kernel (same bits)
++                const kf = if (x.k.kappa_f) |f| (if (depth == 7 and H == 4608) f else x.k.kappa) else x.k.kappa;
++                try go(kf, x.s, .{ .x = 3 * rank / 8 }, 256, &k);
++            }
+         }
+     }
+ 
+     /// Greedy drafts for every held stream, its deepest's steps: each step's states and latents, the folded logits
+     /// (the FP8 phi read once for all streams), each stream's pick into its walk[j + 1] (past a stream's own depth: unread).
+     fn walkBatch(x: *Drafter, items: []const BatchItem) !void {
+-        const V = x.nv; // split: this rank's rows; the picks cross below
+         const B = items.len;
+-        const fused_vp = x.phi8 != 0;
+-        const parts = if (fused_vp) vocabPickParts(V) else pickParts(V);
+         var n: usize = 0;
+         for (items) |it| n = @max(n, it.n);
++        if (n == 0) return;
++        if (x.walk_graph_on) {
++            const Body = struct {
++                x: *Drafter,
++                B: usize,
++                n: usize,
++                fn run(ptr: *anyopaque, _: cuda.Stream) anyerror!void {
++                    const self_p: *@This() = @ptrCast(@alignCast(ptr));
++                    try self_p.x.walkBatchLaunch(self_p.B, self_p.n);
++                }
++            };
++            var body: Body = .{ .x = x, .B = B, .n = n };
++            const key: WalkKey = .{ .B = @intCast(B), .n = @intCast(n) };
++            const print = cuda.graph_cache.fingerprintOf(&.{ x.kappa, x.walks, x.base, x.phi8, x.picks, x.pairs });
++            _ = try x.walk_graphs.run(key, x.s, print, .{ .ctx = &body, .run = Body.run });
++            return;
++        }
++        try x.walkBatchLaunch(B, n);
++    }
++
++    fn walkBatchLaunch(x: *Drafter, B: usize, n: usize) !void {
++        const V = x.nv; // split: this rank's rows; the picks cross below
++        const fused_vp = x.phi8 != 0;
++        const parts = if (fused_vp) vocabPickParts(V) else pickParts(V);
+         for (0..n) |j| {
+             var a: cuda.Args = .{};
+             a.add(x.kappa);
+-- 
+2.43.0
+

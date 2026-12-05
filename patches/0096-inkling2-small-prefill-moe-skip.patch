@@ -1,0 +1,288 @@
+From 4d9b516548308fc1c1dbdfde62dd3337e01d662b Mon Sep 17 00:00:00 2001
+From: Zach Reichert <ZReich@users.noreply.github.com>
+Date: Fri, 4 Dec 2026 16:05:43 +0000
+Subject: [PATCH] 0096: inkling2-small: EXP-042-Norm middle-layer prefill MoE
+ token skip (TF_INKLING2_PREFILL_MOE_SKIP)
+
+---
+ zig/kernels/cuda/exl3_experts.cu        |   2 +
+ zig/kernels/cuda/inkling2/exl3_mxfp8.cu |   1 +
+ zig/kernels/cuda/inkling2/ops.cu        | 106 ++++++++++++++++++++++++
+ zig/src/families/inkling2/engine.zig    |   4 +
+ zig/src/families/inkling2/forward.zig   |   3 +
+ zig/src/families/inkling2/ops.zig       |  54 ++++++++++++
+ zig/src/platform/environment.zig        |   4 +
+ 7 files changed, 174 insertions(+)
+
+diff --git a/zig/kernels/cuda/exl3_experts.cu b/zig/kernels/cuda/exl3_experts.cu
+index eec04e8..6584780 100644
+--- a/zig/kernels/cuda/exl3_experts.cu
++++ b/zig/kernels/cuda/exl3_experts.cu
+@@ -490,6 +490,7 @@ extern "C" __global__ void tf_exl3_slots_combine(const float* __restrict__ y, co
+     float acc[4] = {0.f, 0.f, 0.f, 0.f};
+     for (int q = 0; q < slots; ++q) {
+         const float w = wts[r * slots + q];
++        if (w == 0.f) continue;
+         const float4 u = *reinterpret_cast<const float4*>(y + ((size_t)r * slots + q) * D + n);
+         acc[0] = fmaf(w, u.x, acc[0]);
+         acc[1] = fmaf(w, u.y, acc[1]);
+@@ -665,6 +666,7 @@ __device__ __forceinline__ void down_fuse_arrive(const DownFuse& f, const float*
+ #pragma unroll
+             for (int q = 0; q < FUSE_SLOTS; ++q) {
+                 const float wq = w[q];
++                if (wq == 0.f) continue;
+                 const float4 u = __ldcg(reinterpret_cast<const float4*>(yr + (size_t)q * D + n));
+                 a[0] = fmaf(wq, u.x, a[0]);
+                 a[1] = fmaf(wq, u.y, a[1]);
+diff --git a/zig/kernels/cuda/inkling2/exl3_mxfp8.cu b/zig/kernels/cuda/inkling2/exl3_mxfp8.cu
+index b1d6a87..e6bb0d5 100644
+--- a/zig/kernels/cuda/inkling2/exl3_mxfp8.cu
++++ b/zig/kernels/cuda/inkling2/exl3_mxfp8.cu
+@@ -354,6 +354,7 @@ __device__ __forceinline__ void down_fuse_arrive(const DownFuse& f, const __nv_b
+ #pragma unroll
+             for (int q = 0; q < FUSE_SLOTS; ++q) {
+                 const float wq = w[q];
++                if (wq == 0.f) continue;
+                 const uint2 u = __ldcg(reinterpret_cast<const uint2*>(yr + static_cast<size_t>(q) * D + n));
+                 const float2 f0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&u.x));
+                 const float2 f1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&u.y));
+diff --git a/zig/kernels/cuda/inkling2/ops.cu b/zig/kernels/cuda/inkling2/ops.cu
+index 76e252b..bd37bdf 100644
+--- a/zig/kernels/cuda/inkling2/ops.cu
++++ b/zig/kernels/cuda/inkling2/ops.cu
+@@ -2139,3 +2139,109 @@ tf_ink2_free_ride(int* __restrict__ pick, float* __restrict__ wts,
+         }
+     }
+ }
++
++// EXP-042-Norm: per-row squared L2 norm of BF16 MoE input as order-preserving uint32 key.
++extern "C" __global__ void __launch_bounds__(256)
++tf_ink2_row_norm_sq(const uint16_t* __restrict__ x, uint32_t* __restrict__ keys, int rows, int C) {
++    const int row = static_cast<int>(blockIdx.x);
++    if (row >= rows) return;
++    const int tid = static_cast<int>(threadIdx.x);
++    const uint16_t* xr = x + static_cast<size_t>(row) * C;
++    float ss = 0.0f;
++    if ((C & 7) == 0) {
++        const uint4* x8 = reinterpret_cast<const uint4*>(xr);
++        const int n8 = C >> 3;
++        for (int i = tid; i < n8; i += 256) {
++            const uint4 u = x8[i];
++            const float2 f0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&u.x));
++            const float2 f1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&u.y));
++            const float2 f2 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&u.z));
++            const float2 f3 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&u.w));
++            ss += f0.x * f0.x + f0.y * f0.y + f1.x * f1.x + f1.y * f1.y;
++            ss += f2.x * f2.x + f2.y * f2.y + f3.x * f3.x + f3.y * f3.y;
++        }
++    } else {
++        for (int i = tid; i < C; i += 256) {
++            const float v = bf(xr[i]);
++            ss += v * v;
++        }
++    }
++    __shared__ float sh[8];
++#pragma unroll
++    for (int o = 16; o > 0; o >>= 1) ss += __shfl_xor_sync(0xffffffffu, ss, o);
++    if ((tid & 31) == 0) sh[tid >> 5] = ss;
++    __syncthreads();
++    if (tid == 0) {
++        float tot = 0.0f;
++#pragma unroll
++        for (int w = 0; w < 8; ++w) tot += sh[w];
++        keys[row] = (tot == tot && tot >= 0.0f) ? __float_as_uint(tot) : 0x7f800000u;
++    }
++}
++
++// EXP-042-Norm: exact 4-pass radix select skipping lowest P% prefill MoE tokens (preserving head/tail).
++extern "C" __global__ void __launch_bounds__(256)
++tf_ink2_prefill_moe_skip(const uint32_t* __restrict__ keys, int* __restrict__ pick, float* __restrict__ wts,
++                         int rows, int E, int K, int skip_pct, int keep_head, int keep_tail) {
++    const int r0 = keep_head;
++    const int r1 = rows - keep_tail;
++    if (r1 <= r0 || skip_pct <= 0 || skip_pct >= 100 || K <= 0 || K > 16) return;
++    const int target = ((r1 - r0) * skip_pct) / 100;
++    if (target <= 0) return;
++    __shared__ uint32_t hist[256];
++    __shared__ uint32_t sh_sel[2];
++    __shared__ int sh_wc[8];
++    const int tid = static_cast<int>(threadIdx.x);
++    uint32_t prefix = 0u;
++    int rem = target;
++    for (int pass = 0; pass < 4; ++pass) {
++        const int shift = 24 - pass * 8;
++        const uint32_t mask = (pass == 0) ? 0u : (~0u << (shift + 8));
++        hist[tid] = 0u;
++        __syncthreads();
++        for (int r = r0 + tid; r < r1; r += 256) {
++            const uint32_t k = keys[r];
++            if ((k & mask) == prefix) atomicAdd(&hist[(k >> shift) & 255u], 1u);
++        }
++        __syncthreads();
++        if (tid == 0) {
++            int acc = 0;
++            int b = 0;
++            for (; b < 255; ++b) {
++                const int c = static_cast<int>(hist[b]);
++                if (acc + c > rem) break;
++                acc += c;
++            }
++            rem -= acc;
++            sh_sel[0] = static_cast<uint32_t>(b);
++            sh_sel[1] = static_cast<uint32_t>(rem);
++        }
++        __syncthreads();
++        prefix |= (sh_sel[0] << shift);
++        rem = static_cast<int>(sh_sel[1]);
++    }
++    const uint32_t thresh = prefix;
++    int tie_seen = 0;
++    const int warp = tid >> 5;
++    const int lane = tid & 31;
++    for (int base = r0; base < r1; base += 256) {
++        const int r = base + tid;
++        const bool eq = (r < r1) && (keys[r] == thresh);
++        const unsigned m = __ballot_sync(0xffffffffu, eq);
++        if (lane == 0) sh_wc[warp] = __popc(m);
++        __syncthreads();
++        int w_off = 0;
++        for (int w = 0; w < warp; ++w) w_off += sh_wc[w];
++        const int l_off = __popc(m & ((1u << lane) - 1u));
++        const int rank = tie_seen + w_off + l_off;
++        if (r < r1 && (keys[r] < thresh || (eq && rank < rem))) {
++            const int p0 = r * K;
++            for (int j = 0; j < K; ++j) {
++                pick[p0 + j] = E;
++                wts[p0 + j] = 0.0f;
++            }
++        }
++        __syncthreads();
++        for (int w = 0; w < 8; ++w) tie_seen += sh_wc[w];
++    }
++}
+diff --git a/zig/src/families/inkling2/engine.zig b/zig/src/families/inkling2/engine.zig
+index ca65497..85ddae5 100644
+--- a/zig/src/families/inkling2/engine.zig
++++ b/zig/src/families/inkling2/engine.zig
+@@ -128,6 +128,10 @@ pub const Engine = struct {
+         if (lp.l2_stage) std.log.info("inkling2: TF_INKLING2_L2_STAGE=1: decode stages each layer's 8-bit o and its router into L2 from the side stream (hints, the same bits)", .{});
+         std.log.info("inkling2: TF_INKLING2_MOE_PIPE={d}: {s}", .{ @intFromBool(e.m.ops.moe_pipe), if (e.m.ops.moe_pipe) "prompt experts exchanges run in row chunks beside their slot combines (the same bits)" else "prompt experts exchanges follow their slot combines" });
+         if (e.m.ops.free_ride_on) std.log.info("inkling2: TF_INKLING2_FREE_RIDE=1: batch-aware singleton tail pruning (k_min={d}, p_core={d}%, renorm={d}, b1={d})", .{ e.m.ops.free_ride_kmin, @as(u32, @intFromFloat(@round(e.m.ops.free_ride_pcore * 100.0))), @intFromBool(e.m.ops.free_ride_renorm), @intFromBool(e.m.ops.free_ride_b1) });
++        if (e.m.ops.prefill_moe_skip_tiera > 0) {
++            const mid: u32 = switch (e.m.ops.prefill_moe_skip_tiera) { 1 => 50, 2 => 55, else => 60 };
++            std.log.info("inkling2: TF_INKLING2_PREFILL_MOE_SKIP_TIERA={d} (EXP-069): global-boundary-protected Tier-A skip (40/{d}/45/30%, 0% global, rows>=256)", .{ e.m.ops.prefill_moe_skip_tiera, mid });
++        } else if (e.m.ops.prefill_moe_skip > 0) std.log.info("inkling2: TF_INKLING2_PREFILL_MOE_SKIP={d}%: middle-layer prefill MoE norm skip (L{d}..L{d}, rows>=256)", .{ e.m.ops.prefill_moe_skip, e.m.ops.prefill_moe_skip_lo, e.m.ops.prefill_moe_skip_hi });
+         if (e.m.ops.moe_half) std.log.info("inkling2: TF_INKLING2_MOE_HALF=1: prompt experts swaps run beside the combine of the rank's own rows (the same bits)", .{});
+         std.log.info("inkling2: TF_INKLING2_ROW_REDUCE={d}: {s}", .{ @intFromBool(e.m.ops.row_reduce), if (e.m.ops.row_reduce) "ordered prompt reduces own whole rows (no column split or join, the same bits)" else "ordered prompt reduces own column slices" });
+         std.log.info("inkling2: TF_INKLING2_ROUTER_TILES2={d}: {s}", .{ @intFromBool(e.m.ops.tiles2), if (e.m.ops.tiles2) "prompt rows' router row dots take tf_ink2_rowdot_tiles2 (the same bits)" else "prompt rows' router row dots take tf_ink2_rowdot_tiles" });
+diff --git a/zig/src/families/inkling2/forward.zig b/zig/src/families/inkling2/forward.zig
+index 354964b..f0ee3cb 100644
+--- a/zig/src/families/inkling2/forward.zig
++++ b/zig/src/families/inkling2/forward.zig
+@@ -1500,6 +1500,9 @@ pub const Forward = struct {
+             }
+             if (f.decode and (n >= 2 or k.free_ride_b1) and k.free_ride_on and l.experts == .exl3) {
+                 try ops.freeRide(k, s, b.pick, b.wts, n, c.experts, c.topk);
++            } else if (!f.decode and n >= 256 and l.experts == .exl3) {
++                const spct = ops.prefillSkipPct(k, i, global, f.w.layers.len);
++                if (spct > 0) try ops.prefillMoeSkip(k, s, b.normed, b.scores, b.pick, b.wts, n, h, c.experts, c.topk, spct);
+             }
+             const out = f.slot(b.moe, n);
+             // TF_INKLING2_MOE_PIPE: one tiled experts call leaves its slot combine to pipedReduce
+diff --git a/zig/src/families/inkling2/ops.zig b/zig/src/families/inkling2/ops.zig
+index 7284702..40371e8 100644
+--- a/zig/src/families/inkling2/ops.zig
++++ b/zig/src/families/inkling2/ops.zig
+@@ -114,6 +114,12 @@ pub const Kernels = struct {
+     free_ride_pcore: f32, // TF_INKLING2_FREE_RIDE_PCORE / 100.0 (default 80 -> 0.80)
+     free_ride_renorm: bool, // TF_INKLING2_FREE_RIDE_RENORM (default 0: leave kept weights untouched, EXP-030)
+     free_ride_b1: bool, // TF_INKLING2_FREE_RIDE_B1 (default 0: rows>=2 only; 1: also prune n==1 tail)
++    row_norm_sq: cuda.Function, // tf_ink2_row_norm_sq: EXP-042-Norm per-row squared L2 norm
++    prefill_moe_skip_fn: cuda.Function, // tf_ink2_prefill_moe_skip: EXP-042-Norm bottom-P% token skip
++    prefill_moe_skip: u32, // TF_INKLING2_PREFILL_MOE_SKIP (0..50, default 0: bit-exact off)
++    prefill_moe_skip_lo: usize, // TF_INKLING2_PREFILL_MOE_SKIP_LO (default 12)
++    prefill_moe_skip_hi: usize, // TF_INKLING2_PREFILL_MOE_SKIP_HI (default 35)
++    prefill_moe_skip_tiera: u32, // TF_INKLING2_PREFILL_MOE_SKIP_TIERA (0: off, 1: 50%, 2: 55%, 3: 60% global-protected)
+     conv: cuda.Function,
+     softcap: cuda.Function,
+     top1: cuda.Function,
+@@ -204,6 +210,12 @@ pub const Kernels = struct {
+             .free_ride_pcore = @as(f32, @floatFromInt(@min(@as(u32, 100), try @import("sys").environment.read(u32, "TF_INKLING2_FREE_RIDE_PCORE", 80)))) / 100.0,
+             .free_ride_renorm = try @import("sys").environment.read(bool, "TF_INKLING2_FREE_RIDE_RENORM", false),
+             .free_ride_b1 = try @import("sys").environment.read(bool, "TF_INKLING2_FREE_RIDE_B1", false),
++            .row_norm_sq = try mod.function("tf_ink2_row_norm_sq"),
++            .prefill_moe_skip_fn = try mod.function("tf_ink2_prefill_moe_skip"),
++            .prefill_moe_skip = @min(@as(u32, 75), try @import("sys").environment.read(u32, "TF_INKLING2_PREFILL_MOE_SKIP", 0)),
++            .prefill_moe_skip_lo = try @import("sys").environment.read(u32, "TF_INKLING2_PREFILL_MOE_SKIP_LO", 12),
++            .prefill_moe_skip_hi = try @import("sys").environment.read(u32, "TF_INKLING2_PREFILL_MOE_SKIP_HI", 35),
++            .prefill_moe_skip_tiera = @min(@as(u32, 3), try @import("sys").environment.read(u32, "TF_INKLING2_PREFILL_MOE_SKIP_TIERA", 0)),
+             .conv = try mod.function("tf_ink2_conv"),
+             .softcap = try mod.function("tf_ink2_softcap"),
+             .top1 = try mod.function("tf_ink2_top1"),
+@@ -584,6 +596,48 @@ pub fn freeRide(k: *const Kernels, s: cuda.Stream, pick: u64, wts: u64, rows: us
+     try goDep(k, k.free_ride, s, .{ .x = 1 }, 256, &a);
+ }
+ 
++/// Per-layer prefill MoE skip percent: EXP-069 global-boundary-protected Tier-A schedule or uniform EXP-042-Norm.
++pub fn prefillSkipPct(k: *const Kernels, layer: usize, is_global: bool, n_layers: usize) u32 {
++    if (k.prefill_moe_skip_tiera > 0) {
++        if (is_global or n_layers == 0) return 0;
++        const l48 = if (n_layers == 48) layer else (layer * 48) / n_layers;
++        const mid: u32 = switch (k.prefill_moe_skip_tiera) {
++            1 => 50,
++            2 => 55,
++            else => 60,
++        };
++        if (l48 >= 12 and l48 <= 16) return 40;
++        if (l48 >= 18 and l48 <= 28) return mid;
++        if (l48 >= 30 and l48 <= 34) return 45;
++        if (l48 >= 36 and l48 <= 40) return 30;
++        return 0;
++    }
++    if (k.prefill_moe_skip > 0 and layer >= k.prefill_moe_skip_lo and layer <= k.prefill_moe_skip_hi) return k.prefill_moe_skip;
++    return 0;
++}
++
++/// EXP-042-Norm / EXP-069: skip lowest skip_pct% long-prefill MoE tokens by ||x||_2 while preserving head/tail and KV.
++pub fn prefillMoeSkip(k: *const Kernels, s: cuda.Stream, x: u64, keys: u64, pick: u64, wts: u64, rows: usize, c: usize, experts: usize, top: usize, skip_pct: u32) !void {
++    if (skip_pct == 0 or rows < 256 or experts > 512 or top > 16) return;
++    var a1: cuda.Args = .{};
++    a1.add(x);
++    a1.add(keys);
++    a1.add(int(rows));
++    a1.add(int(c));
++    try go(k.row_norm_sq, s, .{ .x = @intCast(rows) }, 256, &a1);
++    var a2: cuda.Args = .{};
++    a2.add(keys);
++    a2.add(pick);
++    a2.add(wts);
++    a2.add(int(rows));
++    a2.add(int(experts));
++    a2.add(int(top));
++    a2.add(@as(i32, @intCast(skip_pct)));
++    a2.add(@as(i32, 4));
++    a2.add(@as(i32, 4));
++    try go(k.prefill_moe_skip_fn, s, .{ .x = 1 }, 256, &a2);
++}
++
+ /// A short convolution over each of `streams` streams' rows, their states carried (ops.cu's tf_ink2_conv).
+ pub fn conv(k: *const Kernels, s: cuda.Stream, c: ConvArgs, streams: usize) !void {
+     var a: cuda.Args = .{};
+diff --git a/zig/src/platform/environment.zig b/zig/src/platform/environment.zig
+index e08eb01..63c7084 100644
+--- a/zig/src/platform/environment.zig
++++ b/zig/src/platform/environment.zig
+@@ -258,6 +258,10 @@ pub const rules = [_]Rule{
+     .{ .name = "TF_INKLING2_FREE_RIDE_PCORE", .scope = .inkling2, .kind = .u32, .forms = "0 to 100: cumulative routing mass percent floor for singleton retention under TF_INKLING2_FREE_RIDE=1; unset or blank is 80" },
+     .{ .name = "TF_INKLING2_FREE_RIDE_RENORM", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (0: leave kept router weights untouched [EXP-030, default]; 1: renormalize kept weights to original sum)" },
+     .{ .name = "TF_INKLING2_FREE_RIDE_B1", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (0: decode verify rows>=2 only [default]; 1: also prune low-mass tail on B=1 undrafted decode)" },
++    .{ .name = "TF_INKLING2_PREFILL_MOE_SKIP", .scope = .inkling2, .kind = .u32, .forms = "0 to 50: percent of middle-layer long-prefill (>=256 rows) MoE tokens skipped by lowest ||x||_2 (EXP-042-Norm); unset or blank is 0" },
++    .{ .name = "TF_INKLING2_PREFILL_MOE_SKIP_LO", .scope = .inkling2, .kind = .u32, .forms = "first layer index (inclusive) for TF_INKLING2_PREFILL_MOE_SKIP; unset or blank is 12" },
++    .{ .name = "TF_INKLING2_PREFILL_MOE_SKIP_HI", .scope = .inkling2, .kind = .u32, .forms = "last layer index (inclusive) for TF_INKLING2_PREFILL_MOE_SKIP; unset or blank is 35" },
++    .{ .name = "TF_INKLING2_PREFILL_MOE_SKIP_TIERA", .scope = .inkling2, .kind = .u32, .forms = "0 to 3: EXP-069 global-boundary-protected Tier-A prefill MoE skip schedule (0: off, 1: 40/50/45/30, 2: 40/55/45/30, 3: 40/60/45/30; 0% on global layers)" },
+     .{ .name = "TF_INKLING2_ROW_REDUCE", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: a prompt call's ordered TP reduce gives each rank whole rows, no column split or join, the same bits; unset or blank is 1)" },
+     .{ .name = "TF_INKLING2_ROCE_AR_BF16", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: one-round BF16 RoCE all-reduce for o_proj and MoE down when the BF16 payload fits the RoCE buffer, outputting BF16 directly from o_proj; unset or blank is 1)" },
+     .{ .name = "TF_INKLING2_ROUTER_TILES2", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: prompt rows' router and conv-tap row dots take tf_ink2_rowdot_tiles2, the same bits; unset or blank is 1)" },
+-- 
+2.43.0
+

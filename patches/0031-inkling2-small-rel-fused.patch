@@ -1,0 +1,366 @@
+From cee254d78c6afe32f50293870c6b9050e45d8eba Mon Sep 17 00:00:00 2001
+From: MiaAI-Lab <MiaAI-Lab@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 17:36:38 +0200
+Subject: [PATCH] 0031: inkling2-small TF_INKLING2_REL_FUSED: sliding prompt
+ attention makes its rel biases in the tile
+
+tf_ink2_attn_db4r is tf_ink2_attn_db4 without the bias table: beside each 64-key
+tile's dequantization it stages a 16 x 80 slice of rel_logits_proj, and each pair's
+two threads make the tile's biases as tf_ink2_rel_table does (16 ordered FFMAs over
+the bf16 rel vector, one bf16 round) into shared memory. Sliding prompt calls on int4
+caches skip tf_ink2_rel_table; decode and verify keep the table, so a token's bits
+are the same through either path. tools/wave2_exact rel: partials byte-equal 14/14
+(early rows, second pass, ring wrap, 746 rows, two streams, TP1) and 1.11-1.19x
+against rel_table + attn_db4 at 4,096 rows. Every existing attention kernel keeps
+its SASS (the slice fill sits after the dequantization: placed before it, nvcc
+rescheduled tf_ink2_attn_db{8,4} with REL off and their outputs changed).
+Opt-in (panel V5 M1) until measured live.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ zig/kernels/cuda/inkling2/attention.cu     | 73 +++++++++++++++++++++-
+ zig/src/families/inkling2/forward.zig      | 11 ++--
+ zig/src/families/inkling2/kernels.zig      | 21 ++++++-
+ zig/src/families/inkling2/kernels_test.zig | 26 ++++----
+ zig/src/families/inkling2/loop_engine.zig  |  2 +-
+ zig/src/platform/environment.zig           |  1 +
+ 6 files changed, 111 insertions(+), 23 deletions(-)
+
+diff --git a/zig/kernels/cuda/inkling2/attention.cu b/zig/kernels/cuda/inkling2/attention.cu
+index 6168694..8e87063 100644
+--- a/zig/kernels/cuda/inkling2/attention.cu
++++ b/zig/kernels/cuda/inkling2/attention.cu
+@@ -339,7 +339,12 @@ __device__ __forceinline__ float scaled(float o, float a, float p, float b) {
+ // 64 (row, head) pairs of a key head over a block's keys (FOLD: a global chunk, split: a sub-chunk, else a chunk).
+ // DB (TF_INKLING2_ATTN_DB): each next K/V tile's loads in flight while the current one is summed; the same tiles,
+ // values and sums in the same order as the synchronous loads, so the same bits.
+-template <bool FOLD, bool KV8, bool KV4 = false, bool DB = false>
++// REL (TF_INKLING2_REL_FUSED, int4 DB sliding prompt calls): no bias table. Each 64-key tile's biases are made in
++// shared memory beside the dequantization, as tf_ink2_rel_table makes them (16 ordered FFMAs over j, one bf16 round),
++// from the rows' bf16 rel vectors and a 16 x kRelSpan bf16 slice of rel_logits_proj (widened as tf_ink2_rel_table
++// widens them), so each score adds the same bf16 bias. 47.7 KB of static shared memory with the K/V tile.
++constexpr int kRelSpan = 80;  // distances one tile's keys and rows reach: 64 keys + 63 / group rows (group 6: 75)
++template <bool FOLD, bool KV8, bool KV4 = false, bool DB = false, bool REL = false>
+ __device__ __forceinline__ void attnTile(const uint16_t* q, const uint16_t* kc,
+                                          const uint16_t* vc, const uint16_t* tab,
+                                          const Seg* segs, const int2* tiles,
+@@ -348,7 +353,10 @@ __device__ __forceinline__ void attnTile(const uint16_t* q, const uint16_t* kc,
+                                          float scale, int split, uint16_t* ks, uint16_t* vs,
+                                          const float* ksc, const float* vsc,
+                                          const __half* ksc4 = nullptr,
+-                                         const __half* vsc4 = nullptr) {
++                                         const __half* vsc4 = nullptr,
++                                         const uint16_t* rel = nullptr, const uint16_t* proj = nullptr,
++                                         uint16_t (*rs)[kRel] = nullptr, uint16_t (*ps)[kRelSpan] = nullptr,
++                                         uint16_t (*bs)[kKeys + 2] = nullptr) {
+     const int2 tile = tiles[blockIdx.x];
+     const Seg s = segs[tile.x];
+     const int group = heads / kv_heads;
+@@ -422,7 +430,11 @@ __device__ __forceinline__ void attnTile(const uint16_t* q, const uint16_t* kc,
+                     const int kp = kt + 8 * j + 2 * t + (e & 1);
+                     const bool live = ok[i] && kp >= lo[i] && kp <= pos[i] && kp >= s_lo && kp <= s_hi;
+                     const int d = pos[i] - kp;
+-                    const float bias = live && d < kExtent ? bf(tab[prow[i] * kExtent + d]) : 0.0f;
++                    float bias;
++                    if constexpr (REL)
++                        bias = live && d < kExtent ? bf(bs[warp * 16 + g + i * 8][kp - kt]) : 0.0f;
++                    else
++                        bias = live && d < kExtent ? bf(tab[prow[i] * kExtent + d]) : 0.0f;
+                     sc[j][e] = live ? (sc[j][e] * scale + bias) * kLog2e : -INFINITY;
+                     mx[i] = fmaxf(mx[i], sc[j][e]);
+                 }
+@@ -524,9 +536,27 @@ __device__ __forceinline__ void attnTile(const uint16_t* q, const uint16_t* kc,
+                     }
+                 }
+             };
++            // REL: this thread makes pair bp's biases for keys bh * 32 .. + 31 of each tile (two threads a pair)
++            const int bp = threadIdx.x >> 1, bh = threadIdx.x & 1;
++            const int bm = m0 + bp;
++            const bool bok = bm < total;
++            const int bpos = bok ? s.p0 + bm / group : 0;
++            const int pos_min = s.p0 + m0 / group;
++            if constexpr (REL) {
++                for (int e = threadIdx.x; e < kKeys * kRel; e += 128) {  // the tile's 64 pairs' rel vectors
++                    const int pp = e / kRel, j = e % kRel, mm = m0 + pp;
++                    uint16_t v = 0;
++                    if (mm < total) {
++                        const size_t rh = static_cast<size_t>(s.row0 + mm / group) * heads + kvh * group + mm % group;
++                        v = rel[rh * kRel + j];
++                    }
++                    rs[pp][j] = v;
++                }
++            }
+             if (kt0 <= k_hi) fetch(kt0);
+             for (int kt = kt0; kt <= k_hi; kt += kKeys) {
+                 __syncthreads();
++                const int dlo = max(0, pos_min - (kt + kKeys - 1));  // the tile's least distance
+ #pragma unroll
+                 for (int j = 0; j < kPer; ++j) {
+                     const int e = threadIdx.x + j * 128;
+@@ -545,7 +575,24 @@ __device__ __forceinline__ void attnTile(const uint16_t* q, const uint16_t* kc,
+                     *reinterpret_cast<uint4*>(ks + key * kPad + col) = kv;
+                     *reinterpret_cast<uint4*>(vs + key * kPad + col) = vv;
+                 }
++                if constexpr (REL)  // after the dequantization: earlier, nvcc reschedules tf_ink2_attn_db{8,4} (REL off)
++                    for (int e = threadIdx.x; e < kRel * kRelSpan; e += 128) {
++                        const int j = e / kRelSpan, x = e % kRelSpan, d = dlo + x;
++                        ps[j][x] = d < kExtent ? proj[j * kExtent + d] : uint16_t{0};
++                    }
+                 __syncthreads();
++                if constexpr (REL) {
++                    if (bok)
++                        for (int kk = 0; kk < 32; ++kk) {
++                            const int key = bh * 32 + kk, d = bpos - (kt + key);
++                            if (d < 0 || d >= kExtent) continue;  // compute() reads no bias there
++                            float a = 0.0f;
++#pragma unroll
++                            for (int j = 0; j < kRel; ++j) a = __fmaf_rn(bf(rs[bp][j]), bf(ps[j][d - dlo]), a);
++                            bs[bp][key] = tobf(a);
++                        }
++                    __syncthreads();
++                }
+                 if (kt + kKeys <= k_hi) fetch(kt + kKeys);
+                 if (busy) compute(kt, ks, vs);
+             }
+@@ -702,6 +749,26 @@ extern "C" __global__ void __launch_bounds__(128)
+                                        chunk, c0, chunks, scale, split, ks, vs, nullptr, nullptr, ksc, vsc);
+ }
+ 
++// tf_ink2_attn_db4 for sliding prompt calls without a bias table (TF_INKLING2_REL_FUSED): rel [rows x heads][16] and
++// rel_logits_proj [16][1024] in place of tab; the same scores, partials and bits.
++extern "C" __global__ void __launch_bounds__(128)
++    tf_ink2_attn_db4r(const uint16_t* q, const uint16_t* kc, const uint16_t* vc,
++                      const uint16_t* tab, const Seg* segs, const int2* tiles,
++                      float* __restrict__ part_o, float2* __restrict__ part_ml, int heads, int kv_heads, int ring,
++                      int window, int chunk, int c0, int chunks, float scale, int split,
++                      const __half* ksc, const __half* vsc, const uint16_t* rel, const uint16_t* proj) {
++    using namespace ink2;
++    tf_pdl::enter();
++    __shared__ __align__(16) uint16_t ks[kKeys * kPad];
++    __shared__ __align__(16) uint16_t vs[kKeys * kPad];
++    __shared__ uint16_t rs[kKeys][kRel];
++    __shared__ uint16_t ps[kRel][kRelSpan];
++    __shared__ uint16_t bs[kKeys][kKeys + 2];
++    attnTile<false, false, true, true, true>(q, kc, vc, tab, segs, tiles, part_o, part_ml, heads, kv_heads, ring, window,
++                                             chunk, c0, chunks, scale, split, ks, vs, nullptr, nullptr, ksc, vsc, rel,
++                                             proj, rs, ps, bs);
++}
++
+ // Global layers a chunk a block, its sub-chunks folded in order (prompt calls: no partial a sub-chunk).
+ extern "C" __global__ void __launch_bounds__(128)
+     tf_ink2_attn_fold(const uint16_t* __restrict__ q, const uint16_t* __restrict__ kc,
+diff --git a/zig/src/families/inkling2/forward.zig b/zig/src/families/inkling2/forward.zig
+index fd9b4de..75a454e 100644
+--- a/zig/src/families/inkling2/forward.zig
++++ b/zig/src/families/inkling2/forward.zig
+@@ -1000,12 +1000,15 @@ pub const Forward = struct {
+                 try ops.conv(k, s, .{ .hist = histAt(hs, i, 1), .x = b.vf, .state = cv[1], .w = a.v_conv, .dyn = if (global) b.dv else 0, .heads = @intCast(f.shape.kv), .c = @intCast(kvw), .rows = @intCast(n), .mode = 0, .out = b.vraw, .segs = conv_segs, .state_stride = @intCast(3 * kvw) }, streams);
+                 try kernels.prep(&f.m.attn, s, rows, lay_i, prep, .{ b.q, b.kraw, b.vraw, b.r }, .{ a.q_scale, a.rel_scale }, b.qo, b.relo, st.cache(i));
+             }
+-            try kernels.relTable(&f.m.attn, s, rows, b.relo, a.rel_proj, b.tab);
++            // TF_INKLING2_REL_FUSED: a sliding prompt call's attention makes its biases in the tile (the same bits);
++            // decode and verify calls keep the table
++            const rp: ?[2]u64 = if (!f.decode and !global and kernels.fusesRel(&f.m.attn, st.cache(i))) .{ b.relo, a.rel_proj } else null;
++            if (rp == null) try kernels.relTable(&f.m.attn, s, rows, b.relo, a.rel_proj, b.tab);
+             if (p.stripe == 0) {
+-                try kernels.attend(&f.m.attn, s, rows, lay_i, p.stride, b.parts.slots, b.qo, st.cache(i), b.tab, b.parts.o, b.parts.ml, b.sink, b.gate, b.att);
++                try kernels.attend(&f.m.attn, s, rows, lay_i, p.stride, b.parts.slots, b.qo, st.cache(i), b.tab, b.parts.o, b.parts.ml, b.sink, b.gate, b.att, rp);
+             } else if (!global) {
+                 // a striped call's sliding layers: every row at once, partials for the window's chunks alone
+-                try kernels.attend(&f.m.attn, s, rows, lay_i, kernels.slotsFor(lay_i, 1), b.parts.slots, b.qo, st.cache(i), b.tab, b.parts.o, b.parts.ml, b.sink, b.gate, b.att);
++                try kernels.attend(&f.m.attn, s, rows, lay_i, kernels.slotsFor(lay_i, 1), b.parts.slots, b.qo, st.cache(i), b.tab, b.parts.o, b.parts.ml, b.sink, b.gate, b.att, rp);
+             } else {
+                 // query stripes of `p.stripe` rows: each row's keys, mask, chunks and fold order as in one call
+                 const hh: usize = f.shape.heads;
+@@ -1020,7 +1023,7 @@ pub const Forward = struct {
+                     sr.segs = base + lay.stripes + j * @sizeOf(kernels.Seg);
+                     sr.last_pos = @intCast(p.last + 1 - n + r0 + m - 1); // one stream: its rows stand at last + 1 - n ..
+                     sr.no_split = true;
+-                    try kernels.attend(&f.m.attn, s, sr, lay_i, p.stride, b.parts.slots, b.qo + r0 * hh * hd * 2, st.cache(i), b.tab + r0 * hh * kernels.extent * 2, b.parts.o, b.parts.ml, b.sink + r0 * hh * 2, b.gate + r0 * hh * hd * 2, b.att + r0 * hh * hd * 2);
++                    try kernels.attend(&f.m.attn, s, sr, lay_i, p.stride, b.parts.slots, b.qo + r0 * hh * hd * 2, st.cache(i), b.tab + r0 * hh * kernels.extent * 2, b.parts.o, b.parts.ml, b.sink + r0 * hh * 2, b.gate + r0 * hh * hd * 2, b.att + r0 * hh * hd * 2, null);
+                 }
+             }
+             try f.dense8(a.o, if (a.fp8) |q| q.o else null, exAt(qp, i, 5), b.att, n, f.slot(b.ao, n), .f32);
+diff --git a/zig/src/families/inkling2/kernels.zig b/zig/src/families/inkling2/kernels.zig
+index 41bd446..2d474ad 100644
+--- a/zig/src/families/inkling2/kernels.zig
++++ b/zig/src/families/inkling2/kernels.zig
+@@ -144,6 +144,8 @@ pub const Kernels = struct {
+     conv_prep: bool,
+     // tf_ink2_attn with each next K/V tile's loads in flight (TF_INKLING2_ATTN_DB), by cache kind: the same bits
+     attn_db: [3]cuda.Function, // bf16 (two cp.async stages, db_shared), fp8, int4 (next codes in registers)
++    attn_db4r: cuda.Function, // tf_ink2_attn_db4 with the rel biases made in the tile (TF_INKLING2_REL_FUSED)
++    rel_fused: bool = false, // TF_INKLING2_REL_FUSED: sliding prompt calls on int4 caches skip tf_ink2_rel_table
+     db: Db = .auto,
+     sms: u32 = 48, // the device's multiprocessors (bf16's prefetching blocks take one each)
+     /// TF_INKLING2_PDL (Modules.load sets it): prep_conv, rel_table, attn{,8,4}, attn_db{,8,4} and merge{,4} launch
+@@ -175,6 +177,8 @@ pub const Kernels = struct {
+             .prep_conv = .{ try mod.function("tf_ink2_prep_conv"), try mod.function("tf_ink2_prep_conv8"), try mod.function("tf_ink2_prep_conv4") },
+             .conv_prep = try env.read(bool, "TF_INKLING2_DECODE_KV_CONV_PREP", true),
+             .attn_db = .{ attn_db, try mod.function("tf_ink2_attn_db8"), try mod.function("tf_ink2_attn_db4") },
++            .attn_db4r = try mod.function("tf_ink2_attn_db4r"),
++            .rel_fused = try env.read(bool, "TF_INKLING2_REL_FUSED", false),
+             .db = if (db) |on| (if (on) Db.on else Db.off) else .auto,
+             .mod = mod,
+             .pmod = pmod,
+@@ -330,6 +334,12 @@ fn attnGo(k: *const Kernels, s: cuda.Stream, kv: Cache, global_layer: bool, grid
+     return goDep(k, k.attn_db[i], s, grid, 128, if (i == 0) db_shared else 0, a);
+ }
+ 
++/// Whether a sliding prompt call makes its rel biases inside attention (tf_ink2_attn_db4r) rather than from a table:
++/// TF_INKLING2_REL_FUSED, an int4 cache and the prefetching kernels (which int4 always takes unless ATTN_DB=0).
++pub fn fusesRel(k: *const Kernels, kv: Cache) bool {
++    return k.rel_fused and kv.int4 and k.db != .off;
++}
++
+ /// The bias table of each (row, head): its rel vector against the layer's rel_logits_proj [16][1024].
+ pub fn relTable(k: *const Kernels, s: cuda.Stream, r: Rows, rel: u64, proj: u64, tab: u64) !void {
+     var a: cuda.Args = .{};
+@@ -338,7 +348,8 @@ pub fn relTable(k: *const Kernels, s: cuda.Stream, r: Rows, rel: u64, proj: u64,
+ }
+ 
+ /// Attention into chunk partials (`stride` a row and head; a split call's sub-chunks), then the ordered merge.
+-pub fn attend(k: *const Kernels, s: cuda.Stream, r: Rows, l: Layer, stride: u32, slots: usize, q: u64, kv: Cache, tab: u64, part_o: u64, part_ml: u64, sink: u64, gate: u64, out: u64) !void {
++/// `rel`: a sliding call that fusesRel passes its rel rows and the layer's rel_logits_proj; `tab` is then not read.
++pub fn attend(k: *const Kernels, s: cuda.Stream, r: Rows, l: Layer, stride: u32, slots: usize, q: u64, kv: Cache, tab: u64, part_o: u64, part_ml: u64, sink: u64, gate: u64, out: u64, rel: ?[2]u64) !void {
+     if (slotsFor(l, r.last_pos + 1) > stride) return error.Inkling2Partials;
+     const scale: f32 = 1.0 / @sqrt(@as(f32, head_dim));
+     var a: cuda.Args = .{};
+@@ -350,7 +361,13 @@ pub fn attend(k: *const Kernels, s: cuda.Stream, r: Rows, l: Layer, stride: u32,
+         a.add(scale);
+         a.add(int(0));
+         addScales(&a, kv);
+-        try attnGo(k, s, kv, false, .{ .x = r.n_tiles, .y = r.kv_heads, .z = tileChunks(r.heads / r.kv_heads, l) }, &a);
++        const grid: cuda.Dim3 = .{ .x = r.n_tiles, .y = r.kv_heads, .z = tileChunks(r.heads / r.kv_heads, l) };
++        if (rel) |rp| {
++            if (!fusesRel(k, kv)) return error.Inkling2RelFused;
++            a.add(rp[0]);
++            a.add(rp[1]);
++            try goDep(k, k.attn_db4r, s, grid, 128, 0, &a);
++        } else try attnGo(k, s, kv, false, grid, &a);
+     } else if (split(r, stride, slots)) {
+         // every sub-chunk of `stride` chunks (past the rows return at once), so graphs replay by stride
+         per = subs;
+diff --git a/zig/src/families/inkling2/kernels_test.zig b/zig/src/families/inkling2/kernels_test.zig
+index 04af940..d325c3a 100644
+--- a/zig/src/families/inkling2/kernels_test.zig
++++ b/zig/src/families/inkling2/kernels_test.zig
+@@ -60,15 +60,15 @@ test "inkling2 kernels: one decode row at 1M splits 64 chunks into sub-chunks fo
+             return .{ .d = drv, .handle = @ptrFromInt(i) };
+         }
+     };
+-    const kern: k.Kernels = .{ .mod = .{ .d = &d, .handle = null }, .prep = fun.of(&d, 1), .rel_table = fun.of(&d, 2), .attn = fun.of(&d, 3), .merge = fun.of(&d, 4), .attn_fold = fun.of(&d, 3), .pmod = .{ .d = &d, .handle = null }, .attn_prompt = fun.of(&d, 3), .prep8 = fun.of(&d, 1), .attn8 = fun.of(&d, 3), .attn_fold8 = fun.of(&d, 3), .attn_prompt8 = fun.of(&d, 3), .prep4 = fun.of(&d, 5), .attn4 = fun.of(&d, 6), .attn_fold4 = fun.of(&d, 6), .attn_prompt4 = fun.of(&d, 6), .merge4 = fun.of(&d, 7), .prep_conv = .{ fun.of(&d, 1), fun.of(&d, 1), fun.of(&d, 5) }, .conv_prep = true, .attn_db = .{ fun.of(&d, 3), fun.of(&d, 3), fun.of(&d, 6) }, .db = .off };
++    const kern: k.Kernels = .{ .mod = .{ .d = &d, .handle = null }, .prep = fun.of(&d, 1), .rel_table = fun.of(&d, 2), .attn = fun.of(&d, 3), .merge = fun.of(&d, 4), .attn_fold = fun.of(&d, 3), .pmod = .{ .d = &d, .handle = null }, .attn_prompt = fun.of(&d, 3), .prep8 = fun.of(&d, 1), .attn8 = fun.of(&d, 3), .attn_fold8 = fun.of(&d, 3), .attn_prompt8 = fun.of(&d, 3), .prep4 = fun.of(&d, 5), .attn4 = fun.of(&d, 6), .attn_fold4 = fun.of(&d, 6), .attn_prompt4 = fun.of(&d, 6), .merge4 = fun.of(&d, 7), .prep_conv = .{ fun.of(&d, 1), fun.of(&d, 1), fun.of(&d, 5) }, .conv_prep = true, .attn_db = .{ fun.of(&d, 3), fun.of(&d, 3), fun.of(&d, 6) }, .attn_db4r = fun.of(&d, 6), .db = .off };
+     const s: cuda.Stream = .{ .d = &d, .handle = null };
+     const r: k.Rows = .{ .rows = 1, .heads = 24, .kv_heads = 4, .pos = 0, .seg_of = 0, .segs = 0, .tiles = 0, .n_tiles = 1, .last_pos = 1048575 };
+     const l = k.Layer.global(1048576);
+     try k.prep(&kern, s, r, l, .{ .qk_clip = 22.6, .rel_clip = 8, .floor = 128000, .alpha = 0.1, .eps = 1e-6 }, .{ 0, 0, 0, 0 }, .{ 0, 0 }, 0, 0, .{ .k = 0, .v = 0 });
+     try k.relTable(&kern, s, r, 0, 0, 0);
+     const all = 24 * 64 * k.subs;
+-    try k.attend(&kern, s, r, l, 64, all, 0, .{ .k = 0, .v = 0 }, 0, 0, 0, 0, 0, 0);
+-    try t.expectError(error.Inkling2Partials, k.attend(&kern, s, r, l, 63, all, 0, .{ .k = 0, .v = 0 }, 0, 0, 0, 0, 0, 0));
++    try k.attend(&kern, s, r, l, 64, all, 0, .{ .k = 0, .v = 0 }, 0, 0, 0, 0, 0, 0, null);
++    try t.expectError(error.Inkling2Partials, k.attend(&kern, s, r, l, 63, all, 0, .{ .k = 0, .v = 0 }, 0, 0, 0, 0, 0, 0, null));
+     try t.expectEqual(@as(usize, 4), Fake.count);
+     try t.expectEqual([3]u32{ 1, 32, 1 }, Fake.grids[0]);
+     try t.expectEqual([3]u32{ 24, 1, 1 }, Fake.grids[1]);
+@@ -77,19 +77,19 @@ test "inkling2 kernels: one decode row at 1M splits 64 chunks into sub-chunks fo
+     try t.expectEqual([4]u32{ 32, 256, 128, 128 }, Fake.blocks[0..4].*);
+     try t.expectEqual([4]u32{ 0, 0, 0, 0 }, Fake.shared[0..4].*);
+     // too few partials for every sub-chunk: one block a chunk, its sub-chunks folded inside
+-    try k.attend(&kern, s, r, l, 64, all - 1, 0, .{ .k = 0, .v = 0 }, 0, 0, 0, 0, 0, 0);
++    try k.attend(&kern, s, r, l, 64, all - 1, 0, .{ .k = 0, .v = 0 }, 0, 0, 0, 0, 0, 0, null);
+     try t.expectEqual([3]u32{ 1, 4, 64 }, Fake.grids[2]);
+     try t.expectEqual(@as(u32, k.prompt_threads), Fake.blocks[2]);
+     try t.expectEqual(@as(u32, 98304), Fake.shared[2]);
+     // two streams' rows keep the fold kernel; a 2,048-row prompt call takes 96 blocks of 128 pairs a key head
+     var two = r;
+     two.streams = 2;
+-    try k.attend(&kern, s, two, l, 64, all - 1, 0, .{ .k = 0, .v = 0 }, 0, 0, 0, 0, 0, 0);
++    try k.attend(&kern, s, two, l, 64, all - 1, 0, .{ .k = 0, .v = 0 }, 0, 0, 0, 0, 0, 0, null);
+     try t.expectEqual(@as(u32, 128), Fake.blocks[2]);
+     try t.expectEqual(@as(u32, 0), Fake.shared[2]);
+     var prompt = r;
+     prompt.rows = 2048;
+-    try k.attend(&kern, s, prompt, l, 64, 2048 * 24 * 64, 0, .{ .k = 0, .v = 0 }, 0, 0, 0, 0, 0, 0);
++    try k.attend(&kern, s, prompt, l, 64, 2048 * 24 * 64, 0, .{ .k = 0, .v = 0 }, 0, 0, 0, 0, 0, 0, null);
+     try t.expectEqual([3]u32{ 96, 4, 64 }, Fake.grids[2]);
+     try t.expect(!k.split(.{ .rows = 65, .heads = 24, .kv_heads = 4, .pos = 0, .seg_of = 0, .segs = 0, .tiles = 0, .n_tiles = 7, .last_pos = 100 }, 1, 1 << 30));
+     // int4 caches: their own prep, attention and rotating merge, on the same grids as bf16's
+@@ -98,13 +98,13 @@ test "inkling2 kernels: one decode row at 1M splits 64 chunks into sub-chunks fo
+     try t.expect((k.Cache{ .k = 0, .v = 0, .ks = 1, .vs = 1 }).fp8());
+     Fake.count = 0;
+     try k.prep(&kern, s, r, l, .{ .qk_clip = 22.6, .rel_clip = 8, .floor = 128000, .alpha = 0.1, .eps = 1e-6 }, .{ 0, 0, 0, 0 }, .{ 0, 0 }, 0, 0, four);
+-    try k.attend(&kern, s, r, l, 64, all, 0, four, 0, 0, 0, 0, 0, 0);
++    try k.attend(&kern, s, r, l, 64, all, 0, four, 0, 0, 0, 0, 0, 0, null);
+     try t.expectEqual(@as(usize, 3), Fake.count);
+     try t.expectEqual([3]u32{ 1, 32, 1 }, Fake.grids[4]);
+     try t.expectEqual([3]u32{ 1, 4, 64 * k.subs }, Fake.grids[5]);
+     try t.expectEqual([3]u32{ 24, 1, 1 }, Fake.grids[6]);
+     try t.expectEqual([3]u32{ 32, 128, 128 }, Fake.blocks[4..7].*);
+-    try k.attend(&kern, s, prompt, l, 64, 2048 * 24 * 64, 0, four, 0, 0, 0, 0, 0, 0);
++    try k.attend(&kern, s, prompt, l, 64, 2048 * 24 * 64, 0, four, 0, 0, 0, 0, 0, 0, null);
+     try t.expectEqual([3]u32{ 96, 4, 64 }, Fake.grids[5]);
+     try t.expectEqual(@as(u32, 98304), Fake.shared[5]);
+ }
+@@ -188,7 +188,7 @@ test "inkling2 kernels: decode attention takes the prefetching kernels by cache
+         }
+     };
+     const x = fun.of(&d, 1);
+-    var kern: k.Kernels = .{ .mod = .{ .d = &d, .handle = null }, .prep = x, .rel_table = fun.of(&d, 2), .attn = x, .merge = fun.of(&d, 4), .attn_fold = x, .pmod = .{ .d = &d, .handle = null }, .attn_prompt = x, .prep8 = x, .attn8 = x, .attn_fold8 = x, .attn_prompt8 = x, .prep4 = x, .attn4 = x, .attn_fold4 = x, .attn_prompt4 = x, .merge4 = fun.of(&d, 4), .prep_conv = .{ fun.of(&d, 5), fun.of(&d, 6), fun.of(&d, 7) }, .conv_prep = true, .attn_db = .{ fun.of(&d, 8), fun.of(&d, 3), fun.of(&d, 3) }, .db = .auto, .sms = 48 };
++    var kern: k.Kernels = .{ .mod = .{ .d = &d, .handle = null }, .prep = x, .rel_table = fun.of(&d, 2), .attn = x, .merge = fun.of(&d, 4), .attn_fold = x, .pmod = .{ .d = &d, .handle = null }, .attn_prompt = x, .prep8 = x, .attn8 = x, .attn_fold8 = x, .attn_prompt8 = x, .prep4 = x, .attn4 = x, .attn_fold4 = x, .attn_prompt4 = x, .merge4 = fun.of(&d, 4), .prep_conv = .{ fun.of(&d, 5), fun.of(&d, 6), fun.of(&d, 7) }, .conv_prep = true, .attn_db = .{ fun.of(&d, 8), fun.of(&d, 3), fun.of(&d, 3) }, .attn_db4r = fun.of(&d, 3), .db = .auto, .sms = 48 };
+     const s: cuda.Stream = .{ .d = &d, .handle = null };
+     const r: k.Rows = .{ .rows = 2, .heads = 24, .kv_heads = 4, .pos = 0, .seg_of = 0, .segs = 0, .tiles = 0, .n_tiles = 2, .last_pos = 70000, .streams = 2 };
+     const l = k.Layer.global(131072);
+@@ -197,19 +197,19 @@ test "inkling2 kernels: decode attention takes the prefetching kernels by cache
+     const q8: k.Cache = .{ .k = 0, .v = 0, .ks = 1, .vs = 1 };
+     const q4: k.Cache = .{ .k = 0, .v = 0, .ks = 1, .vs = 1, .int4 = true };
+     // auto: a bf16 global split call (2 x 4 x 128 blocks) keeps the synchronous kernel; fp8 and int4 prefetch
+-    try k.attend(&kern, s, r, l, 8, all, 0, q16, 0, 0, 0, 0, 0, 0);
++    try k.attend(&kern, s, r, l, 8, all, 0, q16, 0, 0, 0, 0, 0, 0, null);
+     try t.expectEqual([3]u32{ 2, 4, 8 * k.subs }, Fake.grids[0]);
+     try t.expectEqual(@as(u32, 0), Fake.shared[0]);
+     Fake.grids[2] = .{ 0, 0, 0 };
+-    try k.attend(&kern, s, r, l, 8, all, 0, q8, 0, 0, 0, 0, 0, 0);
++    try k.attend(&kern, s, r, l, 8, all, 0, q8, 0, 0, 0, 0, 0, 0, null);
+     try t.expectEqual([3]u32{ 2, 4, 8 * k.subs }, Fake.grids[2]); // attn_db8 (handle 3), no dynamic shared memory
+     try t.expectEqual(@as(u32, 0), Fake.shared[2]);
+     Fake.grids[2] = .{ 0, 0, 0 };
+-    try k.attend(&kern, s, r, l, 8, all, 0, q4, 0, 0, 0, 0, 0, 0);
++    try k.attend(&kern, s, r, l, 8, all, 0, q4, 0, 0, 0, 0, 0, 0, null);
+     try t.expectEqual([3]u32{ 2, 4, 8 * k.subs }, Fake.grids[2]);
+     // sliding: bf16 prefetches while the grid fits a block a multiprocessor (2 x 4 x 6 = 48 here), fp8 does not
+     const sl = k.Layer.sliding(1024, 2);
+-    try k.attend(&kern, s, r, sl, k.slotsFor(sl, 1), all, 0, q16, 0, 0, 0, 0, 0, 0);
++    try k.attend(&kern, s, r, sl, k.slotsFor(sl, 1), all, 0, q16, 0, 0, 0, 0, 0, 0, null);
+     try t.expectEqual([3]u32{ 2, 4, 6 }, Fake.grids[7]);
+     try t.expectEqual(@as(u32, k.db_shared), Fake.shared[7]);
+     try t.expect(k.db_shared <= 99 * 1024); // GB10's opt-in limit a block
+diff --git a/zig/src/families/inkling2/loop_engine.zig b/zig/src/families/inkling2/loop_engine.zig
+index 18f8667..f0c73e6 100644
+--- a/zig/src/families/inkling2/loop_engine.zig
++++ b/zig/src/families/inkling2/loop_engine.zig
+@@ -451,7 +451,7 @@ pub const Model = struct {
+             const prep: attention.Prep = .{ .qk_clip = c.qk_clip, .rel_clip = c.rel_clip, .floor = @floatFromInt(c.log_floor), .alpha = c.log_alpha, .eps = c.eps };
+             try attention.prep(&k.attn, s, r, geometry, prep, .{ m.s.q_raw, m.s.k_conv, m.s.v_conv, m.s.rel_raw }, .{ lw.attn.q_scale, lw.attn.rel_scale }, m.s.q_prepared, m.s.rel_prepared, cache);
+             try attention.relTable(&k.attn, s, r, m.s.rel_prepared, lw.attn.rel_proj, m.s.rel_table);
+-            try attention.attend(&k.attn, s, r, geometry, stride, part_capacity, m.s.q_prepared, cache, m.s.rel_table, m.s.part_o, m.s.part_ml, m.s.sink, m.s.gate, m.s.attn_heads);
++            try attention.attend(&k.attn, s, r, geometry, stride, part_capacity, m.s.q_prepared, cache, m.s.rel_table, m.s.part_o, m.s.part_ml, m.s.sink, m.s.gate, m.s.attn_heads, null);
+             try ops.rowdot(&k.glue, s, m.s.attn_heads, lw.attn.wo, m.s.attn_out, rows, h, q_width, true, false);
+ 
+             if (layer.boundary) {
+diff --git a/zig/src/platform/environment.zig b/zig/src/platform/environment.zig
+index 1b248a7..1da2a6c 100644
+--- a/zig/src/platform/environment.zig
++++ b/zig/src/platform/environment.zig
+@@ -209,6 +209,7 @@ pub const rules = [_]Rule{
+     .{ .name = "TF_INKLING2_DSPARK_GRANT", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1, with TF_INKLING2_DSPARK_CHANCES=1: the depth rule prices verify rows by the drafts' chances; unset or blank is 1)" },
+     .{ .name = "TF_INKLING2_TAIL_MERGE", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: a prompt pass that would leave a last pass under the tiled expert kernels' rows takes one grid step instead; the tail rows' bits change; unset or blank is 0)" },
+     .{ .name = "TF_INKLING2_DSPARK_CALIB", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: verify grants price a draft by its p's measured landing rate, Phase 13C's table, not p; unset or blank is 0)" },
++    .{ .name = "TF_INKLING2_REL_FUSED", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: sliding prompt calls on int4 caches make their rel biases inside attention, tf_ink2_attn_db4r, with no bias table; the same bits; unset or blank is 0)" },
+     .{ .name = "TF_INKLING2_EXL3_DEC_SWAP", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: tf_exl3_grouped_dec_1's grid takes the column block on x and the item on y, the same work and sums a CTA; unset or blank is 0)" },
+     .{ .name = "TF_INKLING2_MOE_PIPE", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: at two ranks a prompt call's experts exchange runs in row chunks beside their slot combines, the same bits; unset or blank is 0)" },
+     .{ .name = "TF_INKLING2_ROW_REDUCE", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: a prompt call's ordered TP reduce gives each rank whole rows, no column split or join, the same bits; unset or blank is 1)" },
+-- 
+2.43.0
+

@@ -1,0 +1,103 @@
+From 762027852d8063c66302a691eb141ab963c5fbac Mon Sep 17 00:00:00 2001
+From: MiaAI-Lab <MiaAI-Lab@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 01:56:21 +0200
+Subject: [PATCH] 0018: inkling2-small decode stages o and the router into L2
+ in memory-quiet windows
+
+TF_INKLING2_L2_STAGE (default 0 until the live A/B): decode calls bulk-prefetch each layer's 8-bit o into L2 from
+the side stream after the q/gate join (beside prep and attention), and the layer's bf16 router after o (beside the
+exchange, the conv and the mlp mix). Hints only, so the bits are unchanged. Skipped on the last layer, so the next
+layer's side-stream join brings every fork back. Gate (tools/l2_gate, spark4): q8dot at o's shape takes 31.7 us
+from L2 against 60.7 us cold (1.91x), and 37.7 us after this prefetch (1.61x).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ zig/src/families/inkling2/engine.zig  |  1 +
+ zig/src/families/inkling2/forward.zig | 22 ++++++++++++++++++++++
+ zig/src/platform/environment.zig      |  1 +
+ 3 files changed, 24 insertions(+)
+
+diff --git a/zig/src/families/inkling2/engine.zig b/zig/src/families/inkling2/engine.zig
+index e0c3db9..799ddfe 100644
+--- a/zig/src/families/inkling2/engine.zig
++++ b/zig/src/families/inkling2/engine.zig
+@@ -122,6 +122,7 @@ pub const Engine = struct {
+         const lp = e.m.launches;
+         const mib = 1 << 20;
+         std.log.info("inkling2: TF_INKLING2_PDL={d}: decode kernels {s}", .{ @intFromBool(lp.pdl), if (lp.pdl) "launch dependent (griddepcontrol, the same bits)" else "launch plain" });
++        if (lp.l2_stage) std.log.info("inkling2: TF_INKLING2_L2_STAGE=1: decode stages each layer's 8-bit o and its router into L2 from the side stream (hints, the same bits)", .{});
+         if (lp.l2_prefetch > 0) {
+             if (e.w.dense_fp8) {
+                 std.log.info("inkling2: TF_INKLING2_L2_PREFETCH=1: each next layer's 8-bit q into L2 from the side stream, at most {d} of the L2's {d} MiB (persisting max {d} MiB, none set aside)", .{ lp.l2_prefetch / mib, lp.l2 / mib, lp.persisting_l2 / mib });
+diff --git a/zig/src/families/inkling2/forward.zig b/zig/src/families/inkling2/forward.zig
+index 855640e..091dd14 100644
+--- a/zig/src/families/inkling2/forward.zig
++++ b/zig/src/families/inkling2/forward.zig
+@@ -160,9 +160,12 @@ pub const Modules = struct {
+ ///   plain launches.
+ /// - TF_INKLING2_L2_PREFETCH (default 0): decode calls prefetch the next layer's 8-bit q codes into L2 from the side
+ ///   stream after each layer's experts (beside the experts' exchange, the conv and the next mix), at most half the L2.
++/// - TF_INKLING2_L2_STAGE (default 0): decode calls stage each layer's 8-bit o (beside prep and attention) and its
++///   router (beside the exchange, conv and mlp mix) into L2 from the side stream: hints only, the same bits.
+ pub const Launches = struct {
+     pdl: bool = false,
+     l2_prefetch: usize = 0, // bytes a layer's q prefetch takes at most (0: off)
++    l2_stage: bool = false, // TF_INKLING2_L2_STAGE: decode calls stage o and the router into L2 from the side stream
+     l2: usize = 0, // the device's L2 bytes
+     persisting_l2: usize = 0, // its most L2 set-aside for persisting lines (logged; the prefetch sets none aside)
+ 
+@@ -183,6 +186,7 @@ pub const Launches = struct {
+         return .{
+             .pdl = sm90 and try env.read(bool, "TF_INKLING2_PDL", true),
+             .l2_prefetch = if (pf) l2 / 2 else 0,
++            .l2_stage = sm90 and try env.read(bool, "TF_INKLING2_L2_STAGE", false),
+             .l2 = l2,
+             .persisting_l2 = attr(d, dev, .max_persisting_l2_cache_size),
+         };
+@@ -880,6 +884,18 @@ pub const Forward = struct {
+             try f.dense8(a.q, if (a.fp8) |q| q.q else null, exAt(qp, i, 0), xq, n, b.q, .bf16);
+             try f.dense8(a.gate, if (a.fp8) |q| q.gate else null, exAt(qp, i, 4), xq, n, b.gate, .bf16);
+             try s.wait(sd.join);
++            // TF_INKLING2_L2_STAGE: decode calls stage this layer's 8-bit o into L2 from the side stream beside prep and
++            // attention, which move little memory (o runs ~1.9x faster from L2 on GB10, tools/l2_gate). Hints only. Not
++            // on the last layer: the next layer's side-stream join brings every fork back to the main stream.
++            if (f.decode and f.m.launches.l2_stage and i + 1 < f.w.layers.len) switch (a.o) {
++                .q8 => |q| {
++                    try sd.fork.record(s);
++                    try sd.stream.wait(sd.fork);
++                    try ops.l2Prefetch(k, sd.stream, q.codes, @as(usize, q.n) * q.k);
++                    try ops.l2Prefetch(k, sd.stream, q.scale, @as(usize, q.n) * (q.k / ops.q8_group) * 4);
++                },
++                else => {},
++            };
+             const cv = st.conv[i];
+             const hs = f.hist;
+             var lay_i = f.shape.layer(c, i);
+@@ -919,6 +935,12 @@ pub const Forward = struct {
+                 }
+             }
+             try f.dense8(a.o, if (a.fp8) |q| q.o else null, exAt(qp, i, 5), b.att, n, f.slot(b.ao, n), .f32);
++            // TF_INKLING2_L2_STAGE: and the router's bf16 rows beside the exchange, the conv and the mlp mix
++            if (f.decode and f.m.launches.l2_stage and i + 1 < f.w.layers.len) {
++                try sd.fork.record(s);
++                try sd.stream.wait(sd.fork);
++                try ops.l2Prefetch(k, sd.stream, l.router, @as(usize, c.experts) * h * 2);
++            }
+             const ao = try f.summed(b.ao, n, b.moe);
+             const boundary = i % c.block_layers == 0;
+             if (boundary) {
+diff --git a/zig/src/platform/environment.zig b/zig/src/platform/environment.zig
+index 0c1e7f8..86be46b 100644
+--- a/zig/src/platform/environment.zig
++++ b/zig/src/platform/environment.zig
+@@ -204,6 +204,7 @@ pub const rules = [_]Rule{
+     .{ .name = "TF_INKLING2_DECODE_KV_CONV_PREP", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: calls of up to 32 rows run the K and V short convs inside the attention prep launch, the same bits; unset or blank is 1)" },
+     .{ .name = "TF_INKLING2_ATTN_DB", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: decode attention loads each next K/V tile while summing the current one, the same bits; 0: never; unset or blank: where GB10 measured faster, int4 always, fp8 on global layers, bf16 while its grid fits a block a multiprocessor)" },
+     .{ .name = "TF_INKLING2_PDL", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1 from sm_90: the decode kernels (mix, row dots, 8-bit rows, router, convs, attention prep, table, attention, merge, mcg experts) launch as programmatic dependent launches, each waiting on the grid before at its start, the same bits; 0: plain launches; unset or blank is 1)" },
++    .{ .name = "TF_INKLING2_L2_STAGE", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: decode calls stage each layer's 8-bit o and its router into L2 from the side stream in windows that move little memory; hints only, the same bits; unset or blank is 0)" },
+     .{ .name = "TF_INKLING2_L2_PREFETCH", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: decode calls prefetch the next layer's 8-bit q weight into L2 from the side stream after each layer's experts, at most half the L2; hints only, the same bits; unset or blank is 0)" },
+     .{ .name = "TF_MINIMAX_WORLD", .scope = .minimax_m3, .kind = .u32, .forms = "a whole world size from 1", .flag = "--tp", .retire = alias_retire },
+     .{ .name = "TF_MINIMAX_GRAPHS", .scope = .minimax_m3, .kind = .flag, .forms = "0 or 1 (1 records one-stream decode verify windows as CUDA graphs; default 0)" },
+-- 
+2.43.0
+

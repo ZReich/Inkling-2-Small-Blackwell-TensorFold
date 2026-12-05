@@ -1,0 +1,43 @@
+From bf7e3aba13282207502a9179c1f976859231413d Mon Sep 17 00:00:00 2001
+From: MiaAI-Lab <MiaAI-Lab@users.noreply.github.com>
+Date: Tue, 1 Dec 2026 05:27:48 +0200
+Subject: [PATCH] 0048: inkling2-small: TF_INKLING2_Q8_DENSE_X defaults to 1
+
+One image (0001-0043), DRAFTS=1, two interleaved pairs off -> on: prose 36.34 -> 36.75 (+1.1%), code 48.04 -> 48.80
+(+1.6%), count 85.74 -> 87.15 (+1.6%), 2 streams 46.66 -> 46.59 (flat). Token IDs 19/19 equal.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ zig/src/families/inkling2/ops.zig | 2 +-
+ zig/src/platform/environment.zig  | 2 +-
+ 2 files changed, 2 insertions(+), 2 deletions(-)
+
+diff --git a/zig/src/families/inkling2/ops.zig b/zig/src/families/inkling2/ops.zig
+index 445287b..5f3b2f7 100644
+--- a/zig/src/families/inkling2/ops.zig
++++ b/zig/src/families/inkling2/ops.zig
+@@ -139,7 +139,7 @@ pub const Kernels = struct {
+             .fp8_rows = try mod.function("tf_ink2_fp8_rows"),
+             .q8_rows = try mod.function("tf_ink2_q8_rows"),
+             .q8_expand = try mod.function("tf_ink2_q8_expand"),
+-            .q8_dense_x = if (try @import("sys").environment.read(bool, "TF_INKLING2_Q8_DENSE_X", false)) try mod.function("tf_ink2_q8dot_r4_c2_x") else null,
++            .q8_dense_x = if (try @import("sys").environment.read(bool, "TF_INKLING2_Q8_DENSE_X", true)) try mod.function("tf_ink2_q8dot_r4_c2_x") else null,
+             .q8_fixed = if (try @import("sys").environment.read(bool, "TF_INKLING2_Q8_FIXED", true)) blk: {
+                 var f: [12]cuda.Function = undefined;
+                 inline for (0..4) |i| f[i] = try mod.function(std.fmt.comptimePrint("tf_ink2_q8dot_r8_c2_f{d}", .{i + 5}));
+diff --git a/zig/src/platform/environment.zig b/zig/src/platform/environment.zig
+index 7fbf5cd..b84cd89 100644
+--- a/zig/src/platform/environment.zig
++++ b/zig/src/platform/environment.zig
+@@ -219,7 +219,7 @@ pub const rules = [_]Rule{
+     .{ .name = "TF_INKLING2_PROMPT_NB", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: the 64-member tiled prompt experts kernels with the item's 16-member block count fixed at compile time; the same bits; unset or blank is 1)" },
+     .{ .name = "TF_INKLING2_EXL3_NO_SLOT_ROWS", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: grouped expert calls with routing weights skip the dead fp32 slot-row stores of the down epilogue, tf_exl3_down_combine_nd; the same bits; unset or blank is 0)" },
+     .{ .name = "TF_INKLING2_Q8_FIXED", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: head-sized int8 row dots at 5 to 16 rows take kernels with the row count fixed at compile time; the same bits; unset or blank is 1)" },
+-    .{ .name = "TF_INKLING2_Q8_DENSE_X", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: mid-size int8 row dots at 4 rows and more take tf_ink2_q8dot_r4_c2_x, full block rows with the row count fixed at compile time; the same bits; unset or blank is 0)" },
++    .{ .name = "TF_INKLING2_Q8_DENSE_X", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: mid-size int8 row dots at 4 rows and more take tf_ink2_q8dot_r4_c2_x, full block rows with the row count fixed at compile time; the same bits; unset or blank is 1)" },
+     .{ .name = "TF_INKLING2_DSPARK_ATTN_FIXED", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: DSpark's hold attention at 48 query rows a key head takes tf_ink2s_attn_f, the query and complete-tile key counts fixed and conflict-free key rows; the same bits; unset or blank is 0)" },
+     .{ .name = "TF_INKLING2_MIX_CL_FIXED", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: decode mixes at C = 4608 take tf_ink2_mix_cl_c4608, nine columns a thread fixed at compile time; the same bits; unset or blank is 0)" },
+     .{ .name = "TF_INKLING2_MIX_PRE_C", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: wide mixes at C = 4608 take tf_ink2_mix_rows_pre_c, each column's blend kept in registers between the sum of squares and the output; the same bits; unset or blank is 0)" },
+-- 
+2.43.0
+

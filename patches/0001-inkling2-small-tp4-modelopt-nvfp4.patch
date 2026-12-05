@@ -1,0 +1,654 @@
+diff --git a/zig/kernels/cuda/inkling2/modelopt.cu b/zig/kernels/cuda/inkling2/modelopt.cu
+index 4533a93..d168ac3 100644
+--- a/zig/kernels/cuda/inkling2/modelopt.cu
++++ b/zig/kernels/cuda/inkling2/modelopt.cu
+@@ -362,3 +362,18 @@ extern "C" __global__ void __launch_bounds__(256) tf_ink2moe_combine(const int32
+     __nv_bfloat16* o, int rows, int hidden, int slots, int experts) {
+   ink2o::combine(p, w, e, o, rows, hidden, slots, experts);
+ }
++extern "C" __global__ void __launch_bounds__(256) tf_ink2moe_combine_f32(const int32_t* p, const float* w, const __nv_bfloat16* e,
++    float* o, int rows, int hidden, int slots, int experts) {
++  const int i = blockIdx.x * blockDim.x + threadIdx.x;
++  if (i >= rows * hidden) return;
++  const int row = i / hidden, col = i % hidden;
++  float total = 0.f;
++  for (int s = 0; s < slots; ++s) {
++    const int k = row * slots + s;
++    const int id = p[k];
++    if (id < 0 || id >= experts) continue;
++    const float term = __fmul_rn(w[k], __bfloat162float(e[static_cast<size_t>(k) * hidden + col]));
++    total = __fadd_rn(total, term);
++  }
++  o[i] = total;
++}
+diff --git a/zig/src/families/inkling2/admit.zig b/zig/src/families/inkling2/admit.zig
+index b3408aa..23ede2d 100644
+--- a/zig/src/families/inkling2/admit.zig
++++ b/zig/src/families/inkling2/admit.zig
+@@ -1,4 +1,4 @@
+-//! Inkling 2 on CUDA is admitted only as it was run: on GB10 (sm_121) at two ranks, placed by TF_INKLING2_RANK/WORLD.
++//! Inkling 2 on CUDA is admitted on GB10 (sm_121) at two or four ranks, placed by TF_INKLING2_RANK/WORLD.
+ const std = @import("std");
+ const cuda = @import("cuda");
+ const environment = @import("sys").environment;
+@@ -7,7 +7,7 @@ pub const Refusal = error{ Inkling2RequiresSm121, Inkling2RequiresTwoRanks };
+ 
+ pub fn admit(sm: u32, world: usize) Refusal!void {
+     if (sm != 121) return error.Inkling2RequiresSm121;
+-    if (world != 2) return error.Inkling2RequiresTwoRanks;
++    if (world != 2 and world != 4) return error.Inkling2RequiresTwoRanks;
+ }
+ 
+ /// The first check of the family's open: the device's capability, then the rank count, before any image loads.
+@@ -18,7 +18,7 @@ pub fn check(ctx: *const cuda.Context, world: usize) (Refusal || cuda.Error)!voi
+ pub fn explain(err: anyerror) ?[]const u8 {
+     return switch (err) {
+         error.Inkling2RequiresSm121 => "Inkling 2 on CUDA is validated on GB10 (sm_121) only",
+-        error.Inkling2RequiresTwoRanks => "Inkling 2 on CUDA runs on exactly two ranks: set TF_INKLING2_RANK (0 or 1) and TF_INKLING2_WORLD=2",
++        error.Inkling2RequiresTwoRanks => "Inkling 2 on CUDA runs on 2 or 4 ranks: set TF_INKLING2_RANK (0..world-1) and TF_INKLING2_WORLD=2 or 4",
+         error.Inkling2NoRank => "TF_INKLING2_RANK and TF_INKLING2_WORLD go together, with the rank below the world",
+         else => null,
+     };
+diff --git a/zig/src/families/inkling2/engine.zig b/zig/src/families/inkling2/engine.zig
+index e7259af..349dc0a 100644
+--- a/zig/src/families/inkling2/engine.zig
++++ b/zig/src/families/inkling2/engine.zig
+@@ -11,6 +11,7 @@ const kept = @import("kept.zig");
+ const vision = @import("vision.zig");
+ const image = @import("image.zig");
+ const pictures = @import("pictures.zig");
++const modelopt = @import("modelopt.zig");
+ 
+ /// Rows a prompt chunk holds (the prompt cache's mark grid) and a stream's window at most (one row: no drafts).
+ pub const prompt_rows = 2048;
+@@ -30,7 +31,7 @@ pub const Part = struct { slot: u32, ids: []const u32, out: []u32 };
+ /// A slot's request state: its sampling (null: greedy).
+ const Seq = struct { sampling: ?sampler.Sampling = null };
+ 
+-pub const Options = struct { capacity: usize, vision: ?pictures.Limits = null };
++pub const Options = struct { capacity: usize, vision: ?pictures.Limits = null, sms: usize = 0 };
+ 
+ /// A graph's key: a decode call's rows, streams, attention tiles and partial stride (its global chunks).
+ const Key = struct { n: u32, ni: u32, nt: u32, stride: u32 };
+@@ -90,14 +91,22 @@ pub const Engine = struct {
+         errdefer e.bp.deinit();
+         e.bd = try fw.Buffers.init(gpa, d, &e.w, e.shape_d, shared);
+         errdefer e.bd.deinit();
+-        for (e.w.layers) |l| for ([_]cuda.exl3.Weight{ l.attn.q, l.attn.k, l.attn.v, l.attn.r, l.attn.gate, l.attn.o }) |x| try e.m.dense.reserve(stream, x);
+-        try e.m.dense.reserve(stream, e.w.head); // scratch grown now, so nothing allocates inside a graph capture
+-        // without cuBLASLt, prompt rows keep the decode kernels
+-        e.m.prompt = @import("prompt_dense.zig").Prompt.of(gpa, d, e.m.ops.prompt_tail, prompt_rows, e.w.layers) catch |err| blk: {
+-            std.log.warn("inkling2: prompt projections on the decode kernels ({s})", .{@errorName(err)});
+-            break :blk null;
+-        };
+-        for (e.w.layers) |l| for ([_]cuda.exl3.Weight{ l.attn.k, l.attn.v, l.attn.r }) |x| try e.m.side.dense.reserve(stream, x);
++        if (e.w.is_modelopt) {
++            e.m.moe_modelopt = try modelopt.Kernels.load(d, if (o.sms > 0) o.sms else 48);
++            e.m.bf16_gemm = fw.Bf16Prompt.init(gpa, d) catch |err| blk: {
++                std.log.warn("inkling2: bf16 prompt projections on rowdot ({s})", .{@errorName(err)});
++                break :blk null;
++            };
++        } else {
++            for (e.w.layers) |l| for ([_]weights.Linear{ l.attn.q, l.attn.k, l.attn.v, l.attn.r, l.attn.gate, l.attn.o }) |x| try e.m.dense.reserve(stream, x.exl3);
++            try e.m.dense.reserve(stream, e.w.head.exl3); // scratch grown now, so nothing allocates inside a graph capture
++            // without cuBLASLt, prompt rows keep the decode kernels
++            e.m.prompt = @import("prompt_dense.zig").Prompt.of(gpa, d, e.m.ops.prompt_tail, prompt_rows, e.w.layers) catch |err| blk: {
++                std.log.warn("inkling2: prompt projections on the decode kernels ({s})", .{@errorName(err)});
++                break :blk null;
++            };
++            for (e.w.layers) |l| for ([_]weights.Linear{ l.attn.k, l.attn.v, l.attn.r }) |x| try e.m.side.dense.reserve(stream, x.exl3);
++        }
+         e.vision = o.vision;
+         if (o.vision != null and rank == 0) e.tower = try vision.Tower.load(gpa, io, d, dir, c.vision, pictures.picture_tokens);
+         errdefer if (e.tower) |t| t.deinit();
+@@ -109,7 +118,9 @@ pub const Engine = struct {
+         errdefer e.smp.deinit();
+         e.spans = try gpa.alloc(shard.Span, world);
+         errdefer gpa.free(e.spans);
+-        for (e.spans, 0..) |*sp, q| sp.* = (try shard.Share.of(&e.c, e.w.padded_vocab, q, world)).vocab;
++        const iu: usize = if (e.w.is_modelopt) 32 else 128;
++        const vu: usize = if (e.w.is_modelopt) 16 else 128;
++        for (e.spans, 0..) |*sp, q| sp.* = (try shard.Share.ofUnits(&e.c, e.w.padded_vocab, iu, vu, q, world)).vocab;
+         e.graphs = .init(gpa, e.gengine.engine(), .{});
+         errdefer e.graphs.deinit();
+         e.graphs.name = "inkling2 decode";
+diff --git a/zig/src/families/inkling2/engine_main.zig b/zig/src/families/inkling2/engine_main.zig
+index cedb3cf..f775b0b 100644
+--- a/zig/src/families/inkling2/engine_main.zig
++++ b/zig/src/families/inkling2/engine_main.zig
+@@ -46,7 +46,8 @@ pub fn main(init: std.process.Init) !u8 {
+     const place = try ink.admit.place();
+     var group: ?cuda.tp_group.Group = null;
+     defer if (group) |*g| g.close(); // after the engine (its graphs hold the comm's kernels), as the server closes
+-    const e = try ink.engine.Engine.init(gpa, io, &driver, args[2], place.rank, place.world, .{ .capacity = ink.native_exl3.capacity(context) });
++    const sms: usize = @intCast(try ctx.attribute(.multiprocessor_count));
++    const e = try ink.engine.Engine.init(gpa, io, &driver, args[2], place.rank, place.world, .{ .capacity = ink.native_exl3.capacity(context), .sms = sms });
+     defer e.deinit();
+     if (place.world > 1) {
+         group = try cuda.tp_group.Group.open(&driver, place.rank, place.world);
+diff --git a/zig/src/families/inkling2/forward.zig b/zig/src/families/inkling2/forward.zig
+index c8ea509..469caac 100644
+--- a/zig/src/families/inkling2/forward.zig
++++ b/zig/src/families/inkling2/forward.zig
+@@ -5,20 +5,62 @@ const cfg = @import("shape.zig");
+ const kernels = @import("kernels.zig");
+ const ops = @import("ops.zig");
+ const experts = @import("experts.zig");
++const modelopt = @import("modelopt.zig");
+ const weights = @import("pack_weights.zig");
+ const vision = @import("vision.zig");
+ const prompt_dense = @import("prompt_dense.zig");
+ 
+ const Buf = cuda.DeviceBuffer;
+ 
+-/// The kernels a forward launches: main's dense and grouped EXL3, the family's attention and glue.
++/// cuBLASLt BF16 prompt projections: D[rows, n] = X[rows, k] . W[n, k]^T with fp32 accumulate.
++pub const Bf16Prompt = struct {
++    const workspace_bytes = 32 << 20;
++    const GemmPlan = struct { m: usize, n: usize, k: usize, out: cuda.cublaslt.DataType, lin: cuda.cublaslt.Linear };
++
++    gpa: std.mem.Allocator,
++    lt: cuda.cublaslt.Library,
++    ws: Buf,
++    plans: std.ArrayList(GemmPlan) = .empty,
++
++    pub fn init(gpa: std.mem.Allocator, d: *const cuda.Driver) !Bf16Prompt {
++        var lt = try cuda.cublaslt.Library.open();
++        errdefer lt.close();
++        const ws = try Buf.alloc(d, workspace_bytes);
++        return .{ .gpa = gpa, .lt = lt, .ws = ws };
++    }
++
++    pub fn deinit(p: *Bf16Prompt) void {
++        for (p.plans.items) |*x| x.lin.deinit();
++        p.plans.deinit(p.gpa);
++        p.ws.free();
++        p.lt.close();
++    }
++
++    fn plan(p: *Bf16Prompt, m: usize, n: usize, k: usize, out: cuda.cublaslt.DataType) !*const cuda.cublaslt.Linear {
++        for (p.plans.items) |*x| if (x.m == m and x.n == n and x.k == k and x.out == out) return &x.lin;
++        var lin = try cuda.cublaslt.Linear.init(&p.lt, m, n, k, out, workspace_bytes);
++        errdefer lin.deinit();
++        try p.plans.append(p.gpa, .{ .m = m, .n = n, .k = k, .out = out, .lin = lin });
++        return &p.plans.items[p.plans.items.len - 1].lin;
++    }
++
++    pub fn run(p: *Bf16Prompt, s: cuda.Stream, w: weights.Bf16Linear, x: u64, rows: usize, y: u64, out_f32: bool) !void {
++        const dt: cuda.cublaslt.DataType = if (out_f32) .f32 else .bf16;
++        const lin = try p.plan(rows, w.n, w.k, dt);
++        try lin.run(x, w.ptr, y, p.ws.ptr, p.ws.len, s.handle);
++    }
++};
++
++/// The kernels a forward launches: dense and grouped EXL3 or ModelOpt, the family's attention and glue.
+ pub const Modules = struct {
+     dense: cuda.exl3.Dense,
+     experts: experts.Kernels,
++    moe_modelopt: ?modelopt.Kernels = null,
+     attn: kernels.Kernels,
+     ops: ops.Kernels,
+     side: Side,
+-    prompt: ?prompt_dense.Prompt = null, // prompt rows' dense projections (Engine.init sets it once the weights load)
++    prompt: ?prompt_dense.Prompt = null, // prompt rows' EXL3 dense projections (Engine.init sets it once the weights load)
++    bf16_gemm: ?Bf16Prompt = null, // prompt rows' BF16 dense projections via cuBLASLt
+ 
+     pub fn load(d: *const cuda.Driver) !Modules {
+         var dense = try cuda.exl3.Dense.load(d);
+@@ -33,7 +75,9 @@ pub const Modules = struct {
+     }
+ 
+     pub fn deinit(m: *Modules) void {
++        if (m.bf16_gemm) |*g| g.deinit();
+         if (m.prompt) |*p| p.deinit();
++        if (m.moe_modelopt) |*mo| mo.unload();
+         m.side.deinit();
+         m.ops.unload();
+         m.attn.unload();
+@@ -215,6 +259,7 @@ pub const Buffers = struct {
+     moe: u64 = 0,
+     gathered: u64 = 0, // fp32 [world][rows][hidden]: every rank's partial of a site (world > 1)
+     exs: cuda.exl3_experts.Scratch = undefined,
++    moe_modelopt_scratch: u64 = 0,
+     logits: Buf, // fp32 [rows][padded vocab of the rank]
+ 
+     /// Scratch for `s.rows` rows; `shared` partials, else its own for every row at the shape's context.
+@@ -259,8 +304,10 @@ pub const Buffers = struct {
+         b.wts = try A(&b, d, n * c.topk * 4);
+         b.moe = try A(&b, d, n * h * 4);
+         if (w.share.world > 1) b.gathered = try A(&b, d, w.share.world * n * h * 4);
+-        const el = w.layers[0].experts;
+-        b.exs = try cuda.exl3_experts.scratch(try A(&b, d, try experts.scratchBytes(el, @min(n, expert_rows), c.topk)), el, @min(n, expert_rows), c.topk);
++        switch (w.layers[0].experts) {
++            .exl3 => |ex| b.exs = try cuda.exl3_experts.scratch(try A(&b, d, try experts.scratchBytes(ex.layer, @min(n, expert_rows), c.topk)), ex.layer, @min(n, expert_rows), c.topk),
++            .modelopt => b.moe_modelopt_scratch = try A(&b, d, try modelopt.scratchBytes(@min(n, expert_rows), c.topk, h, w.share.inter.len())),
++        }
+         b.logits = try Buf.alloc(d, n * w.share.vocab.len() * 4);
+         return b;
+     }
+@@ -339,14 +386,22 @@ pub const Forward = struct {
+         return f.gather(n);
+     }
+ 
+-    fn dense(f: Forward, wt: cuda.exl3.Weight, x: u64, rows: usize, y: u64, dt: cuda.exl3.DType) !void {
++    fn dense(f: Forward, wt: weights.Linear, x: u64, rows: usize, y: u64, dt: cuda.exl3.DType) !void {
+         try f.proj(f.stream, &f.m.dense, wt, x, rows, y, dt);
+     }
+ 
+-    /// A projection of bf16 rows: prompt rows by the GEMM where it takes the weight, else the decode kernels.
+-    fn proj(f: Forward, s: cuda.Stream, de: *cuda.exl3.Dense, wt: cuda.exl3.Weight, x: u64, rows: usize, y: u64, dt: cuda.exl3.DType) !void {
+-        if (f.m.prompt) |*p| if (dt != .f16 and p.takes(wt, rows)) return p.run(s, wt, x, rows, y, dt == .f32);
+-        try de.decode(s, wt, x, .bf16, rows, y, dt);
++    /// A projection of bf16 rows: EXL3 (GEMM or decode) or BF16 (cuBLASLt for prompt rows, rowdot for decode).
++    fn proj(f: Forward, s: cuda.Stream, de: *cuda.exl3.Dense, wt: weights.Linear, x: u64, rows: usize, y: u64, dt: cuda.exl3.DType) !void {
++        switch (wt) {
++            .exl3 => |ew| {
++                if (f.m.prompt) |*p| if (dt != .f16 and p.takes(ew, rows)) return p.run(s, ew, x, rows, y, dt == .f32);
++                try de.decode(s, ew, x, .bf16, rows, y, dt);
++            },
++            .bf16 => |bw| {
++                if (rows >= 16) if (f.m.bf16_gemm) |*g| return g.run(s, bw, x, rows, y, dt == .f32);
++                try ops.rowdot(&f.m.ops, s, x, bw.ptr, y, rows, bw.n, bw.k, dt == .bf16, false);
++            },
++        }
+     }
+ 
+     /// Each item's ids at its stream's next positions through every layer; the rows' logits land in b.logits.
+@@ -436,7 +491,7 @@ pub const Forward = struct {
+             const a = &l.attn;
+             const sd = &f.m.side;
+             // prompt rows run the narrow projections on the main stream: one GEMM scratch, and they fill the GPU alone
+-            const ss = if (f.m.prompt != null and n >= prompt_dense.min_rows) s else sd.stream;
++            const ss = if ((f.m.prompt != null and n >= prompt_dense.min_rows) or (f.m.bf16_gemm != null and n >= 16)) s else sd.stream;
+             try sd.fork.record(s);
+             try ss.wait(sd.fork);
+             try f.proj(ss, &sd.dense, a.r, xq, n, b.r, .bf16);
+@@ -483,7 +538,10 @@ pub const Forward = struct {
+                 const w = @min(expert_rows, n - r0);
+                 const caps: experts.Caps = .{ .gate = c.gate_softcap, .up = c.up_softcap };
+                 const sel = r0 * c.topk * 4;
+-                try experts.run(&f.m.experts, s, l.experts, caps, l.bits, b.normed + r0 * h * 2, h, .bf16, b.pick + sel, b.wts + sel, w, out + r0 * h * 4, b.exs);
++                switch (l.experts) {
++                    .exl3 => |ex| try experts.run(&f.m.experts, s, ex.layer, caps, ex.bits, b.normed + r0 * h * 2, h, .bf16, b.pick + sel, b.wts + sel, w, out + r0 * h * 4, b.exs),
++                    .modelopt => |ml| try modelopt.runF32(&f.m.moe_modelopt.?, s, ml, caps, b.normed + r0 * h * 2, h, b.pick + sel, b.wts + sel, w, c.topk, out + r0 * h * 4, b.moe_modelopt_scratch),
++                }
+             }
+             const mo = try f.summed(b.moe, n);
+             try ops.conv(k, s, .{ .x = mo.x, .parts = mo.parts, .part_stride = mo.stride, .state = cv[3], .w = l.mlp_conv, .resid = b.resid, .out = b.x, .round_in = 1, .c = @intCast(h), .rows = @intCast(n), .mode = 2, .segs = conv_segs, .state_stride = @intCast(3 * h) }, streams);
+diff --git a/zig/src/families/inkling2/modelopt.zig b/zig/src/families/inkling2/modelopt.zig
+index 7b5d84d..1131ed3 100644
+--- a/zig/src/families/inkling2/modelopt.zig
++++ b/zig/src/families/inkling2/modelopt.zig
+@@ -46,6 +46,7 @@ pub const Kernels = struct {
+     prompt: cuda.Function,
+     act: cuda.Function,
+     combine: cuda.Function,
++    combine_f32: cuda.Function,
+     resident: usize,
+ 
+     pub fn load(d: *const cuda.Driver, sms: usize) !Kernels {
+@@ -59,6 +60,7 @@ pub const Kernels = struct {
+             .prompt = try mod.function("tf_ink2moe_prompt_up"),
+             .act = try mod.function("tf_ink2moe_act"),
+             .combine = try mod.function("tf_ink2moe_combine"),
++            .combine_f32 = try mod.function("tf_ink2moe_combine_f32"),
+             .resident = @max(1, try decode.occupancy(128, 0)) * sms,
+         };
+     }
+@@ -156,8 +158,17 @@ fn projection(s: cuda.Stream, fn_: cuda.Function, prompt: bool, resident: usize,
+     try cuda.launch.launch(fn_, .{ .grid = .{ .x = @intCast(grid), .y = 1, .z = 1 }, .block = .{ .x = 128 } }, s, &a);
+ }
+ 
+-/// Run one MoE layer. `pick` is row-major int32 expert IDs; routing `weights` are fp32.
++/// Run one MoE layer. `pick` is row-major int32 expert IDs; routing `weights` are fp32. Writes bf16 `out`.
+ pub fn run(k: *const Kernels, s: cuda.Stream, l: Layer, caps: experts.Caps, x: u64, x_stride: usize, pick: u64, weights: u64, rows: usize, slots: usize, out: u64, scratch: u64) !void {
++    return runWith(k, s, l, caps, x, x_stride, pick, weights, rows, slots, out, scratch, false);
++}
++
++/// Run one MoE layer and write fp32 `out` (for TP all-gather partials).
++pub fn runF32(k: *const Kernels, s: cuda.Stream, l: Layer, caps: experts.Caps, x: u64, x_stride: usize, pick: u64, weights: u64, rows: usize, slots: usize, out: u64, scratch: u64) !void {
++    return runWith(k, s, l, caps, x, x_stride, pick, weights, rows, slots, out, scratch, true);
++}
++
++fn runWith(k: *const Kernels, s: cuda.Stream, l: Layer, caps: experts.Caps, x: u64, x_stride: usize, pick: u64, weights: u64, rows: usize, slots: usize, out: u64, scratch: u64, out_f32: bool) !void {
+     if (rows == 0 or rows > 2048 or slots == 0 or slots > max_slots or l.experts == 0 or l.experts > max_experts) return error.BadExperts;
+     if (l.w13.n % 64 != 0 or l.w13.k % 32 != 0 or l.w2.n % 32 != 0 or l.w2.k % 32 != 0) return error.BadExperts;
+     if (l.w13.k != l.w2.n or l.w13.n / 2 != l.w2.k or x_stride < l.w13.k) return error.BadExperts;
+@@ -194,7 +205,7 @@ pub fn run(k: *const Kernels, s: cuda.Stream, l: Layer, caps: experts.Caps, x: u
+     for ([_]u64{ pick, weights, b.down, out }) |v| ca.add(v);
+     for ([_]i32{ i32d(rows), i32d(hidden), i32d(slots), i32d(l.experts) }) |v| ca.add(v);
+     const count = rows * hidden;
+-    try cuda.launch.launch(k.combine, .{ .grid = .{ .x = @intCast((count + 255) / 256), .y = 1, .z = 1 }, .block = .{ .x = 256 } }, s, &ca);
++    try cuda.launch.launch(if (out_f32) k.combine_f32 else k.combine, .{ .grid = .{ .x = @intCast((count + 255) / 256), .y = 1, .z = 1 }, .block = .{ .x = 256 } }, s, &ca);
+ }
+ 
+ fn put(e: anytype, bytes: []const u8) !u64 {
+diff --git a/zig/src/families/inkling2/native.zig b/zig/src/families/inkling2/native.zig
+index e3d55bc..0cdd069 100644
+--- a/zig/src/families/inkling2/native.zig
++++ b/zig/src/families/inkling2/native.zig
+@@ -13,7 +13,7 @@ const pictures = @import("pictures.zig");
+ const tower = @import("vision.zig");
+ 
+ pub const model_type = "inkling2";
+-pub const formats: []const []const u8 = &.{"exl3"};
++pub const formats: []const []const u8 = &.{ "exl3", "modelopt-nvfp4", "modelopt-mixed" };
+ /// The model's native window: no rope, so 1M is served as trained.
+ pub const default_context: i64 = 1048576;
+ pub const max_segments: u32 = 1;
+@@ -137,7 +137,8 @@ fn openRank(gpa: std.mem.Allocator, io: std.Io, ctx: *const cuda.Context, dir: [
+     // every shard byte, hashed beside the weights' load; the ranks compare the digests at ready
+     var content: ?*core.checkpoint_identity.Content = try startIdentity(gpa, io, dir);
+     errdefer if (content) |x| x.abandon();
+-    own.e = try engine.Engine.init(gpa, io, ctx.d, dir, p.rank, p.world, .{ .capacity = cap, .vision = lim });
++    const sms: usize = @intCast(try ctx.attribute(.multiprocessor_count));
++    own.e = try engine.Engine.init(gpa, io, ctx.d, dir, p.rank, p.world, .{ .capacity = cap, .vision = lim, .sms = sms });
+     errdefer own.e.deinit();
+     own.link = try follow.Link.init(gpa, ctx.d, &own.lib.?, own.comm, own.e.stream, @max(cap, engine.prompt_rows));
+     errdefer own.link.?.deinit();
+@@ -159,7 +160,7 @@ fn openRank(gpa: std.mem.Allocator, io: std.Io, ctx: *const cuda.Context, dir: [
+         try rooms.upload(p.rank * 8, std.mem.asBytes(&mine));
+         try own.lib.?.check(own.lib.?.api.ncclAllGather(rooms.ptr + p.rank * 8, rooms.ptr, 8, .u8, own.comm, own.e.stream.handle), "ncclAllGather");
+         try own.e.stream.synchronize();
+-        var all: [2]u64 = undefined;
++        var all: [8]u64 = undefined;
+         try rooms.download(0, std.mem.sliceAsBytes(all[0..p.world]));
+         for (all[1..p.world], 1..) |r, q| if (peer == null or r < peer.?.bytes) {
+             peer = .{ .bytes = r, .rank = q };
+diff --git a/zig/src/families/inkling2/pack_weights.zig b/zig/src/families/inkling2/pack_weights.zig
+index 2ef7e31..1c8b303 100644
+--- a/zig/src/families/inkling2/pack_weights.zig
++++ b/zig/src/families/inkling2/pack_weights.zig
+@@ -1,4 +1,4 @@
+-//! One TP rank's Inkling 2 weights from an EXL3 pack: EXL3 projections and experts, the rest as stored.
++//! One TP rank's Inkling 2 weights from an EXL3 pack or a ModelOpt NVFP4/MXFP8 checkpoint.
+ const std = @import("std");
+ const cuda = @import("cuda");
+ const core = @import("core");
+@@ -6,9 +6,28 @@ const cfg = @import("shape.zig");
+ const shard = @import("shard.zig");
+ const exl3 = @import("exl3.zig");
+ const experts = @import("experts.zig");
++const modelopt = @import("modelopt.zig");
+ 
+ const Tensor = core.checkpoint.Tensor;
+-pub const Linear = cuda.exl3.Weight;
++
++pub const Bf16Linear = struct {
++    ptr: u64, // row-major bf16 [n, k]
++    n: u32,
++    k: u32,
++};
++
++pub const Linear = union(enum) {
++    exl3: cuda.exl3.Weight,
++    bf16: Bf16Linear,
++};
++
++pub const LayerExperts = union(enum) {
++    exl3: struct {
++        layer: cuda.exl3_experts.Layer,
++        bits: experts.Bits,
++    },
++    modelopt: modelopt.Layer,
++};
+ 
+ /// The text decoder's tensors sit under this prefix; the vision tower and the drafter ship beside the pack.
+ pub const prefix = "model.llm.";
+@@ -43,8 +62,7 @@ pub const Layer = struct {
+     attn: Attention,
+     router: u64, // bf16 [experts][hidden]
+     bias: u64, // fp32 [experts]
+-    experts: cuda.exl3_experts.Layer,
+-    bits: experts.Bits, // the experts' least and most half-bit widths
++    experts: LayerExperts,
+ };
+ 
+ pub const Weights = struct {
+@@ -52,12 +70,13 @@ pub const Weights = struct {
+     d: *const cuda.Driver,
+     config: cfg.Config,
+     share: shard.Share,
++    is_modelopt: bool = false,
+     padded_vocab: usize = 0,
+     embed: u64 = 0, // bf16 [vocab][hidden], whole on every rank
+     embed_norm: u64 = 0,
+     norm: u64 = 0,
+     out_query: u64 = 0, // fp32 [hidden]
+-    head: Linear = undefined, // the rank's vocabulary rows of the 8-bit head
++    head: Linear = undefined, // the rank's vocabulary rows of the head
+     layers: []Layer = &.{},
+     buffers: std.ArrayList(cuda.DeviceBuffer) = .empty,
+     bytes: u64 = 0,
+@@ -82,6 +101,17 @@ pub const Weights = struct {
+     }
+ };
+ 
++fn isModeloptConfig(gpa: std.mem.Allocator, bytes: []const u8) bool {
++    var doc = std.json.parseFromSlice(std.json.Value, gpa, bytes, .{}) catch return false;
++    defer doc.deinit();
++    if (doc.value != .object) return false;
++    const qc = doc.value.object.get("quantization_config") orelse return false;
++    if (qc != .object) return false;
++    const qm = qc.object.get("quant_method") orelse return false;
++    if (qm != .string) return false;
++    return std.ascii.eqlIgnoreCase(qm.string, "modelopt");
++}
++
+ const Loader = struct {
+     gpa: std.mem.Allocator,
+     w: *Weights,
+@@ -124,8 +154,91 @@ const Loader = struct {
+     }
+ 
+     fn lin(L: *Loader, i: u32, name: []const u8, n: usize, k: usize, c: exl3.Cut) !Linear {
+-        var b: [128]u8 = undefined;
+-        return exl3.linear(L.gpa, L.ck, L.sink, try std.fmt.bufPrint(&b, prefix ++ "layers.{d}.attn.{s}", .{ i, name }), n, k, c);
++        if (!L.w.is_modelopt) {
++            var b: [128]u8 = undefined;
++            return .{ .exl3 = try exl3.linear(L.gpa, L.ck, L.sink, try std.fmt.bufPrint(&b, prefix ++ "layers.{d}.attn.{s}", .{ i, name }), n, k, c) };
++        }
++        const t = try L.expect("layers.{d}.attn.{s}.weight", .{ i, name }, .bf16, &.{ n, k });
++        return switch (c) {
++            .whole => .{ .bf16 = .{ .ptr = try L.put(t.bytes), .n = @intCast(n), .k = @intCast(k) } },
++            .cols => |sp| .{ .bf16 = .{ .ptr = try L.rows(t, sp.lo, sp.hi), .n = @intCast(sp.len()), .k = @intCast(k) } },
++            .rows => |sp| .{ .bf16 = .{ .ptr = try L.cols(t, sp.lo, sp.hi), .n = @intCast(n), .k = @intCast(sp.len()) } },
++        };
++    }
++
++    /// Slice 3D tensor [E, N_full, rb] along dim 1 to [E, hi - lo, rb] and upload.
++    fn slice3dDim1(L: *Loader, t: Tensor, E: usize, N_full: usize, rb: usize, lo: usize, hi: usize) !u64 {
++        const N_part = hi - lo;
++        const out = try L.gpa.alloc(u8, E * N_part * rb);
++        defer L.gpa.free(out);
++        const src_e_stride = N_full * rb;
++        const dst_e_stride = N_part * rb;
++        const lo_off = lo * rb;
++        for (0..E) |e| {
++            @memcpy(out[e * dst_e_stride ..][0..dst_e_stride], t.bytes[e * src_e_stride + lo_off ..][0..dst_e_stride]);
++        }
++        return L.put(out);
++    }
++
++    /// Slice 3D tensor [E, H, rb_full] along dim 2 bytes [byte_lo..byte_hi) to [E, H, byte_hi - byte_lo] and upload.
++    fn slice3dDim2(L: *Loader, t: Tensor, E: usize, H: usize, rb_full: usize, byte_lo: usize, byte_hi: usize) !u64 {
++        const rb_part = byte_hi - byte_lo;
++        const total_rows = E * H;
++        const out = try L.gpa.alloc(u8, total_rows * rb_part);
++        defer L.gpa.free(out);
++        for (0..total_rows) |r| {
++            @memcpy(out[r * rb_part ..][0..rb_part], t.bytes[r * rb_full + byte_lo ..][0..rb_part]);
++        }
++        return L.put(out);
++    }
++
++    fn loadModeloptExperts(L: *Loader, i: u32) !modelopt.Layer {
++        const c = &L.w.config;
++        const sp = L.w.share.inter;
++        const E: usize = c.experts;
++        const h: usize = c.hidden;
++        const inter_full: usize = c.intermediate;
++        const inter_part: usize = sp.len();
++        const w13_probe = try L.get("layers.{d}.mlp.experts.w13_weight", .{i});
++        const fmt: modelopt.Format = switch (w13_probe.dtype) {
++            .u8 => .nvfp4,
++            .f8_e4m3 => .mxfp8,
++            else => return error.UnexpectedInkling2Tensor,
++        };
++        const w13_rb: usize = if (fmt == .nvfp4) h / 2 else h;
++        const w13_srb: usize = if (fmt == .nvfp4) h / 16 else h / 32;
++        const w13_w = try L.expect("layers.{d}.mlp.experts.w13_weight", .{i}, if (fmt == .nvfp4) .u8 else .f8_e4m3, &.{ E, 2 * inter_full, w13_rb });
++        const w13_s = try L.expect("layers.{d}.mlp.experts.w13_weight_scale", .{i}, if (fmt == .nvfp4) .f8_e4m3 else .u8, &.{ E, 2 * inter_full, w13_srb });
++        var w13: modelopt.Projection = .{
++            .codes = try L.slice3dDim1(w13_w, E, 2 * inter_full, w13_rb, 2 * sp.lo, 2 * sp.hi),
++            .scales = try L.slice3dDim1(w13_s, E, 2 * inter_full, w13_srb, 2 * sp.lo, 2 * sp.hi),
++            .n = @intCast(2 * inter_part),
++            .k = @intCast(h),
++        };
++        if (fmt == .nvfp4) {
++            w13.amax = try L.put((try L.expect("layers.{d}.mlp.experts.w13_weight_amax", .{i}, .f32, &.{E})).bytes);
++            w13.denominator = try L.put((try L.expect("layers.{d}.mlp.experts.w13_weight_outer_scale_denominator", .{i}, .f32, &.{1})).bytes);
++        }
++
++        const w2_rb: usize = if (fmt == .nvfp4) inter_full / 2 else inter_full;
++        const w2_srb: usize = if (fmt == .nvfp4) inter_full / 16 else inter_full / 32;
++        const w2_lo: usize = if (fmt == .nvfp4) sp.lo / 2 else sp.lo;
++        const w2_hi: usize = if (fmt == .nvfp4) sp.hi / 2 else sp.hi;
++        const w2_slo: usize = if (fmt == .nvfp4) sp.lo / 16 else sp.lo / 32;
++        const w2_shi: usize = if (fmt == .nvfp4) sp.hi / 16 else sp.hi / 32;
++        const w2_w = try L.expect("layers.{d}.mlp.experts.w2_weight", .{i}, if (fmt == .nvfp4) .u8 else .f8_e4m3, &.{ E, h, w2_rb });
++        const w2_s = try L.expect("layers.{d}.mlp.experts.w2_weight_scale", .{i}, if (fmt == .nvfp4) .f8_e4m3 else .u8, &.{ E, h, w2_srb });
++        var w2: modelopt.Projection = .{
++            .codes = try L.slice3dDim2(w2_w, E, h, w2_rb, w2_lo, w2_hi),
++            .scales = try L.slice3dDim2(w2_s, E, h, w2_srb, w2_slo, w2_shi),
++            .n = @intCast(h),
++            .k = @intCast(inter_part),
++        };
++        if (fmt == .nvfp4) {
++            w2.amax = try L.put((try L.expect("layers.{d}.mlp.experts.w2_weight_amax", .{i}, .f32, &.{E})).bytes);
++            w2.denominator = try L.put((try L.expect("layers.{d}.mlp.experts.w2_weight_outer_scale_denominator", .{i}, .f32, &.{1})).bytes);
++        }
++        return .{ .format = fmt, .experts = @intCast(E), .w13 = w13, .w2 = w2 };
+     }
+ 
+     fn attention(L: *Loader, i: u32) !Attention {
+@@ -194,28 +307,40 @@ const Loader = struct {
+         l.attn = try L.attention(i);
+         l.router = try L.put((try L.expect("layers.{d}.mlp.gate.weight", .{i}, .bf16, &.{ c.experts, h })).bytes);
+         l.bias = try L.vector("layers.{d}.mlp.gate.bias", .{i}, .f32, c.experts);
+-        const ex = try exl3.experts(L.gpa, L.ck, L.sink, prefix, i, c.experts, h, c.intermediate, L.w.share.inter);
+-        l.experts = ex.layer;
+-        l.bits = ex.bits;
++        if (L.w.is_modelopt) {
++            l.experts = .{ .modelopt = try L.loadModeloptExperts(i) };
++        } else {
++            const ex = try exl3.experts(L.gpa, L.ck, L.sink, prefix, i, c.experts, h, c.intermediate, L.w.share.inter);
++            l.experts = .{ .exl3 = .{ .layer = ex.layer, .bits = ex.bits } };
++        }
+         return l;
+     }
+ };
+ 
+-/// The rank's weights of `layers` (a prefix for a truncated pack), the embedding whole, its vocabulary's head rows.
++/// The rank's weights of `layers`, the embedding whole, its vocabulary's head rows.
+ pub fn load(gpa: std.mem.Allocator, io: std.Io, d: *const cuda.Driver, dense: *cuda.exl3.Dense, stream: cuda.Stream, dir: []const u8, c: cfg.Config, rank: usize, world: usize) !Weights {
+-    {
++    const is_modelopt = blk: {
+         const path = try std.fs.path.join(gpa, &.{ dir, "config.json" });
+         defer gpa.free(path);
+         const bytes = try std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(1 << 22));
+         defer gpa.free(bytes);
++        if (isModeloptConfig(gpa, bytes)) break :blk true;
+         try exl3.admit(gpa, bytes); // exllamav3 1.x on mul1, before a tensor is read
+-    }
++        break :blk false;
++    };
+     var ck = try core.Checkpoint.openModel(gpa, io, dir);
+     defer core.checkpoint.cache.close(&ck);
+-    const head_svh = try ck.get(prefix ++ "unembed.svh");
+-    const padded = head_svh.dim(0);
+-    if (padded < c.vocab or padded % 128 != 0) return error.UnexpectedInkling2Tensor;
+-    var w: Weights = .{ .gpa = gpa, .d = d, .config = c, .share = try shard.Share.of(&c, padded, rank, world), .padded_vocab = padded };
++    const padded: usize = if (is_modelopt) c.vocab else blk: {
++        const head_svh = try ck.get(prefix ++ "unembed.svh");
++        const p = head_svh.dim(0);
++        if (p < c.vocab or p % 128 != 0) return error.UnexpectedInkling2Tensor;
++        break :blk p;
++    };
++    const share = if (is_modelopt)
++        try shard.Share.ofUnits(&c, padded, 32, 16, rank, world)
++    else
++        try shard.Share.of(&c, padded, rank, world);
++    var w: Weights = .{ .gpa = gpa, .d = d, .config = c, .share = share, .is_modelopt = is_modelopt, .padded_vocab = padded };
+     errdefer w.deinit();
+     var L: Loader = .{ .gpa = gpa, .w = &w, .ck = &ck, .sink = .{ .ctx = &w, .put = Weights.put, .dense = dense, .stream = stream } };
+     w.layers = try gpa.alloc(Layer, c.layers);
+@@ -228,7 +353,12 @@ pub fn load(gpa: std.mem.Allocator, io: std.Io, d: *const cuda.Driver, dense: *c
+     w.norm = try L.vector("norm.weight", .{}, .bf16, c.hidden);
+     w.out_query = try L.vector("attn_res.output_query", .{}, .f32, c.hidden);
+     const v = w.share.vocab;
+-    w.head = try exl3.linear(gpa, &ck, L.sink, prefix ++ "unembed", padded, c.hidden, if (w.share.whole()) .whole else .{ .cols = v });
++    if (is_modelopt) {
++        const head_t = try L.expect("unembed.weight", .{}, .bf16, &.{ padded, c.hidden });
++        w.head = .{ .bf16 = .{ .ptr = try L.rows(head_t, v.lo, v.hi), .n = @intCast(v.len()), .k = c.hidden } };
++    } else {
++        w.head = .{ .exl3 = try exl3.linear(gpa, &ck, L.sink, prefix ++ "unembed", padded, c.hidden, if (w.share.whole()) .whole else .{ .cols = v }) };
++    }
+     try stream.synchronize();
+     return w;
+ }
+diff --git a/zig/src/families/inkling2/prompt_dense.zig b/zig/src/families/inkling2/prompt_dense.zig
+index c0ee818..3528af3 100644
+--- a/zig/src/families/inkling2/prompt_dense.zig
++++ b/zig/src/families/inkling2/prompt_dense.zig
+@@ -55,7 +55,7 @@ pub const Prompt = struct {
+     pub fn of(gpa: std.mem.Allocator, d: *const cuda.Driver, tail: cuda.Function, rows: usize, layers: anytype) !Prompt {
+         var k: usize = 0;
+         var n: usize = 0;
+-        for (layers) |l| for ([_]cuda.exl3.Weight{ l.attn.q, l.attn.k, l.attn.v, l.attn.r, l.attn.gate, l.attn.o }) |x| {
++        for (layers) |l| for ([_]cuda.exl3.Weight{ l.attn.q.exl3, l.attn.k.exl3, l.attn.v.exl3, l.attn.r.exl3, l.attn.gate.exl3, l.attn.o.exl3 }) |x| {
+             k = @max(k, x.k);
+             n = @max(n, x.n);
+         };
+diff --git a/zig/src/families/inkling2/shard.zig b/zig/src/families/inkling2/shard.zig
+index 69b4066..66afb3b 100644
+--- a/zig/src/families/inkling2/shard.zig
++++ b/zig/src/families/inkling2/shard.zig
+@@ -33,6 +33,11 @@ pub const Share = struct {
+ 
+     /// The rank's share; key heads must split evenly (each rank holds whole query groups and the same cache shape).
+     pub fn of(c: *const cfg.Config, padded_vocab: usize, rank: usize, world: usize) !Share {
++        return ofUnits(c, padded_vocab, 128, 128, rank, world);
++    }
++
++    /// The rank's share with explicit block alignment units for expert intermediate and vocabulary rows.
++    pub fn ofUnits(c: *const cfg.Config, padded_vocab: usize, inter_unit: usize, vocab_unit: usize, rank: usize, world: usize) !Share {
+         if (c.kv_heads % world != 0) return error.BadSplit;
+         const kv = try Span.part(c.kv_heads, 1, rank, world);
+         const g = c.group();
+@@ -41,8 +46,8 @@ pub const Share = struct {
+             .world = world,
+             .kv = kv,
+             .heads = .{ .lo = kv.lo * g, .hi = kv.hi * g },
+-            .inter = try Span.part(c.intermediate, 128, rank, world),
+-            .vocab = try Span.part(padded_vocab, 128, rank, world),
++            .inter = try Span.part(c.intermediate, inter_unit, rank, world),
++            .vocab = try Span.part(padded_vocab, vocab_unit, rank, world),
+         };
+     }
+ 
+diff --git a/zig/src/platform/environment.zig b/zig/src/platform/environment.zig
+index 11f2335..4b845aa 100644
+--- a/zig/src/platform/environment.zig
++++ b/zig/src/platform/environment.zig
+@@ -180,8 +180,8 @@ pub const rules = [_]Rule{
+     .{ .name = "TF_GLM_RANK", .scope = .glm, .kind = .u32, .forms = "a whole rank from 0", .flag = "--rank", .retire = alias_retire },
+     .{ .name = "TF_GLM_WORLD", .scope = .glm, .kind = .u32, .forms = "a whole world size from 1", .flag = "--tp", .retire = alias_retire },
+     .{ .name = "TF_MINIMAX_RANK", .scope = .minimax_m3, .kind = .u32, .forms = "a whole rank from 0", .flag = "--rank", .retire = alias_retire },
+-    .{ .name = "TF_INKLING2_RANK", .scope = .inkling2, .kind = .u32, .forms = "a whole rank index, 0 or 1 at two ranks (unset with TF_INKLING2_WORLD gives one rank)" },
+-    .{ .name = "TF_INKLING2_WORLD", .scope = .inkling2, .kind = .u32, .min = 1, .forms = "a whole rank count, 2 on CUDA (unset with TF_INKLING2_RANK gives one rank)" },
++    .{ .name = "TF_INKLING2_RANK", .scope = .inkling2, .kind = .u32, .forms = "a whole rank index, 0..world-1 (unset with TF_INKLING2_WORLD gives one rank)" },
++    .{ .name = "TF_INKLING2_WORLD", .scope = .inkling2, .kind = .u32, .min = 1, .forms = "a whole rank count, 2 or 4 on CUDA (unset with TF_INKLING2_RANK gives one rank)" },
+     .{ .name = "TF_MINIMAX_WORLD", .scope = .minimax_m3, .kind = .u32, .forms = "a whole world size from 1", .flag = "--tp", .retire = alias_retire },
+     .{ .name = "TF_MINIMAX_GRAPHS", .scope = .minimax_m3, .kind = .flag, .forms = "0 or 1 (1 records one-stream decode verify windows as CUDA graphs; default 0)" },
+     .{ .name = "TF_NEMOTRON_RANK", .scope = .nemotron, .kind = .u32, .forms = "a whole rank from 0", .flag = "--rank", .retire = alias_retire },

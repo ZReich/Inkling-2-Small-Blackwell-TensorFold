@@ -1,0 +1,187 @@
+From 2e025ca1856d424b057ad878b19d335890fc4615 Mon Sep 17 00:00:00 2001
+From: MiaAI-Lab <MiaAI-Lab@users.noreply.github.com>
+Date: Tue, 1 Dec 2026 05:16:21 +0200
+Subject: [PATCH] 0044: inkling2-small TF_INKLING2_DSPARK_ATTN_FIXED: DSpark
+ hold attention with fixed counts
+
+Opt-in (default 0). tf_ink2s_attn_f: Small's 48 query rows a key head and a complete tile's 32 keys as compile-time
+counts (a partial last tile keeps run-time loops), and 65-word key rows in shared memory so a warp's 32 keys at one
+dimension fall in 32 banks (the kD + 8 rows put them in 8). The same products, sums, max, exps and PV in the same
+order: tf_ink2s_attn's bits. The hold takes it at 48 query rows a key head. spark5, TP=2 drafter shape: po/pml
+byte-equal over 64..8K keys, unaligned starts and a wrapped ring; 1.33-1.41x.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ zig/kernels/cuda/inkling2/mtp.cu     | 113 +++++++++++++++++++++++++++
+ zig/src/families/inkling2/dspark.zig |   7 +-
+ zig/src/platform/environment.zig     |   1 +
+ 3 files changed, 120 insertions(+), 1 deletion(-)
+
+diff --git a/zig/kernels/cuda/inkling2/mtp.cu b/zig/kernels/cuda/inkling2/mtp.cu
+index 7878fc0..47adb9c 100644
+--- a/zig/kernels/cuda/inkling2/mtp.cu
++++ b/zig/kernels/cuda/inkling2/mtp.cu
+@@ -833,3 +833,116 @@ extern "C" __global__ void __launch_bounds__(32) tf_ink2s_chance_join(const floa
+         chances[y * cstride + j] = s > 0.0f ? 1.0f / s : 0.0f;
+     }
+ }
++
++// TF_INKLING2_DSPARK_ATTN_FIXED: tf_ink2s_attn with Small's 48 query rows a key head and a complete tile's 32 keys as
++// compile-time counts (a partial last tile, and any other query count, keep the run-time loops). The same products,
++// sums, max, exps and PV in the same order: tf_ink2s_attn's bits.
++namespace ink2s {
++template <int NQ, int NK>
++__device__ __forceinline__ void attnTileFixed(const AttnArgs& a, float (&sq)[kMaxQ][kD], uint16_t (&sk)[kKT][kD + 2],
++                                              uint16_t (&sv)[kKT][kD], float (&sp)[kMaxQ][kKT], float* sm, float* sl, float* sa,
++                                              float (&o)[kMaxQ / 2], int nq_rt, int nk_rt, int tid, int d, int half) {
++    const int nq = NQ ? NQ : nq_rt, nk = NK ? NK : nk_rt;
++    for (int idx = tid; idx < nq * kKT; idx += 256) {
++        const int qi = idx / kKT, kk = idx % kKT;
++        float s = -INFINITY;
++        if (NK || kk < nk) {
++            s = 0.0f;
++#pragma unroll 16
++            for (int dd = 0; dd < kD; ++dd) s += sq[qi][dd] * bf(sk[kk][dd]);
++            s *= a.scale;
++        }
++        sp[qi][kk] = s;
++    }
++    __syncthreads();
++    for (int qi = tid; qi < nq; qi += 256) {
++        float mx = sm[qi];
++#pragma unroll
++        for (int kk = 0; kk < (NK ? NK : kKT); ++kk) {
++            if (NK || kk < nk) mx = fmaxf(mx, sp[qi][kk]);
++        }
++        const float al = expf(sm[qi] - mx);
++        float sum = 0.0f;
++#pragma unroll
++        for (int kk = 0; kk < (NK ? NK : kKT); ++kk) {
++            if (NK || kk < nk) {
++                const float p = expf(sp[qi][kk] - mx);
++                sp[qi][kk] = p;
++                sum += p;
++            }
++        }
++        sl[qi] = sl[qi] * al + sum;
++        sm[qi] = mx;
++        sa[qi] = al;
++    }
++    __syncthreads();
++#pragma unroll
++    for (int r = 0; r < kMaxQ / 2; ++r) {
++        const int qi = half * (kMaxQ / 2) + r;
++        if (NQ ? qi < NQ : qi < nq) {
++            float acc = o[r] * sa[qi];
++#pragma unroll 8
++            for (int kk = 0; kk < (NK ? NK : kKT); ++kk) {
++                if (NK || kk < nk) acc += sp[qi][kk] * bf(sv[kk][d]);
++            }
++            o[r] = acc;
++        }
++    }
++    __syncthreads();
++}
++}  // namespace ink2s
++
++extern "C" __global__ void __launch_bounds__(256) tf_ink2s_attn_f(AttnArgs a) {
++    using namespace ink2s;
++    __shared__ float sq[kMaxQ][kD];
++    __shared__ uint16_t sk[kKT][kD + 2];   // 65-word rows: a warp's 32 keys at one dd fall in 32 banks
++    __shared__ uint16_t sv[kKT][kD];
++    __shared__ float sp[kMaxQ][kKT];
++    __shared__ float sm[kMaxQ], sl[kMaxQ], sa[kMaxQ];
++    const int j = blockIdx.y, c = a.c0 + blockIdx.x, tid = threadIdx.x;
++    const int g = a.hq / a.hk, nq = a.T * g, nqt = a.T * a.hq;
++    const int k0 = max(a.lo, c * kChunk), k1 = min(a.hi + 1, (c + 1) * kChunk);
++    for (int idx = tid; idx < nq * kD; idx += blockDim.x) {
++        const int qi = idx / kD, d = idx % kD;
++        sq[qi][d] = bf(a.q[(static_cast<size_t>(qi / g) * a.hq + j * g + qi % g) * kD + d]);
++    }
++    for (int qi = tid; qi < nq; qi += blockDim.x) {
++        sm[qi] = -INFINITY;
++        sl[qi] = 0.0f;
++    }
++    const int d = tid & (kD - 1), half = tid >> 7;
++    float o[kMaxQ / 2];
++#pragma unroll
++    for (int r = 0; r < kMaxQ / 2; ++r) o[r] = 0.0f;
++    __syncthreads();
++    for (int kt = k0; kt < k1; kt += kKT) {
++        const int nk = min(kKT, k1 - kt);
++        for (int idx = tid; idx < nk * kD; idx += blockDim.x) {
++            const int kk = idx / kD, dd = idx % kD;
++            const size_t at = (static_cast<size_t>((kt + kk) % a.ring) * a.hk + j) * kD + dd;
++            sk[kk][dd] = a.kc[at];
++            sv[kk][dd] = a.vc[at];
++        }
++        __syncthreads();
++        if (nq == kMaxQ) {
++            if (nk == kKT) {
++                attnTileFixed<kMaxQ, kKT>(a, sq, sk, sv, sp, sm, sl, sa, o, nq, nk, tid, d, half);
++            } else {
++                attnTileFixed<kMaxQ, 0>(a, sq, sk, sv, sp, sm, sl, sa, o, nq, nk, tid, d, half);
++            }
++        } else {
++            attnTileFixed<0, 0>(a, sq, sk, sv, sp, sm, sl, sa, o, nq, nk, tid, d, half);
++        }
++    }
++#pragma unroll
++    for (int r = 0; r < kMaxQ / 2; ++r) {
++        const int qi = half * (kMaxQ / 2) + r;
++        if (qi >= nq) continue;
++        const size_t rh = static_cast<size_t>(blockIdx.x) * nqt + (qi / g) * a.hq + j * g + qi % g;
++        a.po[rh * kD + d] = o[r];
++        if (d == 0) {
++            a.pml[rh * 2] = sm[qi];
++            a.pml[rh * 2 + 1] = sl[qi];
++        }
++    }
++}
+diff --git a/zig/src/families/inkling2/dspark.zig b/zig/src/families/inkling2/dspark.zig
+index c48a8b3..2f86271 100644
+--- a/zig/src/families/inkling2/dspark.zig
++++ b/zig/src/families/inkling2/dspark.zig
+@@ -147,6 +147,7 @@ const Kernels = struct {
+     resnorm: cuda.Function,
+     block_qkv: cuda.Function,
+     attn: cuda.Function,
++    attn_f: ?cuda.Function = null, // TF_INKLING2_DSPARK_ATTN_FIXED: tf_ink2s_attn_f (48 query rows a key head fixed)
+     merge: cuda.Function,
+     swiglu: cuda.Function,
+     kappa: cuda.Function,
+@@ -179,6 +180,8 @@ const Kernels = struct {
+         k.mm8 = .{ try mod.function("tf_ink2s_mm8_m1"), try mod.function("tf_ink2s_mm8_m2") };
+         k.mm8f = .{ try mod.function("tf_ink2s_mm8f_m1"), try mod.function("tf_ink2s_mm8f_m2") };
+         k.phi8 = try mod.function("tf_ink2s_phi8");
++        // k starts undefined: every optional kernel is set either way
++        k.attn_f = if (try @import("sys").environment.read(bool, "TF_INKLING2_DSPARK_ATTN_FIXED", false)) try mod.function("tf_ink2s_attn_f") else null;
+         k.vocab8 = try mod.function("tf_ink2s_vocab8");
+         k.resnorm_parts = try mod.function("tf_ink2s_resnorm_parts");
+         k.pick_local = try mod.function("tf_ink2s_pick_local");
+@@ -1103,7 +1106,9 @@ pub const Drafter = struct {
+                 const aa: AttnArgs = .{ .q = x.q + b * block * qw * 2, .kc = it.sl.k[i], .vc = it.sl.v[i], .po = x.po, .pml = x.pml, .T = block, .hq = @intCast(hq), .hk = @intCast(hk), .ring = @intCast(it.sl.rings[i]), .lo = @intCast(lo), .hi = @intCast(hi), .c0 = @intCast(c0), .scale = 1.0 / @sqrt(@as(f32, head_dim)) };
+                 var c: cuda.Args = .{};
+                 c.add(aa);
+-                try go(x.k.attn, x.s, .{ .x = @intCast(nc), .y = @intCast(hk) }, 256, &c);
++                // TF_INKLING2_DSPARK_ATTN_FIXED: 48 query rows a key head take the fixed-count kernel (same bits)
++                const af = if (x.k.attn_f) |f| (if (block * (hq / hk) == 48) f else x.k.attn) else x.k.attn;
++                try go(af, x.s, .{ .x = @intCast(nc), .y = @intCast(hk) }, 256, &c);
+                 var m: cuda.Args = .{};
+                 for ([_]u64{ x.po, x.pml }) |v| m.add(v);
+                 m.add(@as(i32, @intCast(nc)));
+diff --git a/zig/src/platform/environment.zig b/zig/src/platform/environment.zig
+index 96b1447..dd23cb4 100644
+--- a/zig/src/platform/environment.zig
++++ b/zig/src/platform/environment.zig
+@@ -220,6 +220,7 @@ pub const rules = [_]Rule{
+     .{ .name = "TF_INKLING2_EXL3_NO_SLOT_ROWS", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: grouped expert calls with routing weights skip the dead fp32 slot-row stores of the down epilogue, tf_exl3_down_combine_nd; the same bits; unset or blank is 0)" },
+     .{ .name = "TF_INKLING2_Q8_FIXED", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: head-sized int8 row dots at 5 to 16 rows take kernels with the row count fixed at compile time; the same bits; unset or blank is 1)" },
+     .{ .name = "TF_INKLING2_Q8_DENSE_X", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: mid-size int8 row dots at 4 rows and more take tf_ink2_q8dot_r4_c2_x, full block rows with the row count fixed at compile time; the same bits; unset or blank is 0)" },
++    .{ .name = "TF_INKLING2_DSPARK_ATTN_FIXED", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: DSpark's hold attention at 48 query rows a key head takes tf_ink2s_attn_f, the query and complete-tile key counts fixed and conflict-free key rows; the same bits; unset or blank is 0)" },
+     .{ .name = "TF_INKLING2_MOE_PIPE", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: at two ranks a prompt call's experts exchange runs in row chunks beside their slot combines, the same bits; unset or blank is 0)" },
+     .{ .name = "TF_INKLING2_ROW_REDUCE", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: a prompt call's ordered TP reduce gives each rank whole rows, no column split or join, the same bits; unset or blank is 1)" },
+     .{ .name = "TF_INKLING2_ROUTER_TILES2", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: prompt rows' router and conv-tap row dots take tf_ink2_rowdot_tiles2, the same bits; unset or blank is 1)" },
+-- 
+2.43.0
+

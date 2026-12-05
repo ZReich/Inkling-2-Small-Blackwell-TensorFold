@@ -1,0 +1,1279 @@
+From c1d74b1d4ed67b25eeae8cd8cc5660e9b8991b42 Mon Sep 17 00:00:00 2001
+From: MiaAI-Lab <MiaAI-Lab@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 16:38:20 +0200
+Subject: [PATCH 1/2] 0015: inkling2-small DSpark drafter split over TP=2 on
+ the resident Q8 head
+
+TF_INKLING2_DSPARK_TP2 (default 1 at two ranks; 0, one rank or four ranks: rank 0 drafts alone, unchanged).
+- Rank 0 sends each drafter step (open, reserve, absorb, hold) as a new follow.Kind.draft step, then runs its own
+  part. Rank 1 runs its part in step on its own stream. Rank 1 turns its taps on at open: the tapped rows are the
+  same bits on both ranks after every MLP conv (rank-order sums), so no tap crosses. An absorb names where its rows
+  sit (held rows or the last prompt call's, a row offset), and rank 1 reads its own copy there.
+- The target's split: a rank holds its 24 query and 4 key heads' rows of q, k, v and the context k, v, its 9,216
+  rows of gate and up, and the matching columns of o and down. o and down are e4m3 codes sliced from the whole
+  weight with the whole row's scale. Their fp32 partials (tf_ink2s_mm8f) cross by the group's all-gather (RoCE at
+  TP=2), and tf_ink2s_resnorm_parts adds them in rank order on both ranks, so both hold the same rows. Rings,
+  attention and merges are per head; a stream's rings halve.
+- Draft logits: rank 0's 0.86 GiB e4m3 whole-vocabulary head copy is gone. Each rank scores base logits on its
+  resident head rows (q8dot on TF_INKLING2_HEAD_FP8's int8 g128 rows, else bf16 rowdot; EXL3 head: alone) and folds
+  phi/beta for its own rows only. Each walk step's local best (value, global id) crosses (tf_ink2s_pick_local ->
+  all-gather -> tf_ink2s_pick_join): greatest value, lowest id among equals, the same pick as over the whole vocab.
+- Init: both ranks agree after loading (a failed part tells the other). If rank 1 cannot open its part, rank 0
+  falls back to drafting alone. Timing runs in step on both ranks.
+- Exactness (tools/dspark_tp2 in the recipe, GB10 spark5, NEW tree's fatbins with the engine's glue flags):
+  pick 1500/1500 streams identical (whole kernel == split kernels == host first max, 250 boundary-tie trials);
+  48/8 vs 2 x 24/4 heads: 0/8,437,760 values differ; mm8f(whole K) rounded == mm8: 0 bits differ;
+  resnorm_parts(P=1) == resnorm: 0 bits; split-K y rel L2 vs fp64 equals the whole kernel's (1.65e-3, the e4m3
+  error), split vs whole 2.4e-5..9.7e-5 (fp32 sum order). Host tests: Part split, ring bytes, pick-join model
+  (2,000 trials). Drafts alone change; the target verifies every draft, so replies stay those of "draft": false.
+- VRAM at 262K x PARALLEL=2, by the allocations: rank 0's fixed drafter 3,142,561,856 -> 1,225,293,472 B
+  (-1.786 GiB), a stream's rings 1,093,149,952 -> 546,579,712 B (-0.509 GiB each): -2.80 GiB on rank 0. Rank 1
+  gains 2.16 GiB (part and 2 streams) + 0.15 GiB of taps, out of its ~15 GiB free.
+- Kernel time a block on GB10 (L2-busting copies, one stream): projections 7.89 -> 3.91 ms, head 4.57 (e4m3, all
+  vocab) -> 3.02 (q8 half), walk vocab 7 x 0.258 -> 7 x 0.115. Total 14.27 -> 7.74 ms, plus 17 small gathers a
+  block. Not measured live (needs the rebuilt image).
+- Fix (2 streams at once under DRAFTS=1 stopped both ranks with BadStep): holdFn's batch count came from
+  @min(max_batch, ...), a u3, so nb * item_words wrapped at -Doptimize=fast (2 streams: 10 words sent as 2) and
+  the other rank got a hold it could not read. nb is a usize now. Every BadStep on the other rank logs which check
+  failed and its values, and TF_INKLING2_LINK_TRACE=1 logs each link step sent and received (kind, ids, depth, a,
+  slot), so a step the ranks disagree on can be told apart from a damaged one.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ zig/kernels/cuda/inkling2/mtp.cu     |  81 +++-
+ zig/src/families/inkling2/dspark.zig | 581 +++++++++++++++++++++++----
+ zig/src/families/inkling2/follow.zig |  69 +++-
+ zig/src/families/inkling2/native.zig |  46 ++-
+ zig/src/platform/environment.zig     |   2 +
+ 5 files changed, 691 insertions(+), 88 deletions(-)
+
+diff --git a/zig/kernels/cuda/inkling2/mtp.cu b/zig/kernels/cuda/inkling2/mtp.cu
+index 3aa2a06..10ae8b8 100644
+--- a/zig/kernels/cuda/inkling2/mtp.cu
++++ b/zig/kernels/cuda/inkling2/mtp.cu
+@@ -541,9 +541,11 @@ constexpr int kMmNT = 4;  // 8-output tiles a warp: 32 outputs a block
+ // [16t, 16t + 16) of the chunk in one 128-bit load and x's rows g, g + 8 over the same columns, so mma step i's
+ // k slots (2t, 2t + 1 | 2t + 8, 2t + 9) are the chunk's columns 16t + 4i + (0, 1 | 2, 3) in A and B alike. Each
+ // weight byte is read once for all rows. K % 64 == 0.
+-template <int MT>
++// F32: out is fp32 [rows][ldo] (an unrounded partial, TF_INKLING2_DSPARK_TP2's o and down halves); the sums and
++// their order are the bf16 kernel's.
++template <int MT, bool F32 = false>
+ __device__ __forceinline__ void mm8(const uint16_t* __restrict__ x, int ldx, const uint8_t* __restrict__ W,
+-                                    const float* __restrict__ scale, uint16_t* __restrict__ out, int ldo, int rows, int N,
++                                    const float* __restrict__ scale, void* __restrict__ out, int ldo, int rows, int N,
+                                     int K) {
+     __shared__ float red[kMmWarps][MT * 16][kMmNT * 8 + 1];
+     const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, g = lane >> 2, t = lane & 3;
+@@ -624,7 +626,10 @@ __device__ __forceinline__ void mm8(const uint16_t* __restrict__ x, int ldx, con
+         float s = 0.0f;
+ #pragma unroll
+         for (int w = 0; w < kMmWarps; ++w) s += red[w][r][col];
+-        out[static_cast<size_t>(r) * ldo + n] = tobf(s * __ldg(scale + n));
++        if constexpr (F32)
++            static_cast<float*>(out)[static_cast<size_t>(r) * ldo + n] = s * __ldg(scale + n);
++        else
++            static_cast<uint16_t*>(out)[static_cast<size_t>(r) * ldo + n] = tobf(s * __ldg(scale + n));
+     }
+ }
+ 
+@@ -639,6 +644,76 @@ __device__ __forceinline__ void mm8(const uint16_t* __restrict__ x, int ldx, con
+ TF_INK2S_MM8(1)
+ TF_INK2S_MM8(2)
+ 
++// TF_INKLING2_DSPARK_TP2: a rank's fp32 partial of a split-K projection (o over its query heads, down over its
++// intermediate columns), codes [n][K] sliced from the whole weight's e4m3 rows with the whole row's scale.
++#define TF_INK2S_MM8F(MT)                                                                                              \
++    extern "C" __global__ void __launch_bounds__(256) tf_ink2s_mm8f_m##MT(const uint16_t* __restrict__ x, int ldx,    \
++        const uint8_t* __restrict__ W, const float* __restrict__ scale, float* __restrict__ out, int ldo, int rows,    \
++        int N, int K) {                                                                                                \
++        ink2s::mm8<MT, true>(x, ldx, W, scale, out, ldo, rows, N, K);                                                  \
++    }
++TF_INK2S_MM8F(1)
++TF_INK2S_MM8F(2)
++
++// ---- TF_INKLING2_DSPARK_TP2: the drafter split over two ranks ----------------------------------------------------
++
++// tf_ink2s_resnorm over a projection gathered as fp32 partials: x = bf16(parts[0] + parts[1] + ...) in rank order
++// (every rank adds the same partials in the same order, so every rank's rows are the same bits), then sigma = x +
++// resid, new_resid = bf16(sigma), out = bf16(RMSNorm(sigma) * w). parts [P][rows][C], `stride` elements apart.
++// resid may be new_resid (in place). Block a row.
++extern "C" __global__ void __launch_bounds__(256) tf_ink2s_resnorm_parts(const float* __restrict__ parts, long long stride, int P,
++                                                                         const uint16_t* resid, const uint16_t* __restrict__ w,
++                                                                         uint16_t* new_resid, uint16_t* __restrict__ out, int C,
++                                                                         float eps) {
++    using namespace ink2s;
++    __shared__ float sh[32];
++    const size_t row = blockIdx.x;
++    float ss = 0.0f;
++    for (int d = threadIdx.x; d < C; d += blockDim.x) {
++        const size_t at = row * C + d;
++        float y = parts[at];
++        for (int p = 1; p < P; ++p) y += parts[p * stride + at];
++        const float s = bfr(y) + bf(resid[at]);
++        ss += s * s;
++    }
++    const float r = rsqrtf(blockSum(ss, sh) / C + eps);
++    for (int d = threadIdx.x; d < C; d += blockDim.x) {
++        const size_t at = row * C + d;
++        float y = parts[at];
++        for (int p = 1; p < P; ++p) y += parts[p * stride + at];
++        const float s = bfr(y) + bf(resid[at]);
++        new_resid[at] = tobf(s);
++        out[at] = tobf(s * r * bf(w[d]));
++    }
++}
++
++// A held stream's best of this rank's vocabulary rows from tf_ink2s_pick_part's parts: (value, lo + id) to mine[y]
++// ((-inf, INT_MAX) when none beats -inf). The ranks then gather `mine` and tf_ink2s_pick_join picks. Block a stream.
++extern "C" __global__ void __launch_bounds__(256) tf_ink2s_pick_local(const float2* __restrict__ part, int parts, int lo,
++                                                                      float2* __restrict__ mine) {
++    using namespace ink2s;
++    part += static_cast<size_t>(blockIdx.x) * parts;
++    float bv = -INFINITY;
++    int bi = 0x7fffffff;
++    for (int i = threadIdx.x; i < parts; i += blockDim.x) better(bv, bi, part[i].x, __float_as_int(part[i].y));
++    blockBest(bv, bi);
++    if (threadIdx.x == 0) mine[blockIdx.x] = make_float2(bv, __int_as_float(bi == 0x7fffffff ? bi : lo + bi));
++}
++
++// walks[y][j + 1] = the best of every rank's (value, global id) for stream y (all [P][stride], n streams a rank):
++// the greatest value, the lowest id among equals, as tf_ink2s_pick over the whole vocabulary (the ranks' rows are
++// disjoint, so the same pick); 0 when no rank's beats -inf. One warp.
++extern "C" __global__ void __launch_bounds__(32) tf_ink2s_pick_join(const float2* __restrict__ all, int P, int stride, int n,
++                                                                    const unsigned long long* __restrict__ walks, int j) {
++    using namespace ink2s;
++    for (int y = threadIdx.x; y < n; y += blockDim.x) {
++        float bv = -INFINITY;
++        int bi = 0x7fffffff;
++        for (int p = 0; p < P; ++p) better(bv, bi, all[p * stride + y].x, __float_as_int(all[p * stride + y].y));
++        reinterpret_cast<int*>(walks[y])[j + 1] = bi == 0x7fffffff ? 0 : bi;
++    }
++}
++
+ // phi bf16 [V][256] as e4m3 rows at amax_v / 448 (codes [V][256], scales [V]): the walk reads half the bytes a step.
+ extern "C" __global__ void __launch_bounds__(256) tf_ink2s_phi8(const uint16_t* __restrict__ phi, uint8_t* __restrict__ out,
+                                                                 float* __restrict__ scales, int nv) {
+diff --git a/zig/src/families/inkling2/dspark.zig b/zig/src/families/inkling2/dspark.zig
+index 891cf9a..e17e39d 100644
+--- a/zig/src/families/inkling2/dspark.zig
++++ b/zig/src/families/inkling2/dspark.zig
+@@ -1,7 +1,13 @@
+-//! Inkling 2 Small's DSpark drafter (mtp.safetensors) on CUDA, rank 0 only: committed target taps into five
+-//! layers' context caches, an eight-row proposal block, and the folded Markov head walked greedily on the device.
+-//! It runs on rank 0's target stream, so the tapped rows are read in order with no fence, and it makes no NCCL call:
+-//! the draft logits read a whole copy of the BF16 unembedding (rank 0's head holds a quarter of the vocabulary).
++//! Inkling 2 Small's DSpark drafter (mtp.safetensors) on CUDA: committed target taps into five layers' context
++//! caches, an eight-row proposal block, and the folded Markov head walked greedily on the device. It runs on the
++//! target's stream, so the tapped rows are read in order with no fence.
++//! Alone (one rank, four, or TF_INKLING2_DSPARK_TP2=0) it runs on rank 0 and makes no NCCL call: the draft logits read
++//! a whole copy of the unembedding. Split (TF_INKLING2_DSPARK_TP2, on at two ranks): both ranks run it in step (rank 0
++//! sends each drafter step first, follow.Kind.draft), each tapping its own rows (the target's rows are the same bits
++//! on both after every MLP conv), with the target's split: a rank's query and key heads of q, k, v and the context
++//! k, v, its half of gate and up, and the matching columns of o and down, whose fp32 partials cross by the group's
++//! gather and are added in rank order on both. The draft logits read each rank's resident head rows (no copy) and
++//! the folded Markov head of the same rows; each walk step's (value, id) pairs cross and both ranks pick the same.
+ //! Math: the Metal Mini drafter (#4337, #4447), Inkling 2 Small's CUDA DSpark kernels (#4128) and the Inkling 2 Mini
+ //! DGX Spark recipe's CUDA drafter (MiaAI-Lab), at Small's widths (mtp.cu).
+ //! Fast path (TF_INKLING2_DSPARK_FP8, on unless 0): the five layers' projections, the draft head and the folded
+@@ -17,6 +23,8 @@ const engine = @import("engine.zig");
+ const fw = @import("forward.zig");
+ const ops = @import("ops.zig");
+ const weights = @import("pack_weights.zig");
++const shard = @import("shard.zig");
++const follow_steps = @import("follow.zig");
+ 
+ const dr = lanes.drafter;
+ const Stream = lanes.Stream;
+@@ -57,9 +65,61 @@ pub fn globalRing(context: usize) usize {
+ 
+ /// A stream's caches: four sliding rings and the global ring (K and V bf16), the newest f row and the walk.
+ pub fn laneBytes(context: usize) usize {
+-    return (n_layers - 1) * 2 * local_ring * kv_width * 2 + 2 * globalRing(context) * kv_width * 2 + hidden * 2 + 256;
++    return laneBytesAt(context, kv_heads);
+ }
+ 
++/// laneBytes for a rank's `hk` key heads (split: half the rings).
++pub fn laneBytesAt(context: usize, hk: usize) usize {
++    const kvw = hk * head_dim;
++    return (n_layers - 1) * 2 * local_ring * kvw * 2 + 2 * globalRing(context) * kvw * 2 + hidden * 2 + 256;
++}
++
++/// TF_INKLING2_DSPARK_TP2: the drafter split over two ranks (rank 0's `leader` sends each step to the other first).
++pub const Split = struct {
++    rank: usize,
++    world: usize,
++    group: *const cuda.tp_group.Group,
++    leader: ?*follow_steps.Leader = null,
++};
++
++/// The drafter steps rank 0 sends the other rank (follow.Kind.draft, the header's depth).
++pub const Op = enum(u32) { open = 1, reserve, absorb, hold };
++
++/// Words a step's item takes: absorb (slot, source, row, start, rows), hold (slot, anchor, drafts, pending, from).
++pub const item_words = 5;
++
++/// A rank's part of the drafter: its query heads, key heads and intermediate rows (the whole at one rank).
++pub const Part = struct {
++    heads: shard.Span,
++    kv: shard.Span,
++    inter: shard.Span,
++
++    pub fn of(r: usize, world: usize) !Part {
++        const kv = try shard.Span.part(kv_heads, 1, r, world);
++        const g = heads / kv_heads;
++        return .{ .kv = kv, .heads = .{ .lo = kv.lo * g, .hi = kv.hi * g }, .inter = try shard.Span.part(inter, 128, r, world) };
++    }
++};
++
++/// Rows [lo, hi) of a bf16 [n][k] tensor.
++const Rows = struct {
++    bytes: []const u8,
++    n: usize,
++    k: usize,
++
++    fn of(t: core.checkpoint.Tensor, lo: usize, hi: usize) Rows {
++        const k = t.dim(1);
++        return .{ .bytes = t.bytes[lo * k * 2 .. hi * k * 2], .n = hi - lo, .k = k };
++    }
++
++    fn all(t: core.checkpoint.Tensor) Rows {
++        return of(t, 0, t.dim(0));
++    }
++};
++
++/// One rank's (value, id) a held stream: a walk step's gather takes max_batch of them (16-byte aligned).
++const pair_bytes = max_batch * 8;
++
+ /// A row-major [n, k] weight on the device: bf16 at `ptr` (0: none), and/or e4m3 `codes` [n, k] with an fp32 scale
+ /// a row (0: none).
+ const Linear = struct { ptr: u64, n: usize, k: usize, codes: u64 = 0, scale: u64 = 0 };
+@@ -95,8 +155,12 @@ const Kernels = struct {
+     pick: cuda.Function,
+     fold: cuda.Function,
+     mm8: [2]cuda.Function, // tf_ink2s_mm8_m1 (<= 16 rows), _m2 (<= 32)
++    mm8f: [2]cuda.Function, // the same, fp32 out: a split rank's partial
+     phi8: cuda.Function,
+     vocab8: cuda.Function,
++    resnorm_parts: cuda.Function,
++    pick_local: cuda.Function,
++    pick_join: cuda.Function,
+ 
+     fn load(d: *const cuda.Driver) !Kernels {
+         if (!cuda.kernels.available) return error.BuiltWithoutKernels;
+@@ -108,8 +172,12 @@ const Kernels = struct {
+             @field(k, name) = try mod.function("tf_ink2s_" ++ name);
+         }
+         k.mm8 = .{ try mod.function("tf_ink2s_mm8_m1"), try mod.function("tf_ink2s_mm8_m2") };
++        k.mm8f = .{ try mod.function("tf_ink2s_mm8f_m1"), try mod.function("tf_ink2s_mm8f_m2") };
+         k.phi8 = try mod.function("tf_ink2s_phi8");
+         k.vocab8 = try mod.function("tf_ink2s_vocab8");
++        k.resnorm_parts = try mod.function("tf_ink2s_resnorm_parts");
++        k.pick_local = try mod.function("tf_ink2s_pick_local");
++        k.pick_join = try mod.function("tf_ink2s_pick_join");
+         return k;
+     }
+ };
+@@ -161,8 +229,17 @@ pub const Drafter = struct {
+     context: usize,
+     vocab: usize, // the head's rows (padded vocabulary)
+     valid: usize, // its real tokens
++    eng: *const engine.Engine,
++    split: ?Split = null, // TF_INKLING2_DSPARK_TP2
++    part: Part = undefined, // this rank's heads, key heads and intermediate rows
++    vlo: usize = 0, // the draft logits' rows: global ids [vlo, vlo + nv), the first nvalid real
++    nv: usize = 0,
++    nvalid: usize = 0,
++    head: ?weights.Linear = null, // split: the rank's resident head rows (the target's own)
++    gath: u64 = 0, // split: fp32 [world][max_rows][H], every rank's partial of o or down
++    pairs: u64 = 0, // split: float2 [world][max_batch], every rank's (value, id) of a walk step
+     layers: [n_layers]Layer = undefined,
+-    unembed: Linear = undefined, // the whole head [vocab][H]: e4m3 rows (fp8), else bf16
++    unembed: Linear = undefined, // alone: the whole head [vocab][H], e4m3 rows (fp8), else bf16
+     fp8: bool = true, // TF_INKLING2_DSPARK_FP8: e4m3 layers, head and phi
+     fuse: u64 = 0,
+     mask: u64 = 0,
+@@ -226,18 +303,18 @@ pub const Drafter = struct {
+ 
+     /// Rows of `parts` stacked as one weight: e4m3 rows (quantized on the device, the bf16 copy dropped) when `fp8`,
+     /// else bf16; `both` keeps the bf16 copy beside the codes.
+-    fn stackAs(x: *Drafter, parts: []const core.checkpoint.Tensor, fp8: bool, both: bool) !Linear {
++    fn stackAs(x: *Drafter, parts: []const Rows, fp8: bool, both: bool) !Linear {
+         if (!fp8) return x.stack(parts);
+-        const k = parts[0].dim(1);
++        const k = parts[0].k;
+         var n: usize = 0;
+-        for (parts) |p| n += p.dim(0);
++        for (parts) |p| n += p.n;
+         if (k % 64 != 0) return error.DSparkTensorShape;
+         var tmp = try DeviceBuffer.alloc(x.d, n * k * 2);
+         defer tmp.free();
+         var at: usize = 0;
+         for (parts) |p| {
+-            if (p.dim(1) != k) return error.DSparkTensorShape;
+-            const len = p.dim(0) * k * 2;
++            if (p.k != k) return error.DSparkTensorShape;
++            const len = p.n * k * 2;
+             try cuda.copy_source.enqueue(x.d, tmp.ptr + at, p.bytes[0..len], x.s);
+             at += len;
+         }
+@@ -251,6 +328,27 @@ pub const Drafter = struct {
+         return w;
+     }
+ 
++    /// Columns [lo, hi) of a bf16 [n][k] tensor as e4m3 codes with the whole rows' scales (amax / 448 over all k
++    /// columns): the whole weight's codes, sliced, so a split rank's partial and the other's add to the whole row's sum.
++    fn colsAs(x: *Drafter, t: core.checkpoint.Tensor, lo: usize, hi: usize) !Linear {
++        const n = t.dim(0);
++        const k = t.dim(1);
++        const w = hi - lo;
++        if (k % 64 != 0 or w % 64 != 0 or hi > k) return error.DSparkTensorShape;
++        var tmp = try DeviceBuffer.alloc(x.d, n * k * 2 + n * k);
++        defer tmp.free();
++        try cuda.copy_source.enqueue(x.d, tmp.ptr, t.bytes[0 .. n * k * 2], x.s);
++        const all = tmp.ptr + n * k * 2;
++        const scale = try x.alloc(n * 4);
++        try ops.fp8Rows(x.ops_k, x.s, tmp.ptr, all, scale, n, k);
++        const codes = try x.alloc(n * w);
++        x.weight_bytes += n * w + n * 4;
++        const p: cuda.abi.Memcpy2D = .{ .src = all + lo, .src_pitch = k, .dst = codes, .dst_pitch = w, .width = w, .height = n };
++        try x.d.check(x.d.api.cuMemcpy2DAsync_v2(&p, x.s.handle), "cuMemcpy2DAsync");
++        try x.s.synchronize();
++        return .{ .ptr = 0, .n = n, .k = w, .codes = codes, .scale = scale };
++    }
++
+     /// A bf16 [n, k] device weight's e4m3 row copy (amax / 448 a row): codes and scales.
+     fn quantize(x: *Drafter, w: u64, n: usize, k: usize) !Linear {
+         const codes = try x.alloc(n * k);
+@@ -261,19 +359,19 @@ pub const Drafter = struct {
+     }
+ 
+     /// Rows of `parts` stacked as one bf16 [sum n][k] weight.
+-    fn stack(x: *Drafter, parts: []const core.checkpoint.Tensor) !Linear {
+-        const k = parts[0].dim(1);
++    fn stack(x: *Drafter, parts: []const Rows) !Linear {
++        const k = parts[0].k;
+         var n: usize = 0;
+         for (parts) |p| {
+-            if (p.dim(1) != k) return error.DSparkTensorShape;
+-            n += p.dim(0);
++            if (p.k != k) return error.DSparkTensorShape;
++            n += p.n;
+         }
+         if (parts.len == 1) return .{ .ptr = try x.upload(parts[0].bytes[0 .. n * k * 2]), .n = n, .k = k };
+         const host = try x.gpa.alloc(u8, n * k * 2);
+         defer x.gpa.free(host);
+         var at: usize = 0;
+         for (parts) |p| {
+-            const len = p.dim(0) * k * 2;
++            const len = p.n * k * 2;
+             @memcpy(host[at..][0..len], p.bytes[0..len]);
+             at += len;
+         }
+@@ -281,15 +379,65 @@ pub const Drafter = struct {
+     }
+ 
+     /// `dir`: the checkpoint folder (its mtp.safetensors and its shards' unembedding) or the .safetensors file.
+-    pub fn init(gpa: std.mem.Allocator, io: std.Io, e: *engine.Engine, model_dir: []const u8, dir: []const u8) !*Drafter {
++    /// `split`: this rank's part of a split drafter (both ranks call init in step; null: rank 0 alone).
++    pub fn init(gpa: std.mem.Allocator, io: std.Io, e: *engine.Engine, model_dir: []const u8, dir: []const u8, split: ?Split) !*Drafter {
++        const x = load(gpa, io, e, model_dir, dir, split) catch |err| {
++            if (split) |sp| _ = agree(sp, e, false) catch {};
++            return err;
++        };
++        errdefer x.deinit();
++        if (split) |sp| if (!try agree(sp, e, true)) return error.DSparkPeerFailed;
++        try x.timeBlock(io);
++        return x;
++    }
++
++    /// A split rank that cannot open its part says so, so the other's init ends instead of waiting for it.
++    pub fn refuse(sp: Split, e: *engine.Engine) void {
++        _ = agree(sp, e, false) catch {};
++    }
++
++    /// Every split rank's word that its part loaded: true when all did (the first gather the parts make in step).
++    fn agree(sp: Split, e: *engine.Engine, ok: bool) !bool {
++        var b = try DeviceBuffer.alloc(e.d, 16 * sp.world);
++        defer b.free();
++        const mine = [4]u32{ @intFromBool(ok), 0, 0, 0 };
++        try b.upload(sp.rank * 16, std.mem.sliceAsBytes(&mine));
++        try sp.group.allGather(e.stream, b.ptr + sp.rank * 16, b.ptr, 16);
++        try e.stream.synchronize();
++        try sp.group.check();
++        var all: [4 * 8]u32 = undefined;
++        if (sp.world > 8) return error.DSparkSplitWorld;
++        try b.download(0, std.mem.sliceAsBytes(all[0 .. 4 * sp.world]));
++        for (0..sp.world) |q| if (all[4 * q] == 0) return false;
++        return true;
++    }
++
++    fn load(gpa: std.mem.Allocator, io: std.Io, e: *engine.Engine, model_dir: []const u8, dir: []const u8, split: ?Split) !*Drafter {
+         const mtp = try readMtp(gpa, io, model_dir);
+         try admit(mtp, &e.c);
+         const x = try gpa.create(Drafter);
+         errdefer gpa.destroy(x);
+-        x.* = .{ .gpa = gpa, .d = e.d, .s = e.stream, .target = &e.w, .ops_k = &e.m.ops, .gemm = if (e.m.bf16_gemm) |*g| g else null, .k = try Kernels.load(e.d), .eps = e.c.eps, .theta = mtp.rope_theta, .cap = e.c.logit_softcap, .context = e.capacity, .vocab = e.c.vocab, .valid = e.c.real_vocab };
++        x.* = .{ .gpa = gpa, .d = e.d, .s = e.stream, .target = &e.w, .ops_k = &e.m.ops, .gemm = if (e.m.bf16_gemm) |*g| g else null, .k = try Kernels.load(e.d), .eps = e.c.eps, .theta = mtp.rope_theta, .cap = e.c.logit_softcap, .context = e.capacity, .vocab = e.c.vocab, .valid = e.c.real_vocab, .eng = e, .split = split };
+         errdefer x.deinit();
+         x.debug = try @import("sys").environment.read(bool, "TF_INKLING2_DSPARK_DEBUG", false);
+         x.fp8 = try @import("sys").environment.read(bool, "TF_INKLING2_DSPARK_FP8", true);
++        if (split) |sp| {
++            if (!x.fp8) return error.DSparkSplitFp8; // native.splitFor refuses this first
++            x.part = try Part.of(sp.rank, sp.world);
++            const v = e.w.share.vocab;
++            if (sp.world != e.w.share.world or sp.rank != e.w.share.rank or v.hi > x.vocab) return error.DSparkSplitWorld;
++            x.head = switch (e.w.head) {
++                .q8, .bf16 => e.w.head,
++                .exl3 => return error.DSparkSplitHead,
++            };
++            x.vlo = v.lo;
++            x.nv = v.len();
++            if (sp.rank != 0) x.debug = false; // rank 0 logs
++        } else {
++            x.part = try Part.of(0, 1);
++            x.nv = x.vocab;
++        }
++        x.nvalid = @min(x.nv, x.valid -| x.vlo);
+         {
+             var ck: core.checkpoint.Checkpoint = .{ .gpa = gpa, .io = io };
+             defer ck.close();
+@@ -309,7 +457,18 @@ pub const Drafter = struct {
+                 return error.DSparkMissingTensor;
+             };
+             if (!u.is(.bf16, &.{ x.vocab, hidden })) return error.DSparkTensorShape;
+-            if (x.fp8) {
++            if (x.split != null) {
++                // this rank's rows of the bf16 head only while the Markov head folds through them; the draft logits
++                // read the target's resident rows of the same ids
++                var tmp = try DeviceBuffer.fromHost(x.d, u.bytes[x.vlo * hidden * 2 ..][0 .. x.nv * hidden * 2]);
++                defer tmp.free();
++                head.release();
++                x.unembed = .{ .ptr = tmp.ptr, .n = x.nv, .k = hidden };
++                try x.foldHead(&ck);
++                x.unembed = .{ .ptr = 0, .n = x.nv, .k = hidden };
++                try x.fp8Phi();
++                try x.s.synchronize();
++            } else if (x.fp8) {
+                 // the bf16 head only while the Markov head folds through it, then its e4m3 rows alone
+                 var tmp = try DeviceBuffer.fromHost(x.d, u.bytes);
+                 defer tmp.free();
+@@ -326,8 +485,9 @@ pub const Drafter = struct {
+             }
+         }
+         try x.s.synchronize();
+-        std.log.info("Inkling 2 Small DSpark: {s} drafter weights {d:.2} GiB (layers, head, folded head)", .{ if (x.fp8) "fp8" else "bf16", @as(f64, @floatFromInt(x.weight_bytes)) / (1 << 30) });
+-        try x.timeBlock(io);
++        if (x.split) |sp| {
++            std.log.info("Inkling 2 Small DSpark: rank {d} of {d}'s part, fp8 drafter weights {d:.2} GiB (heads {d}..{d}, key heads {d}..{d}, intermediate {d}..{d}, folded head rows {d}..{d}; draft logits on the resident {s} head)", .{ sp.rank, sp.world, @as(f64, @floatFromInt(x.weight_bytes)) / (1 << 30), x.part.heads.lo, x.part.heads.hi, x.part.kv.lo, x.part.kv.hi, x.part.inter.lo, x.part.inter.hi, x.vlo, x.vlo + x.nv, @tagName(x.head.?) });
++        } else std.log.info("Inkling 2 Small DSpark: {s} drafter weights {d:.2} GiB (layers, head, folded head)", .{ if (x.fp8) "fp8" else "bf16", @as(f64, @floatFromInt(x.weight_bytes)) / (1 << 30) });
+         return x;
+     }
+ 
+@@ -361,11 +521,21 @@ pub const Drafter = struct {
+             const g = try layerTensor(ck, i, "mlp.gate_proj.weight", &.{ inter, H });
+             const u = try layerTensor(ck, i, "mlp.up_proj.weight", &.{ inter, H });
+             const f = x.fp8;
+-            l.qkv = try x.stackAs(&.{ q, k, v }, f, false);
+-            l.ctx = try x.stackAs(&.{ kc, vc }, f, true); // bf16 for absorbed prompt rows (cuBLASLt), e4m3 for a round's
+-            l.o = try x.stackAs(&.{try layerTensor(ck, i, "self_attn.o_proj.weight", &.{ H, q_width })}, f, false);
+-            l.gu = try x.stackAs(&.{ g, u }, f, false);
+-            l.down = try x.stackAs(&.{try layerTensor(ck, i, "mlp.down_proj.weight", &.{ H, inter })}, f, false);
++            const hq = x.part.heads;
++            const hk = x.part.kv;
++            const ir = x.part.inter;
++            const qlo = hq.lo * head_dim;
++            const qhi = hq.hi * head_dim;
++            const klo = hk.lo * head_dim;
++            const khi = hk.hi * head_dim;
++            l.qkv = try x.stackAs(&.{ Rows.of(q, qlo, qhi), Rows.of(k, klo, khi), Rows.of(v, klo, khi) }, f, false);
++            // bf16 for absorbed prompt rows (cuBLASLt), e4m3 for a round's
++            l.ctx = try x.stackAs(&.{ Rows.of(kc, klo, khi), Rows.of(vc, klo, khi) }, f, true);
++            const o = try layerTensor(ck, i, "self_attn.o_proj.weight", &.{ H, q_width });
++            l.o = if (x.split != null) try x.colsAs(o, qlo, qhi) else try x.stackAs(&.{Rows.all(o)}, f, false);
++            l.gu = try x.stackAs(&.{ Rows.of(g, ir.lo, ir.hi), Rows.of(u, ir.lo, ir.hi) }, f, false);
++            const dn = try layerTensor(ck, i, "mlp.down_proj.weight", &.{ H, inter });
++            l.down = if (x.split != null) try x.colsAs(dn, ir.lo, ir.hi) else try x.stackAs(&.{Rows.all(dn)}, f, false);
+             l.input_norm = try x.upload((try layerTensor(ck, i, "input_layernorm.weight", &.{H})).bytes);
+             l.post_norm = try x.upload((try layerTensor(ck, i, "post_attention_layernorm.weight", &.{H})).bytes);
+             l.q_norm = try x.upload((try layerTensor(ck, i, "self_attn.q_norm.weight", &.{head_dim})).bytes);
+@@ -387,10 +557,13 @@ pub const Drafter = struct {
+     fn scratch(x: *Drafter) !void {
+         const H = hidden;
+         const R = absorb_rows;
+-        const V = x.vocab;
++        const V = x.nv;
++        const qw = x.part.heads.len() * head_dim;
++        const kvw = x.part.kv.len() * head_dim;
++        const ni = x.part.inter.len();
+         x.chunks = globalRing(x.context) / chunk + 1;
+         x.c = try x.alloc(fusions * R * H * 2);
+-        x.kv = try x.alloc(R * 2 * kv_width * 2);
++        x.kv = try x.alloc(R * 2 * kvw * 2);
+         const M = max_rows;
+         x.x = try x.alloc(M * H * 2);
+         x.resid = try x.alloc(M * H * 2);
+@@ -399,11 +572,15 @@ pub const Drafter = struct {
+         x.anchor = try x.alloc(max_batch * H * 2);
+         x.pend = try x.alloc(max_batch * 4);
+         x.walks = try x.alloc(max_batch * 8);
+-        x.qkv = try x.alloc(M * (q_width + 2 * kv_width) * 2);
+-        x.q = try x.alloc(M * q_width * 2);
+-        x.att = try x.alloc(M * q_width * 2);
+-        x.gu = try x.alloc(M * 2 * inter * 2);
+-        x.act = try x.alloc(M * inter * 2);
++        x.qkv = try x.alloc(M * (qw + 2 * kvw) * 2);
++        x.q = try x.alloc(M * qw * 2);
++        x.att = try x.alloc(M * qw * 2);
++        x.gu = try x.alloc(M * 2 * ni * 2);
++        x.act = try x.alloc(M * ni * 2);
++        if (x.split) |sp| {
++            x.gath = try x.alloc(sp.world * M * H * 4);
++            x.pairs = try x.alloc(sp.world * pair_bytes);
++        }
+         x.base = try x.alloc((M - 1) * V * 2);
+         x.kappa = try x.alloc(max_batch * depth * 3 * rank * 4);
+         x.state = try x.alloc(max_batch * rank * 2);
+@@ -411,15 +588,15 @@ pub const Drafter = struct {
+         x.logits = try x.alloc(max_batch * V * 4);
+         x.raw = try x.alloc(max_batch * 3 * rank * 4);
+         x.picks = try x.alloc(max_batch * pickParts(V) * 8);
+-        x.po = try x.alloc(x.chunks * block * heads * head_dim * 4);
+-        x.pml = try x.alloc(x.chunks * block * heads * 2 * 4);
++        x.po = try x.alloc(x.chunks * block * x.part.heads.len() * head_dim * 4);
++        x.pml = try x.alloc(x.chunks * block * x.part.heads.len() * 2 * 4);
+     }
+ 
+     /// phi = U . hidden_out and beta = U . bias over the whole head: one matmul of the head with hidden_out's
+     /// columns (and the bias) as its rows, then split and rounded to bf16 (fp32 sums).
+     fn foldHead(x: *Drafter, ck: *core.checkpoint.Checkpoint) !void {
+         const H = hidden;
+-        const V = x.vocab;
++        const V = x.nv; // this rank's rows of the head (split), else all
+         const ho = try get(ck, "markov_head.hidden_out.weight", &.{ H, rank });
+         const hb = try get(ck, "markov_head.hidden_out.bias", &.{H});
+         const rows = try x.gpa.alloc(u16, (rank + 1) * H);
+@@ -450,7 +627,7 @@ pub const Drafter = struct {
+ 
+     /// phi as e4m3 rows at amax / 448 each, for the walk (draft logits alone).
+     fn fp8Phi(x: *Drafter) !void {
+-        const V = x.vocab;
++        const V = x.nv;
+         x.phi8 = try x.alloc(V * rank);
+         x.phi_scales = try x.alloc(V * 4);
+         x.weight_bytes += V * (rank + 4);
+@@ -478,13 +655,36 @@ pub const Drafter = struct {
+         return n;
+     }
+ 
+-    /// `streams` slots' caches, allocated now (the host's count); a smaller count than held keeps them.
++    /// `streams` slots' caches, allocated now (the host's count); a smaller count than held keeps them. Split: on
++    /// every rank (rank 0 sends the step first).
+     pub fn reserve(x: *Drafter, streams: u32) !void {
++        if (x.slots.items.len < streams) try x.tell(.reserve, streams, &.{});
++        try x.reserveSlots(streams);
++    }
++
++    /// The other split rank: a slot rank 0 names that this rank has not made (rank 0 reserves on both first).
++    fn haveSlot(x: *const Drafter, slot: u32, op: Op) !void {
++        if (slot < x.slots.items.len) return;
++        std.log.err("Inkling 2 Small DSpark: rank {d}: {s} names slot {d} with {d} made here", .{ x.rankOf(), @tagName(op), slot, x.slots.items.len });
++        return error.BadStep;
++    }
++
++    fn rankOf(x: *const Drafter) usize {
++        return if (x.split) |sp| sp.rank else 0;
++    }
++
++    /// A stream's cache bytes on this rank (split: its key heads' rings).
++    pub fn streamBytes(x: *const Drafter) usize {
++        return laneBytesAt(x.context, x.part.kv.len());
++    }
++
++    fn reserveSlots(x: *Drafter, streams: u32) !void {
++        const kvw = x.part.kv.len() * head_dim;
+         while (x.slots.items.len < streams) {
+             var sl: Slot = .{ .k = undefined, .v = undefined, .rings = undefined, .newest = 0, .walk = 0 };
+             for (0..n_layers) |i| {
+                 sl.rings[i] = if (i == global_layer) globalRing(x.context) else local_ring;
+-                const bytes = sl.rings[i] * kv_width * 2;
++                const bytes = sl.rings[i] * kvw * 2;
+                 sl.k[i] = try x.slotAlloc(bytes);
+                 sl.v[i] = try x.slotAlloc(bytes);
+             }
+@@ -517,7 +717,7 @@ pub const Drafter = struct {
+     /// warm-up), so the round loop weighs a drafted round's cost against a plain one (plain_guard) instead of taking
+     /// drafts as free. The depth rule prices a draft at one block's ms / depth (a batched pass: the deepest stream's).
+     fn timeBlock(x: *Drafter, io: std.Io) !void {
+-        try x.reserve(1);
++        try x.reserveSlots(1); // split: every rank times in step, each its own slot 0
+         const sl = &x.slots.items[0];
+         var l: LaneState = .{ .slot = 0 };
+         const zero = [1]i32{0};
+@@ -548,7 +748,7 @@ pub const Drafter = struct {
+ 
+     fn factsFn(ptr: *anyopaque) dr.Facts {
+         const x = self(ptr);
+-        return .{ .depth = depth, .step_ms = x.step_ms, .fixed_block = true, .plain_guard = true, .batched = true, .stream_bytes = laneBytes(x.context) };
++        return .{ .depth = depth, .step_ms = x.step_ms, .fixed_block = true, .plain_guard = true, .batched = true, .stream_bytes = x.streamBytes() };
+     }
+ 
+     fn openFn(ptr: *anyopaque, s: *Stream) anyerror!void {
+@@ -572,6 +772,7 @@ pub const Drafter = struct {
+     fn heldFn(ptr: *anyopaque, streams: []const *Stream, out: []const []u32) anyerror!void {
+         const x = self(ptr);
+         try x.s.synchronize();
++        if (x.split) |sp| try sp.group.check(); // a RoCE gather that failed since leaves no valid pick
+         for (streams, out) |s, toks| {
+             const l = x.lanes.getPtr(s) orelse return error.DraftStreamUnknown;
+             if (toks.len > l.held) return error.DraftHeldFewer;
+@@ -610,23 +811,112 @@ pub const Drafter = struct {
+         a.add(@as(i32, fusions));
+         a.add(x.eps);
+         try go(x.k.fuse, x.s, .{ .x = @intCast(rows), .y = fusions }, 256, &a);
++        const hk = x.part.kv.len();
++        const kvw = hk * head_dim;
+         for (x.layers, 0..) |l, i| {
+             try x.matmul(x.c + i * rows * H * 2, rows, l.ctx, x.kv, true);
+             var b: cuda.Args = .{};
+-            for ([_]u64{ x.kv, x.kv + kv_width * 2 }) |v| b.add(v);
+-            b.add(@as(i32, 2 * kv_width));
++            for ([_]u64{ x.kv, x.kv + kvw * 2 }) |v| b.add(v);
++            b.add(@as(i32, @intCast(2 * kvw)));
+             for ([_]u64{ l.k_norm_ctx, sl.k[i], sl.v[i] }) |v| b.add(v);
+-            b.add(@as(i32, kv_width));
++            b.add(@as(i32, @intCast(kvw)));
+             b.add(@as(i32, @intCast(start)));
+             b.add(@as(i32, @intCast(sl.rings[i])));
+             b.add(x.eps);
+             b.add(x.theta);
+-            try go(x.k.ctx_kv, x.s, .{ .x = @intCast(rows), .y = kv_heads }, head_dim, &b);
++            try go(x.k.ctx_kv, x.s, .{ .x = @intCast(rows), .y = @intCast(hk) }, head_dim, &b);
++        }
++    }
++
++    /// Committed rows [start, start + rows) at `features` into the slot's caches, absorb_rows a pass.
++    fn absorbAll(x: *Drafter, sl: *const Slot, features: u64, start: u64, rows: usize) !void {
++        var done: usize = 0;
++        while (done < rows) {
++            const n = @min(absorb_rows, rows - done);
++            try x.absorbRows(sl, features + done * row_bytes, start + done, n);
++            done += n;
++        }
++    }
++
++    /// Where a features pointer sits in the engine's tapped rows: (0, row) of the slots' held rows, (1, row) of the
++    /// last prompt call's. The other split rank's engine holds the same rows at the same places (it ran the same
++    /// forwards with its own taps), so the step names the place, not the pointer.
++    fn source(x: *const Drafter, ptr: u64) ![2]u32 {
++        const bufs = [2]?cuda.DeviceBuffer{ x.eng.held, x.eng.taps_p };
++        for (bufs, 0..) |b, i| if (b) |buf| if (ptr >= buf.ptr and ptr < buf.ptr + buf.len) {
++            const off = ptr - buf.ptr;
++            if (off % row_bytes != 0) return error.DraftFeaturesUnsupported;
++            return .{ @intCast(i), @intCast(off / row_bytes) };
++        };
++        return error.DraftFeaturesUnsupported;
++    }
++
++    /// Rank 0 of a split drafter: the step to the other rank before this rank runs it (no-op otherwise).
++    fn tell(x: *Drafter, op: Op, a: u64, words: []const u32) !void {
++        const sp = x.split orelse return;
++        const l = sp.leader orelse return;
++        try l.draft(@backingInt(op), a, words);
++    }
++
++    /// The other split rank (follow.zig): rank 0's drafter step, its items as rank 0 ran them.
++    pub fn step(x: *Drafter, op: Op, a: u64, words: []const u32) !void {
++        const r = x.rankOf();
++        if (words.len % item_words != 0) {
++            std.log.err("Inkling 2 Small DSpark: rank {d}: {s} with {d} words, not whole items of {d}", .{ r, @tagName(op), words.len, item_words });
++            return error.BadStep;
++        }
++        const n = words.len / item_words;
++        switch (op) {
++            .open => {
++                std.log.err("Inkling 2 Small DSpark: rank {d}: a second open", .{r});
++                return error.BadStep;
++            },
++            .reserve => try x.reserveSlots(@intCast(a)),
++            .absorb => for (0..n) |i| {
++                const w = words[i * item_words ..][0..item_words];
++                if (w[1] > 1) {
++                    std.log.err("Inkling 2 Small DSpark: rank {d}: absorb item {d} from source {d}", .{ r, i, w[1] });
++                    return error.BadStep;
++                }
++                try x.haveSlot(w[0], op);
++                const buf = (if (w[1] == 0) x.eng.held else x.eng.taps_p) orelse return error.UnpreparedInkling2Taps;
++                const rows: usize = w[4];
++                if ((@as(usize, w[2]) + rows) * row_bytes > buf.len or @as(usize, w[3]) + rows > x.context) {
++                    std.log.err("Inkling 2 Small DSpark: rank {d}: absorb item {d} (slot {d}, source {d}, row {d}, start {d}, rows {d}) past its buffer ({d} rows) or the context ({d})", .{ r, i, w[0], w[1], w[2], w[3], rows, buf.len / row_bytes, x.context });
++                    return error.BadStep;
++                }
++                try x.absorbAll(&x.slots.items[w[0]], buf.ptr + @as(u64, w[2]) * row_bytes, w[3], rows);
++            },
++            .hold => {
++                if (n == 0 or n > max_batch) {
++                    std.log.err("Inkling 2 Small DSpark: rank {d}: hold of {d} streams (1..{d})", .{ r, n, max_batch });
++                    return error.BadStep;
++                }
++                var ls: [max_batch]LaneState = undefined;
++                var batch: [max_batch]BatchItem = undefined;
++                for (0..n) |b| try x.haveSlot(words[b * item_words], op);
++                for (0..n) |b| {
++                    const w = words[b * item_words ..][0..item_words];
++                    if (w[2] == 0 or w[2] > depth or w[1] + block > x.context + block) {
++                        std.log.err("Inkling 2 Small DSpark: rank {d}: hold item {d} (slot {d}, anchor {d}, drafts {d}) out of range (depth {d}, context {d})", .{ r, b, w[0], w[1], w[2], depth, x.context });
++                        return error.BadStep;
++                    }
++                    ls[b] = .{ .slot = w[0], .from = w[4], .end = w[1] };
++                    const sl = &x.slots.items[w[0]];
++                    const pending = [1]i32{@intCast(w[3])};
++                    try cuda.copy_source.enqueue(x.d, sl.walk, std.mem.sliceAsBytes(&pending), x.s);
++                    batch[b] = .{ .l = &ls[b], .sl = sl, .anchor = w[1], .n = w[2], .pending = w[3] };
++                }
++                try x.encodeBatch(batch[0..n]);
++                try x.walkBatch(batch[0..n]);
++            },
+         }
+     }
+ 
+     fn absorbFn(ptr: *anyopaque, items: []const dr.Absorb) anyerror!void {
+         const x = self(ptr);
++        var words: [follow_steps.put_ids]u32 = undefined; // split: the items the other rank absorbs alike
++        var nw: usize = 0;
+         for (items) |item| {
+             const l = x.lanes.getPtr(item.stream) orelse return error.DraftStreamUnknown;
+             const f = item.features;
+@@ -636,16 +926,62 @@ pub const Drafter = struct {
+             if (item.start + f.rows > x.context) return error.DraftContextGap;
+             if (item.start > l.end or l.end == 0) l.from = item.start; // a gap (a resumed prompt): attend from here
+             const sl = &x.slots.items[l.slot];
+-            var done: usize = 0;
+-            while (done < f.rows) {
+-                const n = @min(absorb_rows, f.rows - done);
+-                try x.absorbRows(sl, f.buffer + f.offset + done * row_bytes, item.start + done, n);
+-                done += n;
++            if (x.split != null) {
++                if (nw + item_words > words.len) {
++                    try x.tell(.absorb, 0, words[0..nw]);
++                    nw = 0;
++                }
++                const src = try x.source(f.buffer + f.offset);
++                words[nw..][0..item_words].* = .{ @intCast(l.slot), src[0], src[1], @intCast(item.start), @intCast(f.rows) };
++                nw += item_words;
+             }
++            try x.absorbAll(sl, f.buffer + f.offset, item.start, f.rows);
+             if (x.debug) try x.logFeatures(f.buffer + f.offset + (f.rows - 1) * row_bytes, item.start + f.rows - 1, item.follow);
+             l.end = item.start + f.rows; // rows past a rewound end are rewritten in place
+             l.held = 0;
+         }
++        if (nw > 0) try x.tell(.absorb, 0, words[0..nw]);
++    }
++
++    /// Split: this rank's fp32 partial of `w` (its K columns) into its slot of the gather, every rank's slot
++    /// gathered, then tf_ink2s_resnorm over their rank-order sum: resid, the norm `wn`, new_resid and out as resnorm.
++    fn reduced(x: *Drafter, in: u64, rows: usize, w: Linear, resid: u64, wn: u64, new_resid: u64, out: u64) !void {
++        const sp = x.split.?;
++        if (w.codes == 0 or rows > max_rows or w.n != hidden) return error.DSparkSplitShape;
++        const bytes = rows * hidden * 4;
++        const mine = x.gath + sp.rank * bytes;
++        var a: cuda.Args = .{};
++        a.add(in);
++        a.add(@as(i32, @intCast(w.k)));
++        for ([_]u64{ w.codes, w.scale, mine }) |v| a.add(v);
++        for ([_]usize{ w.n, rows, w.n, w.k }) |v| a.add(@as(i32, @intCast(v)));
++        try go(x.k.mm8f[@intFromBool(rows > 16)], x.s, .{ .x = @intCast((w.n + 31) / 32) }, 256, &a);
++        try sp.group.allGather(x.s, mine, x.gath, bytes);
++        var b: cuda.Args = .{};
++        b.add(x.gath);
++        b.add(@as(i64, @intCast(rows * hidden)));
++        b.add(@as(i32, @intCast(sp.world)));
++        for ([_]u64{ resid, wn, new_resid, out }) |v| b.add(v);
++        b.add(@as(i32, hidden));
++        b.add(x.eps);
++        try go(x.k.resnorm_parts, x.s, .{ .x = @intCast(rows) }, 256, &b);
++    }
++
++    /// Split: out bf16 [rows][nv] = in [rows][H] . this rank's resident head rows (the target's 8-bit or bf16
++    /// rows; no copy), up to 16 rows a launch.
++    fn headRows(x: *Drafter, in: u64, rows: usize, out: u64) !void {
++        const h = x.head orelse return error.DSparkSplitHead;
++        var r0: usize = 0;
++        while (r0 < rows) : (r0 += ops.fp8_rows_max) {
++            const m = @min(ops.fp8_rows_max, rows - r0);
++            const xin = in + r0 * hidden * 2;
++            const o = out + r0 * x.nv * 2;
++            switch (h) {
++                .q8 => |q| try ops.q8dot(x.ops_k, x.s, xin, q, o, m, true, false),
++                .bf16 => |b| try ops.rowdot(x.ops_k, x.s, xin, b.ptr, o, m, b.n, b.k, true, false),
++                .exl3 => return error.DSparkSplitHead,
++            }
++        }
+     }
+ 
+     fn resnorm(x: *Drafter, in: u64, resid: u64, w: u64, new_resid: u64, out: u64, init_: bool, rows: usize) !void {
+@@ -678,7 +1014,11 @@ pub const Drafter = struct {
+         a.add(@as(i32, H));
+         try go(x.k.init_rows, x.s, .{ .x = @intCast(T) }, 256, &a);
+         try x.resnorm(x.x, x.resid, x.layers[0].input_norm, x.resid, x.x, true, T);
+-        const ld = q_width + 2 * kv_width;
++        const hq = x.part.heads.len();
++        const hk = x.part.kv.len();
++        const qw = hq * head_dim;
++        const ni = x.part.inter.len();
++        const ld = qw + 2 * hk * head_dim;
+         for (x.layers, 0..) |ly, i| {
+             try x.matmul(x.x, T, ly.qkv, x.qkv, true);
+             for (items, 0..) |it, b| {
+@@ -686,48 +1026,56 @@ pub const Drafter = struct {
+                 const hi: usize = @intCast(anchor + block - 1);
+                 var bq: cuda.Args = .{};
+                 bq.add(x.qkv + b * block * ld * 2);
+-                bq.add(@as(i32, ld));
+-                for ([_]u64{ ly.q_norm, ly.k_norm, x.q + b * block * q_width * 2, it.sl.k[i], it.sl.v[i] }) |v| bq.add(v);
+-                bq.add(@as(i32, heads));
+-                bq.add(@as(i32, kv_heads));
++                bq.add(@as(i32, @intCast(ld)));
++                for ([_]u64{ ly.q_norm, ly.k_norm, x.q + b * block * qw * 2, it.sl.k[i], it.sl.v[i] }) |v| bq.add(v);
++                bq.add(@as(i32, @intCast(hq)));
++                bq.add(@as(i32, @intCast(hk)));
+                 bq.add(@as(i32, @intCast(anchor)));
+                 bq.add(@as(i32, @intCast(it.sl.rings[i])));
+                 bq.add(x.eps);
+                 bq.add(x.theta);
+-                try go(x.k.block_qkv, x.s, .{ .x = block, .y = heads + kv_heads }, head_dim, &bq);
++                try go(x.k.block_qkv, x.s, .{ .x = block, .y = @intCast(hq + hk) }, head_dim, &bq);
+                 // keys: the committed context (a sliding layer's last window of it) and the block itself
+                 const local = i != global_layer;
+                 var lo: usize = @intCast(it.l.from);
+                 if (local and anchor > window) lo = @max(lo, @as(usize, @intCast(anchor)) - window);
+                 const c0 = lo / chunk;
+                 const nc = hi / chunk - c0 + 1;
+-                const aa: AttnArgs = .{ .q = x.q + b * block * q_width * 2, .kc = it.sl.k[i], .vc = it.sl.v[i], .po = x.po, .pml = x.pml, .T = block, .hq = heads, .hk = kv_heads, .ring = @intCast(it.sl.rings[i]), .lo = @intCast(lo), .hi = @intCast(hi), .c0 = @intCast(c0), .scale = 1.0 / @sqrt(@as(f32, head_dim)) };
++                const aa: AttnArgs = .{ .q = x.q + b * block * qw * 2, .kc = it.sl.k[i], .vc = it.sl.v[i], .po = x.po, .pml = x.pml, .T = block, .hq = @intCast(hq), .hk = @intCast(hk), .ring = @intCast(it.sl.rings[i]), .lo = @intCast(lo), .hi = @intCast(hi), .c0 = @intCast(c0), .scale = 1.0 / @sqrt(@as(f32, head_dim)) };
+                 var c: cuda.Args = .{};
+                 c.add(aa);
+-                try go(x.k.attn, x.s, .{ .x = @intCast(nc), .y = kv_heads }, 256, &c);
++                try go(x.k.attn, x.s, .{ .x = @intCast(nc), .y = @intCast(hk) }, 256, &c);
+                 var m: cuda.Args = .{};
+                 for ([_]u64{ x.po, x.pml }) |v| m.add(v);
+                 m.add(@as(i32, @intCast(nc)));
+-                m.add(@as(i32, block * heads));
+-                m.add(x.att + b * block * q_width * 2);
+-                try go(x.k.merge, x.s, .{ .x = block * heads }, head_dim, &m);
++                m.add(@as(i32, @intCast(block * hq)));
++                m.add(x.att + b * block * qw * 2);
++                try go(x.k.merge, x.s, .{ .x = @intCast(block * hq) }, head_dim, &m);
++            }
++            const next = if (i + 1 < x.layers.len) x.layers[i + 1].input_norm else x.norm;
++            if (x.split != null) {
++                try x.reduced(x.att, T, ly.o, x.resid, ly.post_norm, x.next_resid, x.x);
++            } else {
++                try x.matmul(x.att, T, ly.o, x.y, true);
++                try x.resnorm(x.y, x.resid, ly.post_norm, x.next_resid, x.x, false, T);
+             }
+-            try x.matmul(x.att, T, ly.o, x.y, true);
+-            try x.resnorm(x.y, x.resid, ly.post_norm, x.next_resid, x.x, false, T);
+             try x.matmul(x.x, T, ly.gu, x.gu, true);
+             var g: cuda.Args = .{};
+-            for ([_]u64{ x.gu, x.gu + inter * 2 }) |v| g.add(v);
+-            g.add(@as(i32, 2 * inter));
++            for ([_]u64{ x.gu, x.gu + ni * 2 }) |v| g.add(v);
++            g.add(@as(i32, @intCast(2 * ni)));
+             g.add(x.act);
+-            g.add(@as(i32, inter));
+-            try go(x.k.swiglu, x.s, .{ .x = (inter + 255) / 256, .y = @intCast(T) }, 256, &g);
+-            try x.matmul(x.act, T, ly.down, x.y, true);
+-            const next = if (i + 1 < x.layers.len) x.layers[i + 1].input_norm else x.norm;
+-            try x.resnorm(x.y, x.next_resid, next, x.resid, x.x, false, T);
++            g.add(@as(i32, @intCast(ni)));
++            try go(x.k.swiglu, x.s, .{ .x = @intCast((ni + 255) / 256), .y = @intCast(T) }, 256, &g);
++            if (x.split != null) {
++                try x.reduced(x.act, T, ly.down, x.next_resid, next, x.resid, x.x);
++            } else {
++                try x.matmul(x.act, T, ly.down, x.y, true);
++                try x.resnorm(x.y, x.next_resid, next, x.resid, x.x, false, T);
++            }
+         }
+         // rows 1..7 of every block: the head's base logits (stream b's step j at row b * 8 + j; the other blocks'
+         // row 0 between them unread), and each stream's Markov contexts with its newest f
+-        try x.matmul(x.x + H * 2, T - 1, x.unembed, x.base, true);
++        if (x.split != null) try x.headRows(x.x + H * 2, T - 1, x.base) else try x.matmul(x.x + H * 2, T - 1, x.unembed, x.base, true);
+         for (items, 0..) |it, b| {
+             var k: cuda.Args = .{};
+             for ([_]u64{ x.x + (b * block + 1) * H * 2, it.sl.newest, x.rnn, x.rnn_bias, x.kappa + b * depth * 3 * rank * 4 }) |v| k.add(v);
+@@ -741,7 +1089,7 @@ pub const Drafter = struct {
+     /// Greedy drafts for every held stream, its deepest's steps: each step's states and latents, the folded logits
+     /// (the FP8 phi read once for all streams), each stream's pick into its walk[j + 1] (past a stream's own depth: unread).
+     fn walkBatch(x: *Drafter, items: []const BatchItem) !void {
+-        const V = x.vocab;
++        const V = x.nv; // split: this rank's rows; the picks cross below
+         const B = items.len;
+         const parts = pickParts(V);
+         var n: usize = 0;
+@@ -768,7 +1116,7 @@ pub const Drafter = struct {
+                 b.add(@as(i64, @intCast(block * V)));
+                 for ([_]u64{ x.latent, x.phi8, x.phi_scales, x.beta }) |v| b.add(v);
+                 b.add(x.cap);
+-                b.add(@as(i32, @intCast(x.valid)));
++                b.add(@as(i32, @intCast(x.nvalid)));
+                 b.add(@as(i32, @intCast(V)));
+                 b.add(@as(i32, @intCast(B)));
+                 b.add(x.logits);
+@@ -777,7 +1125,7 @@ pub const Drafter = struct {
+                 var b: cuda.Args = .{};
+                 for ([_]u64{ x.base + (s_ * block + j) * V * 2, x.latent + s_ * rank * 2, x.phi, x.beta }) |v| b.add(v);
+                 b.add(x.cap);
+-                b.add(@as(i32, @intCast(x.valid)));
++                b.add(@as(i32, @intCast(x.nvalid)));
+                 b.add(@as(i32, @intCast(V)));
+                 b.add(x.logits + s_ * V * 4);
+                 try go(x.k.vocab, x.s, .{ .x = @intCast((V + 7) / 8) }, 256, &b);
+@@ -788,6 +1136,26 @@ pub const Drafter = struct {
+             c.add(@as(i32, @intCast(V)));
+             c.add(x.picks);
+             try go(x.k.pick_part, x.s, .{ .x = @intCast(parts), .y = @intCast(B) }, 256, &c);
++            if (x.split) |sp| {
++                // each rank's best (value, global id) a stream, gathered; every rank picks the same from them
++                const mine = x.pairs + sp.rank * pair_bytes;
++                var e: cuda.Args = .{};
++                e.add(x.picks);
++                e.add(@as(i32, @intCast(parts)));
++                e.add(@as(i32, @intCast(x.vlo)));
++                e.add(mine);
++                try go(x.k.pick_local, x.s, .{ .x = @intCast(B) }, 256, &e);
++                try sp.group.allGather(x.s, mine, x.pairs, pair_bytes);
++                var jn: cuda.Args = .{};
++                jn.add(x.pairs);
++                jn.add(@as(i32, @intCast(sp.world)));
++                jn.add(@as(i32, max_batch));
++                jn.add(@as(i32, @intCast(B)));
++                jn.add(x.walks);
++                jn.add(@as(i32, @intCast(j)));
++                try go(x.k.pick_join, x.s, .{ .x = 1 }, 32, &jn);
++                continue;
++            }
+             var e: cuda.Args = .{};
+             e.add(x.picks);
+             e.add(@as(i32, @intCast(parts)));
+@@ -808,10 +1176,11 @@ pub const Drafter = struct {
+     fn holdFn(ptr: *anyopaque, items: []const dr.Hold) anyerror!void {
+         const x = self(ptr);
+         var batch: [max_batch]BatchItem = undefined;
++        var words: [max_batch * item_words]u32 = undefined; // split: the batch the other rank holds alike
+         var at: usize = 0;
+         while (at < items.len) {
+-            const nb = @min(max_batch, items.len - at);
+-            for (items[at..][0..nb], batch[0..nb]) |item, *b| {
++            const nb: usize = @min(max_batch, items.len - at); // usize: @min with a comptime bound is a u3, and nb * item_words wraps
++            for (items[at..][0..nb], batch[0..nb], 0..) |item, *b, bi| {
+                 const l = x.lanes.getPtr(item.stream) orelse return error.DraftStreamUnknown;
+                 if (item.lanes != null) return error.TreesNotBuilt;
+                 if (item.depth == 0 or item.position == 0) return error.DraftDepth;
+@@ -822,7 +1191,9 @@ pub const Drafter = struct {
+                 const pending = [1]i32{@intCast(item.pending)};
+                 try cuda.copy_source.enqueue(x.d, sl.walk, std.mem.sliceAsBytes(&pending), x.s);
+                 b.* = .{ .l = l, .sl = sl, .anchor = anchor, .n = @min(item.depth, depth), .pending = item.pending };
++                words[bi * item_words ..][0..item_words].* = .{ @intCast(l.slot), @intCast(anchor), @intCast(b.n), item.pending, @intCast(l.from) };
+             }
++            try x.tell(.hold, nb, words[0 .. nb * item_words]);
+             const t0: ?u64 = if (@import("lanes.zig").trace()) @import("lanes.zig").clockNs() else null;
+             try x.encodeBatch(batch[0..nb]);
+             try x.walkBatch(batch[0..nb]);
+@@ -874,16 +1245,16 @@ fn logBlockImpl(x: *Drafter, sl: *const Slot, anchor: u64, n: usize) !void {
+     const nw = try x.gpa.alloc(u16, hidden);
+     defer x.gpa.free(nw);
+     try cuda.memory.download(x.d, sl.newest, std.mem.sliceAsBytes(nw));
+-    const base = try x.gpa.alloc(u16, x.vocab);
++    const base = try x.gpa.alloc(u16, x.nv);
+     defer x.gpa.free(base);
+     try cuda.memory.download(x.d, x.base, std.mem.sliceAsBytes(base));
+     var best: usize = 0;
+     var bv: f32 = -std.math.inf(f32);
+-    for (base[0..x.valid], 0..) |h, i| {
++    for (base[0..x.nvalid], 0..) |h, i| {
+         const f: f32 = @bitCast(@as(u32, h) << 16);
+         if (f > bv) {
+             bv = f;
+-            best = i;
++            best = x.vlo + i; // split: rank 0's rows alone
+         }
+     }
+     std.log.info("dspark: block at {d}: walk {any} (n {d}); out rms row0 {d:.3} row1 {d:.3}; newest f rms {d:.3}; row1 base argmax {d} ({d:.2})", .{ anchor, steps[0 .. n + 1], n, rms(hx[0..hidden]), rms(hx[hidden..]), rms(nw), best, bv });
+@@ -926,3 +1297,55 @@ test "rings hold a block past the window, and a stream's bytes count all five la
+     try std.testing.expectEqual(4 * 2 * 1152 * 1024 * 2 + 2 * 262272 * 1024 * 2 + 4608 * 2 + 256, laneBytes(262144));
+     try std.testing.expectEqual(@as(usize, 8 * 4608 * 2), row_bytes);
+ }
++
++test "split: two ranks take half the heads, key heads and intermediate rows, and half a stream's rings" {
++    const a = try Part.of(0, 2);
++    const b = try Part.of(1, 2);
++    try std.testing.expectEqual(shard.Span{ .lo = 0, .hi = 24 }, a.heads);
++    try std.testing.expectEqual(shard.Span{ .lo = 24, .hi = 48 }, b.heads);
++    try std.testing.expectEqual(shard.Span{ .lo = 4, .hi = 8 }, b.kv);
++    try std.testing.expectEqual(shard.Span{ .lo = 0, .hi = 9216 }, a.inter);
++    try std.testing.expectEqual(shard.Span{ .lo = 9216, .hi = 18432 }, b.inter);
++    const one = try Part.of(0, 1);
++    try std.testing.expect(one.heads.len() == heads and one.kv.len() == kv_heads and one.inter.len() == inter);
++    try std.testing.expectEqual(laneBytes(262144), laneBytesAt(262144, kv_heads));
++    // the rings halve; the newest f row and the walk stay whole
++    try std.testing.expectEqual(laneBytes(262144) - hidden * 2 - 256, 2 * (laneBytesAt(262144, 4) - hidden * 2 - 256));
++    // o's and down's K halves stay whole 64-column chunks (tf_ink2s_mm8f), and a step's items fit one put
++    try std.testing.expect(a.heads.len() * head_dim % 64 == 0 and a.inter.len() % 64 == 0);
++    try std.testing.expect(16 * item_words <= follow_steps.put_ids and pair_bytes % 16 == 0);
++}
++
++/// tf_ink2s_better's order: the greater value, the lower id among equals.
++fn better(bv: *f32, bi: *i32, v: f32, i: i32) void {
++    if (v > bv.* or (v == bv.* and i < bi.*)) {
++        bv.* = v;
++        bi.* = i;
++    }
++}
++
++test "split: each rank's best (value, global id), joined, is the whole vocabulary's first maximum" {
++    var prng = std.Random.DefaultPrng.init(0x15);
++    const r = prng.random();
++    var x: [4096 + 777]f32 = undefined;
++    for (0..2000) |trial| {
++        // few distinct values, so ties across the ranks' boundary are common; some rows have no finite logit
++        for (&x) |*v| v.* = if (trial % 97 == 0) -std.math.inf(f32) else @floatFromInt(r.intRangeAtMost(i32, -3, 3));
++        if (trial % 5 == 0) x[r.uintLessThan(usize, x.len)] = 9;
++        if (trial % 7 == 0) x[x.len / 2] = 9; // a tie at the ranks' boundary
++        var wv: f32 = -std.math.inf(f32);
++        var wi: i32 = 0x7fffffff;
++        for (x, 0..) |v, i| better(&wv, &wi, v, @intCast(i));
++        const whole: i32 = if (wi == 0x7fffffff) 0 else wi;
++        const cut = r.uintLessThan(usize, x.len - 1) + 1;
++        var jv: f32 = -std.math.inf(f32);
++        var ji: i32 = 0x7fffffff;
++        for ([2][2]usize{ .{ 0, cut }, .{ cut, x.len } }) |span| {
++            var bv: f32 = -std.math.inf(f32);
++            var bi: i32 = 0x7fffffff;
++            for (x[span[0]..span[1]], 0..) |v, i| better(&bv, &bi, v, @intCast(i));
++            better(&jv, &ji, bv, if (bi == 0x7fffffff) bi else @as(i32, @intCast(span[0])) + bi); // pick_local
++        }
++        try std.testing.expectEqual(whole, if (ji == 0x7fffffff) 0 else ji); // pick_join
++    }
++}
+diff --git a/zig/src/families/inkling2/follow.zig b/zig/src/families/inkling2/follow.zig
+index 2108f84..f72ad10 100644
+--- a/zig/src/families/inkling2/follow.zig
++++ b/zig/src/families/inkling2/follow.zig
+@@ -8,8 +8,10 @@ const Engine = engine.Engine;
+ const image = @import("image.zig");
+ const vision = @import("vision.zig");
+ const pictures = @import("pictures.zig");
++const dspark = @import("dspark.zig");
+ 
+-pub const Kind = enum(u32) { begin = 1, chunk, shared, release, idle, end, save, drop, reserve, images, keep };
++/// draft: a split DSpark drafter's step (TF_INKLING2_DSPARK_TP2; depth: its dspark.Op, a and ids its words).
++pub const Kind = enum(u32) { begin = 1, chunk, shared, release, idle, end, save, drop, reserve, images, keep, draft };
+ 
+ /// One step as it crosses: 64 bytes, then `n` u32 ids. NCCL waits as long as it takes, so a follower idles safely.
+ pub const Header = extern struct {
+@@ -40,11 +42,14 @@ pub const Link = struct {
+     ids: []u32, // host copy of the last step's ids
+     gpa: std.mem.Allocator,
+     asleep: bool = false, // rank 0: the other ranks sleep on their lines (cuda.tp_watch) until its next step
++    trace: bool = false, // TF_INKLING2_LINK_TRACE: every step sent or received, logged
++    count: u64 = 0, // steps sent or received
+ 
+     pub fn init(gpa: std.mem.Allocator, d: *const cuda.Driver, lib: *const cuda.nccl.Library, comm: cuda.nccl.Comm, stream: cuda.Stream, max_ids: usize) !Link {
+         var buf = try cuda.DeviceBuffer.alloc(d, 64 + max_ids * 4);
+         errdefer buf.free();
+-        return .{ .lib = lib, .comm = comm, .stream = stream, .buf = buf, .ids = try gpa.alloc(u32, max_ids), .gpa = gpa };
++        const trace = @import("sys").environment.read(bool, "TF_INKLING2_LINK_TRACE", false) catch false;
++        return .{ .lib = lib, .comm = comm, .stream = stream, .buf = buf, .ids = try gpa.alloc(u32, max_ids), .gpa = gpa, .trace = trace };
+     }
+ 
+     pub fn deinit(l: *Link) void {
+@@ -61,6 +66,7 @@ pub const Link = struct {
+         if (ids.len > l.ids.len) return error.TooManyIds;
+         var hh = h;
+         hh.n = @intCast(ids.len);
++        l.note("send", hh, ids);
+         if (ids.len <= put_ids) {
+             var w: ops.Words = undefined;
+             @memcpy(w.w[0..16], std.mem.bytesAsSlice(u32, std.mem.asBytes(&hh)));
+@@ -87,8 +93,16 @@ pub const Link = struct {
+             try l.stream.synchronize();
+             try l.buf.download(64, std.mem.sliceAsBytes(l.ids[0..h.n]));
+         }
++        l.note("recv", h, l.ids[0..h.n]);
+         return .{ .h = h, .ids = l.ids[0..h.n] };
+     }
++
++    fn note(l: *Link, what: []const u8, h: Header, ids: []const u32) void {
++        l.count += 1;
++        if (!l.trace) return;
++        const shown = ids[0..@min(ids.len, 12)];
++        std.log.info("link {s} #{d}: kind {d} n {d} depth {d} a {d} slot {d} ids {any}", .{ what, l.count, h.kind, h.n, h.depth, h.a, h.slot, shown });
++    }
+ };
+ 
+ /// A kept prompt state: its id (the same on every rank) and the position it stands at.
+@@ -239,10 +253,58 @@ pub const Leader = struct {
+     pub fn end(x: *Leader) !void {
+         try x.send(.{ .kind = @backingInt(Kind.end) }, &.{});
+     }
++
++    /// A split drafter's step (dspark.Op `op`) on the other ranks, before rank 0 runs its own part.
++    pub fn draft(x: *Leader, op: u32, a: u64, ids: []const u32) !void {
++        try x.send(.{ .kind = @backingInt(Kind.draft), .depth = op, .a = a }, ids);
++    }
+ };
+ 
++/// What a following rank keeps past its engine: the target's folder and the group, for a split drafter's part.
++pub const Ctx = struct {
++    dir: []const u8,
++    group: ?*const cuda.tp_group.Group = null,
++    drafter: ?*dspark.Drafter = null,
++
++    pub fn deinit(c: *Ctx) void {
++        if (c.drafter) |d| d.deinit();
++        c.drafter = null;
++    }
++};
++
++/// Rank 0's drafter step here: open this rank's part (its taps on first), or run its part of a step.
++fn draftStep(e: *Engine, ctx: *Ctx, h: Header, ids: []const u32) !void {
++    const op = std.enums.fromInt(dspark.Op, h.depth) orelse {
++        std.log.err("rank {d}: DSpark step op {d} unknown", .{ e.w.share.rank, h.depth });
++        return error.BadStep;
++    };
++    if (op != .open) {
++        const d = ctx.drafter orelse { // rank 0 sends steps only to a part that opened
++            std.log.err("rank {d}: DSpark {s} before this rank's part opened", .{ e.w.share.rank, @tagName(op) });
++            return error.BadStep;
++        };
++        return d.step(op, h.a, ids);
++    }
++    if (ctx.drafter != null or h.a > ids.len * 4) {
++        std.log.err("rank {d}: DSpark open ({s}, path {d} bytes in {d} words)", .{ e.w.share.rank, if (ctx.drafter != null) "a second" else "bad path", h.a, ids.len });
++        return error.BadStep;
++    }
++    const group = ctx.group orelse return error.BadStep;
++    const sp: dspark.Split = .{ .rank = e.w.share.rank, .world = e.w.share.world, .group = group };
++    const path = std.mem.sliceAsBytes(ids)[0..h.a];
++    e.prepareTaps() catch |err| {
++        std.log.err("rank {d}: DSpark taps: {s}", .{ sp.rank, @errorName(err) });
++        return dspark.Drafter.refuse(sp, e);
++    };
++    // a part that fails tells rank 0 (Drafter.init's agree), which drafts alone instead; this rank goes on following
++    ctx.drafter = dspark.Drafter.init(e.gpa, e.io, e, ctx.dir, path, sp) catch |err| blk: {
++        std.log.warn("rank {d}: DSpark part of {s} not opened ({s}); rank 0 drafts alone", .{ sp.rank, path, @errorName(err) });
++        break :blk null;
++    };
++}
++
+ /// A rank other than 0 runs rank 0's steps until it ends (rank 0 decides cancels before it sends a step).
+-pub fn follow(e: *Engine, link: *Link) !void {
++pub fn follow(e: *Engine, link: *Link, ctx: *Ctx) !void {
+     cuda.tp_watch.sleep(e.io);
+     while (true) {
+         const step = try link.receive();
+@@ -292,6 +354,7 @@ pub fn follow(e: *Engine, link: *Link) !void {
+                 var i: usize = 0;
+                 while (i + 1 < step.ids.len) : (i += 2) e.dropState(@as(u64, step.ids[i]) | @as(u64, step.ids[i + 1]) << 32);
+             },
++            .draft => try draftStep(e, ctx, h, step.ids),
+             .idle => cuda.tp_watch.sleep(e.io),
+             .end => return cuda.tp_watch.ended(),
+         }
+diff --git a/zig/src/families/inkling2/native.zig b/zig/src/families/inkling2/native.zig
+index 918bc4c..f09a864 100644
+--- a/zig/src/families/inkling2/native.zig
++++ b/zig/src/families/inkling2/native.zig
+@@ -173,13 +173,15 @@ fn openRank(gpa: std.mem.Allocator, io: std.Io, ctx: *const cuda.Context, dir: [
+         };
+     }
+     if (p.rank != 0) {
+-        follow.follow(own.e, &own.link.?) catch |err| {
++        var fc: follow.Ctx = .{ .dir = dir, .group = &own.group.? };
++        follow.follow(own.e, &own.link.?, &fc) catch |err| {
+             std.log.err("rank {d}: following rank 0 stopped ({s})", .{ p.rank, @errorName(err) });
+             cuda.tp_watch.fail(@errorName(err));
+             std.c._exit(1);
+         };
+         cuda.tp_watch.ended();
+         std.log.info("rank {d}: rank 0 ended; leaving", .{p.rank});
++        fc.deinit();
+         release(own);
+         std.process.exit(0);
+     }
+@@ -206,11 +208,47 @@ pub fn openDrafter(gpa: std.mem.Allocator, io: std.Io, p: *anyopaque, dir: []con
+     if (bits != 0 and bits != 4 and bits != 16) return error.DSparkBits; // every value serves the stored bf16 weights
+     const own: *Owned = @ptrCast(@alignCast(p));
+     if (own.lanes.lanes.count() != 0) return error.TapsAfterStreams;
+-    const d = try dspark.Drafter.init(gpa, io, own.e, own.dir, dir);
+-    std.log.info("Inkling 2 Small DSpark: {d} drafts a block from {s} on rank 0, {s} weights and the whole head, {d:.2} GiB fixed, {d:.2} GiB a stream", .{ dspark.depth, dir, if (d.fp8) "fp8" else "bf16", gib(d.fixedBytes()), gib(dspark.laneBytes(own.e.capacity)) });
++    const d = blk: {
++        if (try splitFor(own)) |sp| {
++            // the other rank opens its part beside this rank's (its taps on first, the same folder there)
++            var words: [256]u32 = @splat(0);
++            if (dir.len > words.len * 4) return error.DSparkPath;
++            @memcpy(std.mem.sliceAsBytes(&words)[0..dir.len], dir);
++            try own.lanes.x.draft(@backingInt(dspark.Op.open), dir.len, words[0 .. (dir.len + 3) / 4]);
++            if (dspark.Drafter.init(gpa, io, own.e, own.dir, dir, sp)) |x| break :blk x else |err| {
++                if (err != error.DSparkPeerFailed) return err;
++                std.log.warn("Inkling 2 Small DSpark: rank 1 could not open its part; rank 0 drafts alone (TF_INKLING2_DSPARK_TP2=0)", .{});
++            }
++        }
++        break :blk try dspark.Drafter.init(gpa, io, own.e, own.dir, dir, null);
++    };
++    if (d.split) |sp| {
++        std.log.info("Inkling 2 Small DSpark: {d} drafts a block from {s}, split over {d} ranks (TF_INKLING2_DSPARK_TP2=1: heads, key heads and intermediate rows by rank, draft logits on each rank's resident head rows), {d:.2} GiB fixed and {d:.2} GiB a stream on rank 0", .{ dspark.depth, dir, sp.world, gib(d.fixedBytes()), gib(d.streamBytes()) });
++    } else std.log.info("Inkling 2 Small DSpark: {d} drafts a block from {s} on rank 0, {s} weights and the whole head, {d:.2} GiB fixed, {d:.2} GiB a stream", .{ dspark.depth, dir, if (d.fp8) "fp8" else "bf16", gib(d.fixedBytes()), gib(d.streamBytes()) });
+     return .{ .drafter = d.drafter(), .ctx = d, .close = closeDrafter, .reserve = reserveDrafter };
+ }
+ 
++/// TF_INKLING2_DSPARK_TP2 (default on at two ranks): the drafter split over both, when the target's head rows are
++/// resident 8-bit or bf16 and the drafter runs FP8; else (or 0, or four ranks) rank 0 drafts alone.
++fn splitFor(own: *Owned) !?dspark.Split {
++    const env = @import("sys").environment;
++    const sh = own.e.w.share;
++    if (!try env.read(bool, "TF_INKLING2_DSPARK_TP2", sh.world == 2)) return null;
++    const why: ?[]const u8 = if (sh.world != 2)
++        "it splits over two ranks"
++    else if (own.e.w.head == .exl3)
++        "the head is EXL3 (no resident 8-bit or bf16 rows to score on)"
++    else if (!try env.read(bool, "TF_INKLING2_DSPARK_FP8", true))
++        "it needs TF_INKLING2_DSPARK_FP8=1"
++    else
++        null;
++    if (why) |w| {
++        std.log.warn("Inkling 2 Small DSpark: TF_INKLING2_DSPARK_TP2 off: {s}; rank 0 drafts alone", .{w});
++        return null;
++    }
++    return .{ .rank = 0, .world = 2, .group = &own.group.?, .leader = &own.lanes.x };
++}
++
+ fn gib(n: usize) f64 {
+     return @as(f64, @floatFromInt(n)) / (1 << 30);
+ }
+@@ -322,6 +360,8 @@ pub fn explain(_: ?*anyopaque, err: anyerror) ?[]const u8 {
+         error.UnsupportedInkling2Taps => "a drafter asked Inkling 2 Small for taps other than its DSpark head's (layers 5, 11, 17, 23, 29, 35, 41 and the final norm, 48)",
+         error.UnpreparedInkling2Taps => "Inkling 2's tapped rows were read before the drafter attached",
+         error.TapsAfterStreams => "the DSpark drafter attaches before any stream opens",
++        error.DSparkPeerFailed => "the DSpark drafter's other rank could not open its part (its log names why)",
++        error.DSparkPath => "--drafter: the path is too long to send to the other rank (1,024 bytes at most)",
+         error.DSparkBits => "--drafter-bits: Inkling 2 Small's DSpark head serves its stored bf16 weights (0, 4 or 16 all load them)",
+         error.DSparkMissingFile => "--drafter: no mtp.safetensors in that folder; name the checkpoint folder or the .safetensors file",
+         error.DSparkMissingTensor, error.DSparkTensorShape => "--drafter: that mtp.safetensors is not Inkling 2 Small's DSpark head (the log names the tensor)",
+diff --git a/zig/src/platform/environment.zig b/zig/src/platform/environment.zig
+index 75a3390..9cc3505 100644
+--- a/zig/src/platform/environment.zig
++++ b/zig/src/platform/environment.zig
+@@ -188,6 +188,8 @@ pub const rules = [_]Rule{
+     .{ .name = "TF_INKLING2_EXL3_FAST", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: EXL3 mcg experts decode on tf_exl3_grouped_dec_1 and, from 768 rows with uniform 2-4 bit widths, run the 64-member tiled prompt kernels, fp32 sums in another order; unset or blank is 1)" },
+     .{ .name = "TF_INKLING2_PREFILL_TC", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1, lossy: prompt experts quantize activations to NVFP4 and run sm_121a block-scaled FP4 mma; unset or blank is 0)" },
+     .{ .name = "TF_INKLING2_DSPARK_FP8", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: DSpark's layers, draft head and folded Markov head read e4m3 row-scaled copies, drafts alone; unset or blank is 1)" },
++    .{ .name = "TF_INKLING2_DSPARK_TP2", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1 at two ranks: the DSpark drafter splits its heads, key heads and intermediate rows over both ranks as the target does, scores draft logits on each rank's resident head rows and picks over the ranks' (value, id) pairs; 0: rank 0 drafts alone with its own whole-vocabulary head; unset or blank is 1 at two ranks, 0 otherwise)" },
++    .{ .name = "TF_INKLING2_LINK_TRACE", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: every rank logs each step rank 0 sends over the link or this rank receives: kind, ids, depth, a, slot; unset or blank is 0)" },
+     .{ .name = "TF_INKLING2_VERIFY_TRACE", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: rank 0 logs each verify forward's rows, streams and ms, and each DSpark hold's; unset or blank is 0)" },
+     .{ .name = "TF_INKLING2_LONE_COSTS", .scope = .inkling2, .kind = .path, .forms = "rows:ms pairs, comma-separated: a lone stream's verify window ms by its rows, for the depth rule (unset: none)" },
+     .{ .name = "TF_INKLING2_SHARED_COSTS", .scope = .inkling2, .kind = .path, .forms = "rows:ms pairs, comma-separated: a shared verify forward's ms by its total rows, for the depth rule (unset: none)" },
+-- 
+2.43.0
+

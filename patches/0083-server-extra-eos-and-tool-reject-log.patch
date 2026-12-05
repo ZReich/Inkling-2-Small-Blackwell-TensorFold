@@ -1,0 +1,115 @@
+From c08f10d040cdbd71c86cd5d8fa63e5543e425dd3 Mon Sep 17 00:00:00 2001
+From: MiaAI-Lab <MiaAI-Lab@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 08:55:43 +0200
+Subject: [PATCH] 0083: add TF_EXTRA_EOS custom stop tokens (from GLM 0120) and
+ rejected tool-call diagnostics (from GLM 0116)
+
+---
+ zig/src/server/extra_eos.zig      | 51 +++++++++++++++++++++++++++++++
+ zig/src/server/inkling2_reply.zig |  1 +
+ zig/src/server/server.zig         | 12 ++++++++
+ 3 files changed, 64 insertions(+)
+ create mode 100644 zig/src/server/extra_eos.zig
+
+diff --git a/zig/src/server/extra_eos.zig b/zig/src/server/extra_eos.zig
+new file mode 100644
+index 0000000..832992a
+--- /dev/null
++++ b/zig/src/server/extra_eos.zig
+@@ -0,0 +1,51 @@
++//! TF_EXTRA_EOS: a comma-separated list of the tokenizer's tokens (by their text, e.g. `<|assistant|>`) that end a reply
++//! like the checkpoint's own EOS ids, added after them. Unset or empty: the EOS list is the checkpoint's. A name the
++//! tokenizer does not hold refuses the start.
++const std = @import("std");
++const Allocator = std.mem.Allocator;
++
++/// The list TF_EXTRA_EOS asks for, or null when unset.
++pub fn fromEnv() ?[]const u8 {
++    const v = std.c.getenv("TF_EXTRA_EOS") orelse return null;
++    return std.mem.span(v);
++}
++
++/// `base` followed by each token `raw` names that it does not already hold; `unknown` gets the first name not found.
++pub fn merge(a: Allocator, base: []const u32, raw: []const u8, ctx: anytype, comptime tokenId: fn (@TypeOf(ctx), []const u8) ?u32, unknown: *[]const u8) error{ OutOfMemory, UnknownExtraEos }![]const u32 {
++    var out: std.ArrayList(u32) = .empty;
++    errdefer out.deinit(a);
++    try out.appendSlice(a, base);
++    var it = std.mem.splitScalar(u8, raw, ',');
++    while (it.next()) |part| {
++        const name = std.mem.trim(u8, part, " \t");
++        if (name.len == 0) continue;
++        const id = tokenId(ctx, name) orelse {
++            unknown.* = name;
++            return error.UnknownExtraEos;
++        };
++        if (std.mem.indexOfScalar(u32, out.items, id) == null) try out.append(a, id);
++    }
++    return out.toOwnedSlice(a);
++}
++
++const Fake = struct {
++    fn id(_: Fake, name: []const u8) ?u32 {
++        if (std.mem.eql(u8, name, "<|assistant|>")) return 154828;
++        if (std.mem.eql(u8, name, "<|user|>")) return 154827;
++        return null;
++    }
++};
++
++test "extra eos: names add their ids once, after the checkpoint's; an unknown name refuses" {
++    const a = std.testing.allocator;
++    const base = [_]u32{ 154820, 154827, 154829 };
++    var unknown: []const u8 = "";
++    const got = try merge(a, &base, " <|assistant|>, <|user|>,,<|assistant|>", Fake{}, Fake.id, &unknown);
++    defer a.free(got);
++    try std.testing.expectEqualSlices(u32, &.{ 154820, 154827, 154829, 154828 }, got);
++    const same = try merge(a, &base, "", Fake{}, Fake.id, &unknown);
++    defer a.free(same);
++    try std.testing.expectEqualSlices(u32, &base, same);
++    try std.testing.expectError(error.UnknownExtraEos, merge(a, &base, "<|assistant|>,<|nope|>", Fake{}, Fake.id, &unknown));
++    try std.testing.expectEqualStrings("<|nope|>", unknown);
++}
+diff --git a/zig/src/server/inkling2_reply.zig b/zig/src/server/inkling2_reply.zig
+index a7960fa..6432959 100644
+--- a/zig/src/server/inkling2_reply.zig
++++ b/zig/src/server/inkling2_reply.zig
+@@ -147,6 +147,7 @@ fn finishTool(a: Allocator, payload: []const u8, tools: []const Value, calls: *s
+         }
+     }
+     if (!offered) {
++        @import("log.zig").line("inkling2 tool call rejected: unoffered tool '{s}' ({d} offered)", .{ name, tools.len });
+         rejected.* += 1;
+         return;
+     }
+diff --git a/zig/src/server/server.zig b/zig/src/server/server.zig
+index 5c14d0e..af9142b 100644
+--- a/zig/src/server/server.zig
++++ b/zig/src/server/server.zig
+@@ -22,6 +22,7 @@ const clock = @import("clock.zig");
+ const tool_grammar = @import("tool_grammar.zig");
+ const chunk_plan = @import("chunk_plan.zig");
+ const log = @import("log.zig");
++const extra_eos = @import("extra_eos.zig");
+ const live = @import("live.zig");
+ const slide_graph = @import("slide_graph.zig");
+ const slide_lesson = @import("slide_lesson.zig");
+@@ -151,6 +152,17 @@ pub const Server = struct {
+         };
+         const a = srv.arena.allocator();
+         srv.eos = try a.dupe(u32, text.eosIds());
++        if (extra_eos.fromEnv()) |raw| {
++            var unknown: []const u8 = "";
++            srv.eos = extra_eos.merge(a, srv.eos, raw, text, model_text.Text.tokenId, &unknown) catch |e| switch (e) {
++                error.UnknownExtraEos => {
++                    log.line("TF_EXTRA_EOS: the tokenizer has no token {s}", .{unknown});
++                    return error.UnknownExtraEos;
++                },
++                else => |other| return other,
++            };
++            log.line("TF_EXTRA_EOS: a reply also ends at {s} ({d} stop ids)", .{ raw, srv.eos.len });
++        }
+         if (text.tokenId(reply_text.channel_markers.close) != null) srv.markers = reply_text.channel_markers;
+         const minimax = text.tokenId(reply_text.mm_markers.close) != null;
+         if (minimax) srv.markers = reply_text.mm_markers else if (srv.info.reasoning_optional and std.mem.eql(u8, srv.markers.close, reply_text.think_markers.close)) srv.markers.optional = true;
+-- 
+2.43.0
+

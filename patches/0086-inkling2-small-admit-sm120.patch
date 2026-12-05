@@ -1,0 +1,35 @@
+From e8de1b909892dc7bcc7bff35669461a4de69e68c Mon Sep 17 00:00:00 2001
+From: Zach Reichert <ZReich@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 23:01:47 +0000
+Subject: [PATCH] inkling2: admit sm_120 (RTX PRO 6000 Blackwell) alongside
+ sm_121
+
+---
+ zig/src/families/inkling2/admit.zig | 4 ++--
+ 1 file changed, 2 insertions(+), 2 deletions(-)
+
+diff --git a/zig/src/families/inkling2/admit.zig b/zig/src/families/inkling2/admit.zig
+index 23ede2d..3cf8ad2 100644
+--- a/zig/src/families/inkling2/admit.zig
++++ b/zig/src/families/inkling2/admit.zig
+@@ -6,7 +6,7 @@ const environment = @import("sys").environment;
+ pub const Refusal = error{ Inkling2RequiresSm121, Inkling2RequiresTwoRanks };
+ 
+ pub fn admit(sm: u32, world: usize) Refusal!void {
+-    if (sm != 121) return error.Inkling2RequiresSm121;
++    if (sm != 120 and sm != 121) return error.Inkling2RequiresSm121;
+     if (world != 2 and world != 4) return error.Inkling2RequiresTwoRanks;
+ }
+ 
+@@ -17,7 +17,7 @@ pub fn check(ctx: *const cuda.Context, world: usize) (Refusal || cuda.Error)!voi
+ 
+ pub fn explain(err: anyerror) ?[]const u8 {
+     return switch (err) {
+-        error.Inkling2RequiresSm121 => "Inkling 2 on CUDA is validated on GB10 (sm_121) only",
++        error.Inkling2RequiresSm121 => "Inkling 2 on CUDA requires Blackwell (sm_120 or sm_121)",
+         error.Inkling2RequiresTwoRanks => "Inkling 2 on CUDA runs on 2 or 4 ranks: set TF_INKLING2_RANK (0..world-1) and TF_INKLING2_WORLD=2 or 4",
+         error.Inkling2NoRank => "TF_INKLING2_RANK and TF_INKLING2_WORLD go together, with the rank below the world",
+         else => null,
+-- 
+2.43.0
+

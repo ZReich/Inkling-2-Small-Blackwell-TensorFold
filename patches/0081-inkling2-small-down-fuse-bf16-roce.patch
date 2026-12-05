@@ -1,0 +1,173 @@
+From 5c0af979ae833d7e1aabc4721fbc66e058f2dd76 Mon Sep 17 00:00:00 2001
+From: MiaAI-Lab <MiaAI-Lab@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 03:02:45 +0200
+Subject: [PATCH] 0081: direct BF16 output from exl3_mxfp8 down_fuse_arrive
+ into roce_allreduce_bf16 (-3.62 GB/4K pass, 0 spills)
+
+---
+ zig/kernels/cuda/inkling2/exl3_mxfp8.cu | 16 +++++++++++++---
+ zig/src/families/inkling2/experts.zig   | 25 +++++++++++++++++--------
+ zig/src/families/inkling2/forward.zig   |  9 ++++++++-
+ 3 files changed, 38 insertions(+), 12 deletions(-)
+
+diff --git a/zig/kernels/cuda/inkling2/exl3_mxfp8.cu b/zig/kernels/cuda/inkling2/exl3_mxfp8.cu
+index 8173aed..b1d6a87 100644
+--- a/zig/kernels/cuda/inkling2/exl3_mxfp8.cu
++++ b/zig/kernels/cuda/inkling2/exl3_mxfp8.cu
+@@ -362,7 +362,16 @@ __device__ __forceinline__ void down_fuse_arrive(const DownFuse& f, const __nv_b
+                 a[2] = fmaf(wq, f1.x, a[2]);
+                 a[3] = fmaf(wq, f1.y, a[3]);
+             }
+-            *reinterpret_cast<float4*>(f.out + static_cast<size_t>(r) * D + n) = make_float4(a[0], a[1], a[2], a[3]);
++            if (f.band < 0) {
++                const __nv_bfloat162 b0 = __floats2bfloat162_rn(a[0], a[1]);
++                const __nv_bfloat162 b1 = __floats2bfloat162_rn(a[2], a[3]);
++                uint2 packed;
++                packed.x = *reinterpret_cast<const uint32_t*>(&b0);
++                packed.y = *reinterpret_cast<const uint32_t*>(&b1);
++                *reinterpret_cast<uint2*>(reinterpret_cast<__nv_bfloat16*>(f.out) + static_cast<size_t>(r) * D + n) = packed;
++            } else {
++                *reinterpret_cast<float4*>(f.out + static_cast<size_t>(r) * D + n) = make_float4(a[0], a[1], a[2], a[3]);
++            }
+         }
+     }
+ }
+@@ -498,8 +507,9 @@ __device__ __forceinline__ void dn_fuse_dispatch(const uint8_t* __restrict__ Xq,
+     __shared__ __align__(16) uint8_t smem[down_smem_bytes<K2>()];
+     __shared__ int rows_sh[64];
+     __shared__ uint8_t sc_sh[64][16];
+-    const int per = f.band * f.items, at = static_cast<int>(blockIdx.x) % per;
+-    const int cb = static_cast<int>(blockIdx.x) / per * f.band + at % f.band, item = at / f.band;
++    const int band = f.band < 0 ? -f.band : f.band;
++    const int per = band * f.items, at = static_cast<int>(blockIdx.x) % per;
++    const int cb = static_cast<int>(blockIdx.x) / per * band + at % band, item = at / band;
+     if (item >= counts[0]) return;
+     const int e = items[3 * item], first = items[3 * item + 1], cnt = items[3 * item + 2];
+     const int ng = K >> 7;
+diff --git a/zig/src/families/inkling2/experts.zig b/zig/src/families/inkling2/experts.zig
+index d47158a..23ab2a4 100644
+--- a/zig/src/families/inkling2/experts.zig
++++ b/zig/src/families/inkling2/experts.zig
+@@ -306,7 +306,7 @@ pub fn runSplit(e: *const Kernels, s: cuda.Stream, l: ex.Layer, caps: Caps, bits
+         c.act_mode = 3;
+         c.caps = .{ caps.gate, caps.up };
+         const csc = try carve(l, sc, rows, false);
+-        try runPromptWith(e, f, s, c, x, x_stride, pick, wts, rows, out, csc, planAt(l, sc), false);
++        _ = try runPromptWith(e, f, s, c, x, x_stride, pick, wts, rows, out, csc, planAt(l, sc), false, false);
+         return .{ .f = f.combine, .y = csc.y, .wts = wts, .dims = l.dims, .slots = sc.slots };
+     };
+     try run(e, s, l, caps, bits, x, x_stride, x_dtype, pick, wts, rows, out, sc);
+@@ -315,6 +315,12 @@ pub fn runSplit(e: *const Kernels, s: cuda.Stream, l: ex.Layer, caps: Caps, bits
+ 
+ /// exl3_experts.Experts.runWith on core's item plan, with the softcaps as act_mode 3.
+ pub fn run(e: *const Kernels, s: cuda.Stream, l: ex.Layer, caps: Caps, bits: Bits, x: u64, x_stride: usize, x_dtype: ex.DType, pick: u64, wts: u64, rows: usize, out: u64, sc: Scratch) !void {
++    _ = try runMaybeBf16(e, s, l, caps, bits, x, x_stride, x_dtype, pick, wts, rows, out, sc, false);
++}
++
++/// Like `run`, but when `want_bf16` is true and the MXFP8 down_fuse path is taken, writes BF16 directly to `out`
++/// (halving store bandwidth and letting RoCE run `allReduceBf16` directly). Returns true iff `out` is BF16.
++pub fn runMaybeBf16(e: *const Kernels, s: cuda.Stream, l: ex.Layer, caps: Caps, bits: Bits, x: u64, x_stride: usize, x_dtype: ex.DType, pick: u64, wts: u64, rows: usize, out: u64, sc: Scratch, want_bf16: bool) !bool {
+     if (rows < 1 or rows > sc.rows or sc.slots < 1 or sc.slots > 32) return error.BadExperts;
+     if (l.experts < 1 or l.experts > 512 or (l.codebook != .mul1 and l.codebook != .mcg) or l.gu_stride != 0) return error.BadExperts;
+     if (bits.lo < 2 or bits.hi > 16 or bits.lo > bits.hi) return error.BadExpertBits; // core decodes 1 to 8 bits
+@@ -322,7 +328,7 @@ pub fn run(e: *const Kernels, s: cuda.Stream, l: ex.Layer, caps: Caps, bits: Bit
+     c.act_mode = 3;
+     c.caps = .{ caps.gate, caps.up };
+     const p = planAt(l, sc);
+-    if (e.fast) |f| if (promptable(l, rows) and x_dtype == .bf16 and wts != 0) return runPrompt(e, f, s, c, x, x_stride, pick, wts, rows, out, try carve(l, sc, rows, false), p);
++    if (e.fast) |f| if (promptable(l, rows) and x_dtype == .bf16 and wts != 0) return runPrompt(e, f, s, c, x, x_stride, pick, wts, rows, out, try carve(l, sc, rows, false), p, want_bf16);
+     if (rows > sc.grouped_rows) return error.BadExperts; // z holds no more rows' partials
+     var it: ex.Items = .{ .router = &e.router, .plan = p, .tile = if (rows >= wide_from and l.codebook == .mul1) 32 else 16 };
+     if (e.fast) |f| it.combine = f.combine_nd;
+@@ -344,6 +350,7 @@ pub fn run(e: *const Kernels, s: cuda.Stream, l: ex.Layer, caps: Caps, bits: Bit
+         if (rows > 1 and core & 2 == 0) it.dn = .{ .f = f.dec, .cols = 64, .pdl = e.pdl, .swap = f.dec_swap };
+     };
+     try e.main.runWith(s, c, x, x_stride, x_dtype, pick, wts, rows, out, try carve(l, sc, rows, true), 0, it);
++    return false;
+ }
+ 
+ fn go(f: cuda.Function, s: cuda.Stream, grid: [3]usize, threads: u32, values: anytype) !void {
+@@ -363,12 +370,12 @@ fn int(n: usize) i32 {
+ /// A prompt call on the tiled kernels: 64-member items, gate/up with the softcaps and the rotation into down's inputs,
+ /// down into the slot rows (scratch y, over xg|xu: gate/up has read both), then the routing-weighted sum of each
+ /// row's slots (down_combine's order).
+-fn runPrompt(e: *const Kernels, f: Fast, s: cuda.Stream, l: ex.Layer, x: u64, x_stride: usize, pick: u64, wts: u64, rows: usize, out: u64, sc: ex.Scratch, p: grouped.Plan) !void {
+-    try runPromptWith(e, f, s, l, x, x_stride, pick, wts, rows, out, sc, p, true);
++fn runPrompt(e: *const Kernels, f: Fast, s: cuda.Stream, l: ex.Layer, x: u64, x_stride: usize, pick: u64, wts: u64, rows: usize, out: u64, sc: ex.Scratch, p: grouped.Plan, want_bf16: bool) !bool {
++    return runPromptWith(e, f, s, l, x, x_stride, pick, wts, rows, out, sc, p, true, want_bf16);
+ }
+ 
+ /// runPrompt; `combine` false leaves the slot combine to the caller (runSplit).
+-fn runPromptWith(e: *const Kernels, f: Fast, s: cuda.Stream, l: ex.Layer, x: u64, x_stride: usize, pick: u64, wts: u64, rows: usize, out: u64, sc: ex.Scratch, p: grouped.Plan, combine: bool) !void {
++fn runPromptWith(e: *const Kernels, f: Fast, s: cuda.Stream, l: ex.Layer, x: u64, x_stride: usize, pick: u64, wts: u64, rows: usize, out: u64, sc: ex.Scratch, p: grouped.Plan, combine: bool, want_bf16: bool) !bool {
+     const slots = sc.slots;
+     const pairs = rows * slots;
+     const count = l.experts + 1; // standard mode's skip id, as core's runWith routes
+@@ -414,14 +421,15 @@ fn runPromptWith(e: *const Kernels, f: Fast, s: cuda.Stream, l: ex.Layer, x: u64
+             const cbs = l.dims / 256;
+             const cnt = sc.xd + align256(pairs * l.width * 2);
+             try s.d.check(s.d.api.cuMemsetD32Async(cnt, 0, rows * cbs, s.handle), "cuMemsetD32Async");
+-            const df: DownFuse = .{ .cnt = cnt, .wts = wts, .out = out, .band = @intCast(cbs), .items = @intCast(items) };
++            const band_i: i32 = if (want_bf16) -@as(i32, @intCast(cbs)) else @intCast(cbs);
++            const df: DownFuse = .{ .cnt = cnt, .wts = wts, .out = out, .band = band_i, .items = @intCast(items) };
+             const mx_dn = switch (kd) {
+                 0 => mx.dn_fuse_k4,
+                 1 => mx.dn_fuse_k6,
+                 else => mx.dn_fuse_k8,
+             };
+             try go(mx_dn, s, .{ cbs * items, 1, 1 }, 256, .{ xd_q, xd_sc, l.down, p.items, p.counts, p.members, l.svh_d, sc.y, int(l.width), int(l.dims), int(l.experts), df });
+-            return;
++            return want_bf16;
+         }
+         const mx_gu = if (kg == 0) mx.gu_k4 else mx.gu_k6;
+         try go(mx_gu, s, .{ l.width / 128, items, 1 }, 256, .{ xq, xsc, l.gate, l.up, p.items, p.counts, p.members, l.svh_g, l.svh_u, l.suh_d, sc.xd, int(l.dims), int(l.width), int(slots), int(l.experts), l.caps[0], l.caps[1] });
+@@ -435,10 +443,11 @@ fn runPromptWith(e: *const Kernels, f: Fast, s: cuda.Stream, l: ex.Layer, x: u64
+         try s.d.check(s.d.api.cuMemsetD32Async(cnt, 0, rows * cbs, s.handle), "cuMemsetD32Async");
+         const df: DownFuse = .{ .cnt = cnt, .wts = wts, .out = out, .band = @intCast(cbs), .items = @intCast(items) };
+         try go(if (f.nb) |nb| nb.dn_fuse[kd] else fz[kd], s, .{ cbs * items, 1, 1 }, threads, .{ sc.xd, l.down, p.items, p.counts, p.members, l.svh_d, sc.y, int(l.width), int(l.dims), int(l.experts), df });
+-        return;
++        return false;
+     };
+     try goShared(dn_f, s, .{ l.dims / 256, items, 1 }, threads, if (wide) |w| w.smem[kd] else 0, .{ sc.xd, l.down, p.items, p.counts, p.members, l.svh_d, sc.y, int(l.width), int(l.dims), int(l.experts) });
+     if (combine) try go(f.combine, s, .{ rows, l.dims / 128, 1 }, 32, .{ sc.y, wts, out, int(l.dims), int(slots) });
++    return false;
+ }
+ 
+ test "experts: Inkling's expert shapes have built tiles (gate/up 4608 -> 2304 whole and a rank's 1152, down back)" {
+diff --git a/zig/src/families/inkling2/forward.zig b/zig/src/families/inkling2/forward.zig
+index 09821ce..9d2125b 100644
+--- a/zig/src/families/inkling2/forward.zig
++++ b/zig/src/families/inkling2/forward.zig
+@@ -1400,6 +1400,8 @@ pub const Forward = struct {
+             // TF_INKLING2_MOE_PIPE: one tiled experts call leaves its slot combine to pipedReduce
+             var pending: ?experts.Combine = null;
+             const piped = f.pipes(n) and b.expert_rows >= n and l.experts == .exl3;
++            const want_moe_bf16 = !piped and f.canRoceAr(n) and b.expert_rows >= n and l.experts == .exl3;
++            var moe_is_bf16 = false;
+             var r0: usize = 0;
+             while (r0 < n) : (r0 += b.expert_rows) {
+                 const w = @min(b.expert_rows, n - r0);
+@@ -1408,6 +1410,8 @@ pub const Forward = struct {
+                 switch (l.experts) {
+                     .exl3 => |ex| if (piped) {
+                         pending = try experts.runSplit(&f.m.experts, s, ex.layer, caps, ex.bits, b.normed + r0 * h * 2, h, .bf16, b.pick + sel, b.wts + sel, w, out + r0 * h * 4, b.exs);
++                    } else if (want_moe_bf16) {
++                        moe_is_bf16 = try experts.runMaybeBf16(&f.m.experts, s, ex.layer, caps, ex.bits, b.normed + r0 * h * 2, h, .bf16, b.pick + sel, b.wts + sel, w, out + r0 * h * 4, b.exs, true);
+                     } else try experts.run(&f.m.experts, s, ex.layer, caps, ex.bits, b.normed + r0 * h * 2, h, .bf16, b.pick + sel, b.wts + sel, w, out + r0 * h * 4, b.exs),
+                     .modelopt => |ml| if (f.decode)
+                         try modelopt.runF32Decode(&f.m.moe_modelopt.?, s, ml, caps, b.normed + r0 * h * 2, h, b.pick + sel, b.wts + sel, w, c.topk, out + r0 * h * 4, b.moe_modelopt_scratch)
+@@ -1426,7 +1430,10 @@ pub const Forward = struct {
+                 },
+                 else => {},
+             };
+-            const mo = if (pending) |cmb| (if (k.moe_half) try f.halfReduce(cmb, n, b.moe, b.ao) else try f.pipedReduce(cmb, n, b.moe, b.ao)) else try f.summed(b.moe, n, b.ao);
++            const mo: Parts = if (moe_is_bf16) blk: {
++                try f.exchange.nccl.group.?.allReduceBf16(f.stream, out, b.moe, n * h * 2);
++                break :blk .{ .x = b.moe, .parts = 1, .stride = 0, .bf16 = true };
++            } else if (pending) |cmb| (if (k.moe_half) try f.halfReduce(cmb, n, b.moe, b.ao) else try f.pipedReduce(cmb, n, b.moe, b.ao)) else try f.summed(b.moe, n, b.ao);
+             try ops.conv(k, s, .{ .hist = histAt(hs, i, 3), .x = mo.x, .parts = mo.parts, .part_stride = mo.stride, .x_bf16 = @intFromBool(mo.bf16), .state = cv[3], .w = l.mlp_conv, .resid = b.resid, .out = b.x, .round_in = @intFromBool(!mo.bf16), .c = @intCast(h), .rows = @intCast(n), .mode = 2, .segs = conv_segs, .state_stride = @intCast(3 * h) }, streams);
+         }
+         if (f.taps) |t| if (t.prenorm48) try f.tap(t, b.x, n, tap_layers.len - 1);
+-- 
+2.43.0
+

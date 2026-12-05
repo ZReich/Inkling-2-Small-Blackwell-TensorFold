@@ -1,0 +1,112 @@
+From 0ec2d94440841d8b07d92251f9b216307033dbfa Mon Sep 17 00:00:00 2001
+From: MiaAI-Lab <MiaAI-Lab@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 11:49:06 +0200
+Subject: [PATCH] 0026: inkling2-small codex's V4 review: tail merge keeps
+ cache marks, chances for greedy streams only, optional calibration
+
+From codex's (gpt-6.2-astra) sign-off review of panel V4:
+- TF_INKLING2_TAIL_MERGE: no split when the cache marks the end of the two-step pass. A mark at 8,192 of 8,875 rows gave
+  4,096 + 2,048 + 2,048 + 683, an extra pass with the same short tail.
+- DSpark chances: chancesFn returns false for sampled streams (temperature > 0). p is the chance that a draft is the
+  drafter's argmax, which only a greedy verify matches. Core's per-depth rates price sampled streams as before 0025.
+- TF_INKLING2_DSPARK_CALIB (default 0): a draft's chance is its p's measured landing rate (piecewise linear through
+  Phase 13C stage A's bins, greedy), not p itself. Stage A showed p overconfident below ~0.9 (p 0.55 lands 43%).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ zig/src/families/inkling2/dspark.zig | 20 +++++++++++++++++++-
+ zig/src/families/inkling2/engine.zig |  2 ++
+ zig/src/platform/environment.zig     |  1 +
+ 3 files changed, 22 insertions(+), 1 deletion(-)
+
+diff --git a/zig/src/families/inkling2/dspark.zig b/zig/src/families/inkling2/dspark.zig
+index 38ec4aa..ac2ed5b 100644
+--- a/zig/src/families/inkling2/dspark.zig
++++ b/zig/src/families/inkling2/dspark.zig
+@@ -295,6 +295,7 @@ pub const Drafter = struct {
+     debug: bool = false, // TF_INKLING2_DSPARK_DEBUG: each block's drafts and scales in the log
+     chances_on: bool = false, // TF_INKLING2_DSPARK_CHANCES: each draft's probability (logged with TF_INKLING2_VERIFY_TRACE)
+     grant: bool = false, // TF_INKLING2_DSPARK_GRANT: the depth rule prices verify rows by them (needs chances_on)
++    calib: bool = false, // TF_INKLING2_DSPARK_CALIB: a draft's chance from its p through calib_table, not p itself
+     sums: u64 = 0, // fp32 [max_batch][V / 4096]: tf_ink2s_lse_part's block sums
+     chance_dev: u64 = 0, // fp32 [max_batch][block]: the walk's chances
+     step_ms: f64 = 0, // a timed block's ms / depth: the depth rule prices a drafted round by it (fixed block)
+@@ -436,6 +437,7 @@ pub const Drafter = struct {
+         x.debug = try @import("sys").environment.read(bool, "TF_INKLING2_DSPARK_DEBUG", false);
+         x.chances_on = try @import("sys").environment.read(bool, "TF_INKLING2_DSPARK_CHANCES", true);
+         x.grant = x.chances_on and try @import("sys").environment.read(bool, "TF_INKLING2_DSPARK_GRANT", true);
++        x.calib = try @import("sys").environment.read(bool, "TF_INKLING2_DSPARK_CALIB", false);
+         if (split == null) {
+             x.chances_on = false; // the chance kernels follow the split pick (TP=2) only
+             x.grant = false;
+@@ -812,18 +814,34 @@ pub const Drafter = struct {
+ 
+     /// TF_INKLING2_DSPARK_GRANT: held draft i's chance of landing, its parents' included (the product of the drafter's
+     /// probabilities of drafts 0..i, the hold's download).
++    /// Only greedy streams: p is the chance that a draft is the drafter's argmax, which a greedy verify matches; a
++    /// sampled stream (temperature > 0) gets none, so the depth rule's per-depth rates price it.
+     fn chancesFn(ptr: *anyopaque, s: *Stream, out: []f64) anyerror!bool {
+         const x = self(ptr);
+         const l = x.lanes.getPtr(s) orelse return error.DraftStreamUnknown;
++        if (s.sampling) |sm| if (sm.temperature > 0) return false;
+         if (l.chance_n == 0 or out.len > l.chance_n) return false;
+         var run: f64 = 1;
+         for (out, l.chance[0..out.len]) |*o, c| {
+-            run *= @as(f64, c);
++            run *= if (x.calib) calibrated(c) else @as(f64, c);
+             o.* = run;
+         }
+         return true;
+     }
+ 
++    /// TF_INKLING2_DSPARK_CALIB: a reached draft's landing rate against its p, piecewise linear through the bins of
++    /// Phase 13C's stage A (16 calibration prompts, greedy): the drafter is overconfident below p ~ 0.9.
++    const calib_table = [_][2]f64{ .{ 0, 0 }, .{ 0.168, 0.080 }, .{ 0.251, 0.133 }, .{ 0.351, 0.226 }, .{ 0.452, 0.259 }, .{ 0.548, 0.429 }, .{ 0.650, 0.462 }, .{ 0.749, 0.544 }, .{ 0.851, 0.623 }, .{ 0.987, 0.894 }, .{ 1, 0.9 } };
++
++    fn calibrated(p32: f32) f64 {
++        const p: f64 = std.math.clamp(@as(f64, p32), 0, 1);
++        for (calib_table[1..], 1..) |hi, i| {
++            const lo = calib_table[i - 1];
++            if (p <= hi[0]) return lo[1] + (hi[1] - lo[1]) * (p - lo[0]) / (hi[0] - lo[0]);
++        }
++        return calib_table[calib_table.len - 1][1];
++    }
++
+     /// out [rows][w.n] = in [rows][w.k] . w^T: e4m3 rows on tensor cores for a hold's (bf16 out), cuBLASLt for
+     /// absorbed prompt rows, else row dots.
+     fn matmul(x: *Drafter, in: u64, rows: usize, w: Linear, out: u64, out_bf16: bool) !void {
+diff --git a/zig/src/families/inkling2/engine.zig b/zig/src/families/inkling2/engine.zig
+index 9adb898..bc63ff6 100644
+--- a/zig/src/families/inkling2/engine.zig
++++ b/zig/src/families/inkling2/engine.zig
+@@ -599,6 +599,7 @@ pub fn passAt(pass_rows: usize, at: usize, marks: []const u32) usize {
+ pub fn tailAt(pass_rows: usize, at: usize, marks: []const u32, len: usize) usize {
+     const n = passAt(pass_rows, at, marks);
+     if (n != 2 * prompt_rows or len <= at + n) return n;
++    for (marks) |m| if (m == at + n) return n; // the cache keeps the state at the pass's end: splitting adds a pass
+     const rest = len - at - n;
+     return if (rest < @import("experts.zig").prompt_from) prompt_rows else n;
+ }
+@@ -611,6 +612,7 @@ test "engine: the tail merge leaves no last pass under the tiled rows" {
+     try std.testing.expectEqual(@as(usize, 4096), tailAt(4096, 6144, &.{}, 8875)); // 2,731 rows: one pass
+     try std.testing.expectEqual(@as(usize, 4096), tailAt(4096, 0, &.{}, 3000));
+     try std.testing.expectEqual(@as(usize, 2048), tailAt(2048, 0, &.{}, 2100));
++    try std.testing.expectEqual(@as(usize, 4096), tailAt(4096, 4096, &.{8192}, 8875)); // a mark at the end: no split
+     // a walk over 8,875 rows: 4,096 + 2,048 + 2,731
+     var at: usize = 0;
+     var n: usize = 0;
+diff --git a/zig/src/platform/environment.zig b/zig/src/platform/environment.zig
+index f82912e..abbbf0b 100644
+--- a/zig/src/platform/environment.zig
++++ b/zig/src/platform/environment.zig
+@@ -208,6 +208,7 @@ pub const rules = [_]Rule{
+     .{ .name = "TF_INKLING2_DSPARK_CHANCES", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: the split DSpark drafter computes each greedy draft's probability, logged with TF_INKLING2_VERIFY_TRACE; the picks are unchanged; unset or blank is 1)" },
+     .{ .name = "TF_INKLING2_DSPARK_GRANT", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1, with TF_INKLING2_DSPARK_CHANCES=1: the depth rule prices verify rows by the drafts' chances; unset or blank is 1)" },
+     .{ .name = "TF_INKLING2_TAIL_MERGE", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: a prompt pass that would leave a last pass under the tiled expert kernels' rows takes one grid step instead; the tail rows' bits change; unset or blank is 0)" },
++    .{ .name = "TF_INKLING2_DSPARK_CALIB", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: verify grants price a draft by its p's measured landing rate, Phase 13C's table, not p; unset or blank is 0)" },
+     .{ .name = "TF_INKLING2_Q8_MERGE", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: a decode row's 8-bit q, gate, r, k and v projections in one grid, the same bits; unset or blank is 1)" },
+     .{ .name = "TF_INKLING2_L2_STAGE", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: decode calls stage each layer's 8-bit o and its router into L2 from the side stream in windows that move little memory; hints only, the same bits; unset or blank is 0)" },
+     .{ .name = "TF_INKLING2_L2_PREFETCH", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: decode calls prefetch the next layer's 8-bit q weight into L2 from the side stream after each layer's experts, at most half the L2; hints only, the same bits; unset or blank is 0)" },
+-- 
+2.43.0
+

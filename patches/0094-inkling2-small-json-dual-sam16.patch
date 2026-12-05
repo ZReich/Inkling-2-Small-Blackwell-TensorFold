@@ -1,0 +1,523 @@
+From 5804252218901ea83c579563469a7570b1e7eb9f Mon Sep 17 00:00:00 2001
+From: Zach Reichert <ZReich@users.noreply.github.com>
+Date: Fri, 4 Dec 2026 05:06:59 +0000
+Subject: [PATCH] 0094: inkling2-small: window_rows=16 + dual raw/JSON-escaped
+ copy proposer (EXP-031, TF_INKLING2_JSON_COPY)
+
+---
+ zig/src/families/inkling2/engine.zig    |   4 +-
+ zig/src/families/inkling2/json_copy.zig | 283 ++++++++++++++++++++++++
+ zig/src/families/inkling2/lanes.zig     |  50 ++++-
+ zig/src/families/inkling2/native.zig    |  20 ++
+ zig/src/native/cuda.zig                 |   4 +
+ zig/src/native/cuda_startup_phase.zig   |   3 +
+ zig/src/platform/environment.zig        |   1 +
+ 7 files changed, 362 insertions(+), 3 deletions(-)
+ create mode 100644 zig/src/families/inkling2/json_copy.zig
+
+diff --git a/zig/src/families/inkling2/engine.zig b/zig/src/families/inkling2/engine.zig
+index 83e992b..ca65497 100644
+--- a/zig/src/families/inkling2/engine.zig
++++ b/zig/src/families/inkling2/engine.zig
+@@ -19,10 +19,10 @@ pub const prompt_rows = 2048;
+ /// TF_INKLING2_PROMPT_ROWS: a prompt pass takes up to two chunks (two grid steps) in one forward when no mark the
+ /// cache keeps falls between them; the grid, the marks and every kept state stay prompt_rows'.
+ pub const wide_rows = 2 * prompt_rows;
+-pub const window_rows = 8;
++pub const window_rows = 16;
+ /// A shared decode forward's streams and rows at most.
+ pub const max_shared = 16;
+-pub const shared_rows = max_shared * window_rows;
++pub const shared_rows = 128;
+ /// Partial slots a prompt call writes: 2,048 rows over 8 global chunks, up to 16 (256K) when the window reaches
+ /// past 128K; deeper calls attend in query stripes on global layers (forward.stripeRows).
+ const prompt_parts_min = 8;
+diff --git a/zig/src/families/inkling2/json_copy.zig b/zig/src/families/inkling2/json_copy.zig
+new file mode 100644
+index 0000000..cac6adc
+--- /dev/null
++++ b/zig/src/families/inkling2/json_copy.zig
+@@ -0,0 +1,283 @@
++//! Dual raw + JSON-escaped prompt suffix proposer for TF_INKLING2_JSON_COPY (matches escaped JSON copies).
++const std = @import("std");
++const Allocator = std.mem.Allocator;
++const core = @import("core");
++const lanes = @import("lanes");
++const Proposer = lanes.proposer.Proposer;
++const SuffixLookup = lanes.SuffixLookup;
++
++const ngram: usize = 3;
++const max_extension: i64 = 64;
++const max_prompt_tokens: usize = 16384;
++const silence_rounds: i64 = 16;
++const silence_window: usize = 4;
++const Key = [ngram]u32;
++
++pub const Context = struct {
++    gpa: Allocator,
++    tok: core.tokenizer.Tokenizer,
++    min_match: i64 = 6,
++
++    pub fn init(gpa: Allocator, io: std.Io, dir: []const u8) !*Context {
++        const ctx = try gpa.create(Context);
++        errdefer gpa.destroy(ctx);
++        ctx.* = .{
++            .gpa = gpa,
++            .tok = try core.tokenizer.loadTokenizer(io, gpa, dir),
++        };
++        return ctx;
++    }
++
++    pub fn deinit(ctx: *Context) void {
++        ctx.tok.deinit();
++        ctx.gpa.destroy(ctx);
++    }
++
++    pub fn make(raw_ctx: *anyopaque, gpa: Allocator, prompt: []const u32, _: []const u32) anyerror!Proposer {
++        const ctx: *const Context = @ptrCast(@alignCast(raw_ctx));
++        const d = try gpa.create(DualProposer);
++        errdefer gpa.destroy(d);
++        d.* = try DualProposer.init(gpa, ctx, prompt);
++        return d.proposer();
++    }
++
++    pub fn free(_: *anyopaque, p: Proposer) void {
++        const d: *DualProposer = @ptrCast(@alignCast(p.ptr));
++        const gpa = d.gpa;
++        d.deinit();
++        gpa.destroy(d);
++    }
++};
++
++pub const DualProposer = struct {
++    gpa: Allocator,
++    ctx: *const Context,
++    prompt_src: []const u32,
++    raw: SuffixLookup,
++    json_tokens: []u32 = &.{},
++    json_index: std.AutoHashMapUnmanaged(Key, std.ArrayList(u32)) = .empty,
++    json_built: bool = false,
++    json_recent: std.ArrayList(i64) = .empty,
++    json_silent_for: i64 = 0,
++    out: std.ArrayList(u32) = .empty,
++    last_source: enum { none, raw, json } = .none,
++    last_match: i64 = 0,
++    last_end: usize = 0,
++
++    pub fn init(gpa: Allocator, ctx: *const Context, prompt: []const u32) !DualProposer {
++        return .{
++            .gpa = gpa,
++            .ctx = ctx,
++            .prompt_src = prompt,
++            .raw = try SuffixLookup.init(gpa, .{ .min_match = ctx.min_match }),
++        };
++    }
++
++    pub fn deinit(d: *DualProposer) void {
++        d.raw.deinit();
++        var it = d.json_index.valueIterator();
++        while (it.next()) |list| list.deinit(d.gpa);
++        d.json_index.deinit(d.gpa);
++        if (d.json_tokens.len > 0) d.gpa.free(d.json_tokens);
++        d.json_recent.deinit(d.gpa);
++        d.out.deinit(d.gpa);
++    }
++
++    pub fn proposer(d: *DualProposer) Proposer {
++        return .{ .ptr = d, .vtable = &vtable };
++    }
++
++    pub const vtable: Proposer.VTable = .{
++        .propose = proposeFn,
++        .propose_after = afterFn,
++        .last_match = lastMatchFn,
++        .last_end = lastEndFn,
++        .observe = observeFn,
++    };
++
++    fn proposeFn(ptr: *anyopaque, context: []const u32, max_draft: i64) anyerror![]const u32 {
++        const d: *DualProposer = @ptrCast(@alignCast(ptr));
++        return d.proposeAfter(context, &.{}, max_draft);
++    }
++
++    fn afterFn(ptr: *anyopaque, history: []const u32, tail: []const u32, max_draft: i64) anyerror![]const u32 {
++        const d: *DualProposer = @ptrCast(@alignCast(ptr));
++        return d.proposeAfter(history, tail, max_draft);
++    }
++
++    fn lastMatchFn(ptr: *anyopaque) i64 {
++        const d: *DualProposer = @ptrCast(@alignCast(ptr));
++        return d.last_match;
++    }
++
++    fn lastEndFn(ptr: *anyopaque) usize {
++        const d: *DualProposer = @ptrCast(@alignCast(ptr));
++        return d.last_end;
++    }
++
++    fn observeFn(ptr: *anyopaque, proposed: i64, accepted: i64) void {
++        const d: *DualProposer = @ptrCast(@alignCast(ptr));
++        switch (d.last_source) {
++            .raw => d.raw.observe(proposed, accepted) catch {},
++            .json => d.observeJson(proposed, accepted),
++            .none => {},
++        }
++    }
++
++    fn observeJson(d: *DualProposer, proposed: i64, accepted: i64) void {
++        if (proposed <= 0) return;
++        d.json_recent.append(d.gpa, accepted) catch return;
++        if (d.json_recent.items.len > silence_window) _ = d.json_recent.orderedRemove(0);
++        if (d.json_recent.items.len < silence_window) return;
++        for (d.json_recent.items) |acc| if (acc > 0) return;
++        d.json_silent_for = silence_rounds;
++        d.json_recent.clearRetainingCapacity();
++    }
++
++    fn hasJsonCue(d: *const DualProposer, history: []const u32, tail: []const u32) bool {
++        const total = history.len + tail.len;
++        if (total <= d.prompt_src.len) return false;
++        const gen = total - d.prompt_src.len;
++        const scan = @min(gen, 16);
++        const start = total - scan;
++        var prev_bs = false;
++        for (start..total) |i| {
++            const id = joined(history, tail, i);
++            const piece = d.ctx.tok.id_to_token.get(id) orelse {
++                prev_bs = false;
++                continue;
++            };
++            if (std.mem.indexOf(u8, piece, "\\n") != null or std.mem.indexOf(u8, piece, "\\\"") != null) return true;
++            if (prev_bs and piece.len > 0 and (piece[0] == 'n' or piece[0] == '"')) return true;
++            prev_bs = piece.len > 0 and piece[piece.len - 1] == '\\';
++        }
++        return false;
++    }
++
++    fn buildJsonIndex(d: *DualProposer) void {
++        d.json_built = true;
++        if (d.prompt_src.len < ngram + 1) return;
++        const slice = if (d.prompt_src.len > max_prompt_tokens)
++            d.prompt_src[d.prompt_src.len - max_prompt_tokens ..]
++        else
++            d.prompt_src;
++        const decoded = d.ctx.tok.decode(d.gpa, slice, true) catch return;
++        defer d.gpa.free(decoded);
++        const escaped = jsonEscape(d.gpa, decoded) catch return;
++        defer d.gpa.free(escaped);
++        const ids = d.ctx.tok.encodePlain(d.gpa, escaped) catch return;
++        if (ids.len < ngram + 1) {
++            d.gpa.free(ids);
++            return;
++        }
++        d.json_tokens = ids;
++        var pos: usize = ngram - 1;
++        while (pos < ids.len) : (pos += 1) {
++            var k: Key = undefined;
++            @memcpy(&k, ids[pos + 1 - ngram .. pos + 1]);
++            const got = d.json_index.getOrPut(d.gpa, k) catch return;
++            if (!got.found_existing) got.value_ptr.* = .empty;
++            got.value_ptr.append(d.gpa, @intCast(pos)) catch return;
++        }
++    }
++
++    fn matchJson(d: *DualProposer, history: []const u32, tail: []const u32, max_draft: i64) !struct { len: i64, end: usize } {
++        if (d.json_silent_for > 0) {
++            d.json_silent_for -= 1;
++            return .{ .len = 0, .end = 0 };
++        }
++        if (d.json_tokens.len < ngram + 1) return .{ .len = 0, .end = 0 };
++        const total = history.len + tail.len;
++        if (total < ngram) return .{ .len = 0, .end = 0 };
++        var k: Key = undefined;
++        for (0..ngram) |j| k[j] = joined(history, tail, total - ngram + j);
++        const positions = (d.json_index.get(k) orelse return .{ .len = 0, .end = 0 }).items;
++        var best_end: usize = 0;
++        var best_len: i64 = 0;
++        var i = positions.len;
++        while (i > 0) {
++            i -= 1;
++            const end: usize = positions[i] + 1;
++            if (end >= d.json_tokens.len) continue;
++            var length: i64 = 0;
++            while (length < max_extension and length < end and length < total and
++                d.json_tokens[end - 1 - @as(usize, @intCast(length))] == joined(history, tail, total - 1 - @as(usize, @intCast(length))))
++            {
++                length += 1;
++            }
++            if (length > best_len) {
++                best_len = length;
++                best_end = end;
++                if (length >= max_extension) break;
++            }
++        }
++        if (best_len < d.ctx.min_match or max_draft <= 0) return .{ .len = best_len, .end = best_end };
++        return .{ .len = best_len, .end = best_end };
++    }
++
++    pub fn proposeAfter(d: *DualProposer, history: []const u32, tail: []const u32, max_draft: i64) ![]const u32 {
++        d.out.clearRetainingCapacity();
++        d.last_source = .none;
++        d.last_match = 0;
++        d.last_end = 0;
++        if (max_draft <= 0) return d.out.items;
++        const raw_res = try d.raw.proposeAfter(history, tail, max_draft);
++        const raw_len = d.raw.last_match;
++        if (raw_res.len >= @as(usize, @intCast(max_draft)) and raw_len >= d.raw.params.confident_match) {
++            d.last_source = .raw;
++            d.last_match = raw_len;
++            d.last_end = d.raw.last_end;
++            return raw_res;
++        }
++        if (!d.json_built and raw_res.len == 0 and d.hasJsonCue(history, tail)) d.buildJsonIndex();
++        if (d.json_built and d.json_tokens.len >= ngram + 1) {
++            const jm = try d.matchJson(history, tail, max_draft);
++            if (jm.len >= d.ctx.min_match and (raw_res.len == 0 or jm.len > raw_len)) {
++                const count = @min(d.json_tokens.len - jm.end, @as(usize, @intCast(max_draft)));
++                if (count > 0) {
++                    try d.out.appendSlice(d.gpa, d.json_tokens[jm.end..][0..count]);
++                    d.last_source = .json;
++                    d.last_match = jm.len;
++                    d.last_end = jm.end;
++                    return d.out.items;
++                }
++            }
++        }
++        if (raw_res.len > 0) {
++            d.last_source = .raw;
++            d.last_match = raw_len;
++            d.last_end = d.raw.last_end;
++            return raw_res;
++        }
++        d.last_match = raw_len;
++        return d.out.items;
++    }
++
++    fn joined(history: []const u32, tail: []const u32, i: usize) u32 {
++        return if (i < history.len) history[i] else tail[i - history.len];
++    }
++};
++
++pub fn jsonEscape(gpa: Allocator, input: []const u8) ![]u8 {
++    var out: std.ArrayList(u8) = .empty;
++    errdefer out.deinit(gpa);
++    try out.ensureTotalCapacity(gpa, input.len + input.len / 8);
++    for (input) |c| {
++        switch (c) {
++            '"' => try out.appendSlice(gpa, "\\\""),
++            '\\' => try out.appendSlice(gpa, "\\\\"),
++            '\n' => try out.appendSlice(gpa, "\\n"),
++            '\r' => try out.appendSlice(gpa, "\\r"),
++            '\t' => try out.appendSlice(gpa, "\\t"),
++            else => try out.append(gpa, c),
++        }
++    }
++    return out.toOwnedSlice(gpa);
++}
++
++test "jsonEscape escapes quotes, backslashes, newlines, tabs" {
++    const gpa = std.testing.allocator;
++    const got = try jsonEscape(gpa, "a=\"b\\c\"\n\td");
++    defer gpa.free(got);
++    try std.testing.expectEqualStrings("a=\\\"b\\\\c\\\"\\n\\td", got);
++}
+diff --git a/zig/src/families/inkling2/lanes.zig b/zig/src/families/inkling2/lanes.zig
+index c9b3a02..02b78d6 100644
+--- a/zig/src/families/inkling2/lanes.zig
++++ b/zig/src/families/inkling2/lanes.zig
+@@ -72,8 +72,8 @@ pub const Lanes = struct {
+     /// several streams' windows in one shared forward.
+     pub fn facts(self: *const Lanes) lanes.Model {
+         _ = self;
+-        const lone = costs.read("TF_INKLING2_LONE_COSTS", &costs.lone);
+         const shared = costs.read("TF_INKLING2_SHARED_COSTS", &costs.shared);
++        const lone = costs.extend(costs.read("TF_INKLING2_LONE_COSTS", &costs.lone), shared, &costs.lone, max_rows);
+         // TF_INKLING2_COPY_DRAFTS (opt-in): core's verified context copies, priced against the stream's own plain
+         // rounds; the target verifies every copied token, so greedy output keeps its bits
+         const copies = @import("sys").environment.read(bool, "TF_INKLING2_COPY_DRAFTS", false) catch false;
+@@ -83,6 +83,7 @@ pub const Lanes = struct {
+             .shared_costs = shared,
+             .copy_drafts = copies,
+             .copy_guard = copies,
++            .first_copy_rows = 8,
+             .exact_width = max_rows,
+             .gpu_tokens = false,
+             .speculate = false,
+@@ -439,6 +440,53 @@ const costs = struct {
+         return out[0..n];
+     }
+ 
++    fn lookup(table: []const lanes.config.Cost, w: u32) ?f64 {
++        for (table) |c| if (c.width == w) return c.ms;
++        return null;
++    }
++
++    fn interp(a: []const lanes.config.Cost, b: []const lanes.config.Cost, w: u32) ?f64 {
++        var lo: ?lanes.config.Cost = null;
++        var hi: ?lanes.config.Cost = null;
++        var second: ?lanes.config.Cost = null;
++        for ([_][]const lanes.config.Cost{ a, b }) |tbl| for (tbl) |c| {
++            if (c.width == w) return c.ms;
++            if (c.width < w) {
++                if (lo == null or c.width > lo.?.width) {
++                    second = lo;
++                    lo = c;
++                } else if (c.width < lo.?.width and (second == null or c.width > second.?.width)) {
++                    second = c;
++                }
++            } else if (hi == null or c.width < hi.?.width) {
++                hi = c;
++            }
++        };
++        if (lo != null and hi != null) {
++            const t = @as(f64, @floatFromInt(w - lo.?.width)) / @as(f64, @floatFromInt(hi.?.width - lo.?.width));
++            return lo.?.ms + t * (hi.?.ms - lo.?.ms);
++        }
++        if (lo != null and second != null) {
++            const slope = @max(0.0, (lo.?.ms - second.?.ms) / @as(f64, @floatFromInt(lo.?.width - second.?.width)));
++            return lo.?.ms + slope * @as(f64, @floatFromInt(w - lo.?.width));
++        }
++        return null;
++    }
++
++    fn extend(base: []const lanes.config.Cost, shared_t: []const lanes.config.Cost, out: *[64]lanes.config.Cost, limit: u32) []const lanes.config.Cost {
++        if (base.len == 0) return base;
++        var n = base.len;
++        var w: u32 = 1;
++        while (w <= limit and n < out.len) : (w += 1) {
++            if (lookup(out[0..n], w) != null) continue;
++            if (interp(out[0..n], shared_t, w)) |ms| {
++                out[n] = .{ .width = w, .ms = ms };
++                n += 1;
++            }
++        }
++        return out[0..n];
++    }
++
+     fn bad(name: []const u8, text: []const u8) []const lanes.config.Cost {
+         std.log.warn("inkling2: {s}={s} is not rows:ms pairs; ignored", .{ name, text });
+         return &.{};
+diff --git a/zig/src/families/inkling2/native.zig b/zig/src/families/inkling2/native.zig
+index 69d0586..585d765 100644
+--- a/zig/src/families/inkling2/native.zig
++++ b/zig/src/families/inkling2/native.zig
+@@ -12,6 +12,7 @@ const ink_lanes = @import("lanes.zig");
+ const pictures = @import("pictures.zig");
+ const tower = @import("vision.zig");
+ const dspark = @import("dspark.zig");
++const json_copy = @import("json_copy.zig");
+ 
+ pub const model_type = "inkling2";
+ pub const formats: []const []const u8 = &.{ "exl3", "modelopt-nvfp4", "modelopt-mixed" };
+@@ -43,6 +44,11 @@ pub const Options = struct {
+ pub const default_image_tokens: u32 = pictures.default_image_tokens;
+ /// The smallest room among the other ranks and whose it is.
+ pub const Peer = struct { bytes: u64, rank: usize };
++pub const Proposers = struct {
++    ctx: *anyopaque,
++    make: *const fn (*anyopaque, std.mem.Allocator, []const u32, []const u32) anyerror!lanes.proposer.Proposer,
++    free: *const fn (*anyopaque, lanes.proposer.Proposer) void,
++};
+ 
+ pub const Loaded = struct {
+     backend: lanes.backend.Backend,
+@@ -56,6 +62,7 @@ pub const Loaded = struct {
+     peer_room: ?Peer = null,
+     target: *anyopaque, // the prompt cache keeps this rank group's states (snap_*)
+     vision: ?*pictures.Offer = null, // the server's image offer (rank 0's processor and limits)
++    proposers: ?Proposers = null,
+ };
+ 
+ /// The tower's bytes on this rank: rank 0 holds it, its tensors plus scratch for a picture at the cap.
+@@ -105,6 +112,7 @@ const Owned = struct {
+     link: ?follow.Link = null,
+     lanes: ink_lanes.Lanes,
+     offer: ?*pictures.Offer = null,
++    json_ctx: ?*json_copy.Context = null,
+     dir: []const u8 = "", // the target's folder: its config's mtp_config and its whole head for the drafter
+ };
+ 
+@@ -190,6 +198,16 @@ fn openRank(gpa: std.mem.Allocator, io: std.Io, ctx: *const cuda.Context, dir: [
+     own.lanes = .{ .x = .{ .e = own.e, .link = &own.link.? } };
+     own.dir = try gpa.dupe(u8, dir);
+     if (lim) |l| own.offer = try pictures.Offer.init(gpa, io, l);
++    const env = @import("sys").environment;
++    const use_json = (env.read(bool, "TF_INKLING2_COPY_DRAFTS", false) catch false) and
++        (env.read(bool, "TF_INKLING2_JSON_COPY", false) catch false);
++    if (use_json) {
++        own.json_ctx = json_copy.Context.init(gpa, io, dir) catch |err| blk: {
++            std.log.warn("inkling2: TF_INKLING2_JSON_COPY off ({s})", .{@errorName(err)});
++            break :blk null;
++        };
++        if (own.json_ctx != null) std.log.info("inkling2: TF_INKLING2_JSON_COPY=1 (dual raw + JSON-escaped suffix proposer, window={d})", .{ink_lanes.max_rows});
++    }
+     return .{
+         .backend = own.lanes.backend(),
+         .facts = own.lanes.facts(),
+@@ -201,6 +219,7 @@ fn openRank(gpa: std.mem.Allocator, io: std.Io, ctx: *const cuda.Context, dir: [
+         .peer_room = peer,
+         .target = own,
+         .vision = own.offer,
++        .proposers = if (own.json_ctx) |jc| .{ .ctx = jc, .make = json_copy.Context.make, .free = json_copy.Context.free } else null,
+     };
+ }
+ 
+@@ -313,6 +332,7 @@ fn close(ptr: *anyopaque) void {
+ 
+ fn release(own: *Owned) void {
+     if (own.dir.len > 0) own.gpa.free(own.dir);
++    if (own.json_ctx) |jc| jc.deinit();
+     if (own.offer) |v| v.deinit();
+     if (own.link) |*l| l.deinit();
+     own.e.deinit();
+diff --git a/zig/src/native/cuda.zig b/zig/src/native/cuda.zig
+index 82fcbef..8db7661 100644
+--- a/zig/src/native/cuda.zig
++++ b/zig/src/native/cuda.zig
+@@ -75,6 +75,7 @@ pub const Host = struct { // One loaded model behind the lane host: everything t
+     dir: []u8 = &.{}, // the model folder the learner writes its lessons into
+     follow_fn: ?*const fn (*anyopaque) anyerror!void = null,
+     health: ?api.HealthSource = null,
++    proposers: @FieldType(api.LaneHost, "proposers") = null,
+     startup_phase: @import("cuda_startup_phase.zig").Hook = null,
+     recording: ?*record.Recording = null, // --record: the recorder in front of the family's backend
+     witness: ?*cuda_witness.Witness = null, // --execution-witness on its first path, closed before the family
+@@ -460,6 +461,9 @@ fn openWith(comptime F: type, a: Allocator, gpa: Allocator, io: std.Io, asked: a
+     const bench = if (@hasDecl(F, "benchmark")) F.benchmark(loaded.ctx) else api.Benchmark{ .ranks = 1 };
+     h.witness = cuda_witness.bound(F, witness, loaded, &g.ctx, .{ @intCast(window), @intCast(streams), @intCast(segments) });
+     const readouts: ?lanes.readout.Info = if (@hasField(@TypeOf(loaded), "readouts")) loaded.readouts else null;
++    if (@hasField(@TypeOf(loaded), "proposers")) if (loaded.proposers) |ps| {
++        h.proposers = .{ .ctx = ps.ctx, .make = ps.make, .free = ps.free };
++    };
+     try h.serve(io, served.facts, loaded.rows, familyInfo(F, .{
+         .benchmark_ranks = bench.ranks,
+         .benchmark_group = bench.group,
+diff --git a/zig/src/native/cuda_startup_phase.zig b/zig/src/native/cuda_startup_phase.zig
+index 6a680b3..0deb006 100644
+--- a/zig/src/native/cuda_startup_phase.zig
++++ b/zig/src/native/cuda_startup_phase.zig
+@@ -37,6 +37,9 @@ pub fn serve(h: anytype, io: std.Io, facts: lanes.Model, rows: u32, info: api.In
+     h.host.warm_quiet = if (info.warm_turns) warm_quiet else 0;
+     if (h.lone != null) h.host.lone = .{ .ctx = h, .run = callbacks.loneRun, .sampled = true, .logprobs = h.inner.vtable.first_row != null, .structures = h.inner.vtable.first_masked != null, .min_budget = nemotron.native.lone_min_budget, .resumes = true };
+     if (h.learn != null) h.host.learner = callbacks.learner(h);
++    if (@hasField(@TypeOf(h.*), "proposers")) if (h.proposers) |ps| {
++        h.host.proposers = ps;
++    };
+     kv_pages.install(&h.kv, &h.host); // the pool's first census, before the engine thread owns the pool
+     errdefer kv_pages.unwatch(&h.kv); // a host that never starts leaves the pool reporting to no one
+     if (h.kv_count) |p| try h.host.countPool(p);
+diff --git a/zig/src/platform/environment.zig b/zig/src/platform/environment.zig
+index 70567b2..a6c378c 100644
+--- a/zig/src/platform/environment.zig
++++ b/zig/src/platform/environment.zig
+@@ -235,6 +235,7 @@ pub const rules = [_]Rule{
+     .{ .name = "TF_INKLING2_EXL3_DEC_SWAP", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: tf_exl3_grouped_dec_1's grid takes the column block on x and the item on y, the same work and sums a CTA; unset or blank is 0)" },
+     .{ .name = "TF_INKLING2_MOE_HALF", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: at two ranks a prompt call's experts swap runs whole on the side stream beside the slot combine of the rank's own rows, the same bits; unset or blank is 0)" },
+     .{ .name = "TF_INKLING2_COPY_DRAFTS", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: verified context copies of the stream's history, priced against its plain rounds; a copy ahead takes the round and DSpark holds no drafts for it; greedy output keeps its bits; unset or blank is 0)" },
++    .{ .name = "TF_INKLING2_JSON_COPY", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: dual raw + JSON-escaped prompt suffix index for TF_INKLING2_COPY_DRAFTS; unset or blank is 0)" },
+     .{ .name = "TF_INKLING2_DOWN_FUSE", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: a tiled prompt experts call's down sums each row's 8 slots in its epilogue, completion counters a row and 256-column block, tf_exl3_slots_combine's order; the same bits; unset or blank is 1)" },
+     .{ .name = "TF_INKLING2_PROMPT_NB", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: the 64-member tiled prompt experts kernels with the item's 16-member block count fixed at compile time; the same bits; unset or blank is 1)" },
+     .{ .name = "TF_INKLING2_EXL3_NO_SLOT_ROWS", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: grouped expert calls with routing weights skip the dead fp32 slot-row stores of the down epilogue, tf_exl3_down_combine_nd; the same bits; unset or blank is 0)" },
+-- 
+2.43.0
+

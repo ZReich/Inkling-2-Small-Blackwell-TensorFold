@@ -1,0 +1,82 @@
+From 83eb7d9647348d3172a637569b941bf598b7bb2e Mon Sep 17 00:00:00 2001
+From: MiaAI-Lab <MiaAI-Lab@users.noreply.github.com>
+Date: Tue, 1 Dec 2026 17:07:02 +0200
+Subject: [PATCH] 0073: extend dense MXFP8 prefill to a.r (reusing xb) and
+ register Wave 3 env flags
+
+---
+ zig/src/families/inkling2/forward.zig | 10 ++++++----
+ zig/src/platform/environment.zig      |  2 ++
+ 2 files changed, 8 insertions(+), 4 deletions(-)
+
+diff --git a/zig/src/families/inkling2/forward.zig b/zig/src/families/inkling2/forward.zig
+index b6189d9..08f69cb 100644
+--- a/zig/src/families/inkling2/forward.zig
++++ b/zig/src/families/inkling2/forward.zig
+@@ -130,12 +130,12 @@ pub const Q8Prompt = struct {
+         for (&q.slots) |*b| b.free();
+     }
+ 
+-    /// Layer `l`'s projections expanded into slot `slot` on `s` (q/gate and optionally o to MXFP8 when enabled).
++    /// Layer `l`'s projections expanded into slot `slot` on `s` (q/r/gate and optionally o to MXFP8 when enabled).
+     fn expand(q: *const Q8Prompt, k: *const ops.Kernels, s: cuda.Stream, l: *const weights.Layer, slot: usize, mxfp8_qg: bool, mxfp8_o: bool) !void {
+         inline for (weights.q8_order, 0..) |name, i| {
+             const w = @field(l.attn, name).q8;
+             const dst = q.slots[slot].ptr + q.offs[i];
+-            if ((mxfp8_qg and (i == 0 or i == 4)) or (mxfp8_o and i == 5)) {
++            if ((mxfp8_qg and (i == 0 or i == 3 or i == 4)) or (mxfp8_o and i == 5)) {
+                 try ops.q8ToMxfp8(k, s, w, dst, dst + std.mem.alignForward(usize, @as(usize, w.n) * w.k, 256));
+             } else {
+                 std.debug.assert(@as(usize, w.n) * w.k * 2 <= q.room[i]);
+@@ -1262,7 +1262,7 @@ pub const Forward = struct {
+             try sd.fork.record(s);
+             try ss.wait(sd.fork);
+             if (!merged) {
+-                try f.proj(ss, &sd.dense, a.r, null, exAt(qp, i, 3), xq, n, b.r, .bf16);
++                if (!mxfp8_qg) try f.proj(ss, &sd.dense, a.r, null, exAt(qp, i, 3), xq, n, b.r, .bf16);
+                 try f.proj(ss, &sd.dense, a.k, null, exAt(qp, i, 1), xk, n, b.kf, .f32);
+                 try f.proj(ss, &sd.dense, a.v, null, exAt(qp, i, 2), xv, n, b.vf, .f32);
+             }
+@@ -1285,8 +1285,10 @@ pub const Forward = struct {
+                 const g = &f.m.bf16_gemm.?;
+                 const xb = try g.quantizeX(k, s, xq, n, h);
+                 const wq = a.q.q8;
++                const wr = a.r.q8;
+                 const wg = a.gate.q8;
+                 try g.runMxfp8(s, n, wq.n, wq.k, xb.q, xb.s, qp.?.at(i % 2, 0), qp.?.scaleAt(i % 2, 0, wq), b.q);
++                try g.runMxfp8(s, n, wr.n, wr.k, xb.q, xb.s, qp.?.at(i % 2, 3), qp.?.scaleAt(i % 2, 3, wr), b.r);
+                 try g.runMxfp8(s, n, wg.n, wg.k, xb.q, xb.s, qp.?.at(i % 2, 4), qp.?.scaleAt(i % 2, 4, wg), b.gate);
+             } else {
+                 try f.dense8(a.q, if (a.fp8) |q| q.q else null, exAt(qp, i, 0), xq, n, b.q, .bf16);
+@@ -1321,7 +1323,7 @@ pub const Forward = struct {
+                 try kernels.prep(&f.m.attn, s, rows, lay_i, prep, .{ b.q, b.kraw, b.vraw, b.r }, .{ a.q_scale, a.rel_scale }, b.qo, b.relo, st.cache(i));
+             }
+             // TF_INKLING2_REL_FUSED: a sliding prompt call's attention makes its biases in the tile (the same bits);
+-            // decode and verify calls keep the table
++            // decode and verify calls keep the table (47.7 KB smem db4r lowers occupancy on small decode batches)
+             const rp: ?[2]u64 = if (!f.decode and !global and kernels.fusesRel(&f.m.attn, st.cache(i))) .{ b.relo, a.rel_proj } else null;
+             if (rp == null) try kernels.relTable(&f.m.attn, s, rows, b.relo, a.rel_proj, b.tab);
+             if (p.stripe == 0) {
+diff --git a/zig/src/platform/environment.zig b/zig/src/platform/environment.zig
+index bf3b4ec..a255c11 100644
+--- a/zig/src/platform/environment.zig
++++ b/zig/src/platform/environment.zig
+@@ -194,6 +194,7 @@ pub const rules = [_]Rule{
+     .{ .name = "TF_INKLING2_EXL3_PROMPT_MXFP8", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1 on sm_120+, lossy: EXL3 mcg prompt K4/K6 gate/up quantize shared rotated inputs to per-row UE8M0 E4M3 and run Blackwell m16n8k32 MXFP8 MMA; unset or blank is 0)" },
+     .{ .name = "TF_INKLING2_DSPARK_FP8", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: DSpark's layers, draft head and folded Markov head read e4m3 row-scaled copies, drafts alone; unset or blank is 1)" },
+     .{ .name = "TF_INKLING2_DSPARK_Q4", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1 on sm_80+ with DSpark FP8: compress DSpark's 5 layers and split draft head to group-128 symmetric INT4 with coalesced Tensor Core GEMM; drafts alone, target verifies every token; unset or blank is 1)" },
++    .{ .name = "TF_INKLING2_DSPARK_WALK_GRAPH", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: capture DSpark walkBatch in a CUDA graph keyed by (B, deepest_n); unset or blank is 1)" },
+     .{ .name = "TF_INKLING2_DSPARK_TP2", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1 at two ranks: the DSpark drafter splits its heads, key heads and intermediate rows over both ranks as the target does, scores draft logits on each rank's resident head rows and picks over the ranks' (value, id) pairs; 0: rank 0 drafts alone with its own whole-vocabulary head; unset or blank is 1 at two ranks, 0 otherwise)" },
+     .{ .name = "TF_INKLING2_LINK_TRACE", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: every rank logs each step rank 0 sends over the link or this rank receives: kind, ids, depth, a, slot; unset or blank is 0)" },
+     .{ .name = "TF_INKLING2_LINK_ENVELOPE", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: pack header + up to 80 ids into one 384-byte broadcast envelope instead of two broadcasts; unset or blank is 1)" },
+@@ -217,6 +218,7 @@ pub const rules = [_]Rule{
+     .{ .name = "TF_INKLING2_MIX_PRE", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: each completed residual block's rr and later mix scores are made once, tf_ink2_mix_pre, and wide mixes read them, tf_ink2_mix_rows_pre; the same bits; unset or blank is 1)" },
+     .{ .name = "TF_INKLING2_REL_FUSED", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: sliding prompt calls on int4 caches make their rel biases inside attention, tf_ink2_attn_db4r, with no bias table; the same bits; unset or blank is 1)" },
+     .{ .name = "TF_INKLING2_FA2_SLIDING", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: single-stream sliding prompt calls on int4 caches run single-pass FA2 with fused sink/Hadamard/gate epilogue, tf_ink2_attn_sl_prompt4; unset or blank is 1)" },
++    .{ .name = "TF_INKLING2_PROMPT4_FP8", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1 on sm_89+: global int4 prompt attention runs Blackwell native FP8 E4M3 m16n8k32, tf_ink2_attn_prompt4_fp8; unset or blank is 1)" },
+     .{ .name = "TF_INKLING2_EXL3_TAIL_CORE", .scope = .inkling2, .kind = .u32, .forms = "0 to 3 (bit 1: grouped prompt calls above 16 rows run gate/up on core's 128-column tf_exl3_grouped_1, bit 2: down; the same z; unset or blank is 0)" },
+     .{ .name = "TF_INKLING2_EXL3_DEC_SWAP", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: tf_exl3_grouped_dec_1's grid takes the column block on x and the item on y, the same work and sums a CTA; unset or blank is 0)" },
+     .{ .name = "TF_INKLING2_MOE_HALF", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: at two ranks a prompt call's experts swap runs whole on the side stream beside the slot combine of the rank's own rows, the same bits; unset or blank is 0)" },
+-- 
+2.43.0
+

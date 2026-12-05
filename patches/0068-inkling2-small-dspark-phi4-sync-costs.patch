@@ -1,0 +1,280 @@
+From 90cb2a38aec9a60fc4d43c2fe098f1f398c8fc43 Mon Sep 17 00:00:00 2001
+From: MiaAI-Lab <MiaAI-Lab@users.noreply.github.com>
+Date: Tue, 1 Dec 2026 15:24:01 +0200
+Subject: [PATCH] 0068: DSpark phi4 INT4-g128 vocab4_pick, single-sync
+ holdFn/heldFn, wire hold_costs
+
+---
+ zig/kernels/cuda/inkling2/mtp.cu     | 99 ++++++++++++++++++++++++++++
+ zig/src/families/inkling2/dspark.zig | 58 ++++++++++++++--
+ 2 files changed, 150 insertions(+), 7 deletions(-)
+
+diff --git a/zig/kernels/cuda/inkling2/mtp.cu b/zig/kernels/cuda/inkling2/mtp.cu
+index 45bd1da..2245abc 100644
+--- a/zig/kernels/cuda/inkling2/mtp.cu
++++ b/zig/kernels/cuda/inkling2/mtp.cu
+@@ -1544,3 +1544,102 @@ extern "C" __global__ void __launch_bounds__(256) tf_ink2s_q4_tc_m2(
+     uint16_t* __restrict__ out, int ldo, int rows, int N, int K) {
+     ink2s_q4::q4_tc_body<2>(x, ldx, W, scale, out, ldo, rows, N, K);
+ }
++
++// Fused DSpark vocab4 (group-128 symmetric INT4 phi) + pick_part + lse_part: halves phi DRAM traffic vs vocab8_pick.
++extern "C" __global__ void __launch_bounds__(256)
++tf_ink2s_vocab4_pick(const uint16_t* __restrict__ base, long long base_stride,
++                     const uint16_t* __restrict__ latent, const uint8_t* __restrict__ phi4,
++                     const float* __restrict__ scales, const uint16_t* __restrict__ beta,
++                     float cap, int valid, int nv, int n,
++                     float2* __restrict__ picks, float* __restrict__ sums) {
++    using namespace ink2s;
++    constexpr int kTile = 1024;
++    constexpr int kMaxSt = 4;
++    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
++    const int parts = gridDim.x;
++    const int v0 = static_cast<int>(blockIdx.x) * kTile;
++    const int v1 = min(nv, v0 + kTile);
++    const int grp = lane >> 4;  // 0 for elements 0..127, 1 for elements 128..255
++
++    float lat[kMaxSt][8];
++#pragma unroll
++    for (int st = 0; st < kMaxSt; ++st) {
++        if (st < n) {
++            const uint4 lv = reinterpret_cast<const uint4*>(latent + static_cast<size_t>(st) * 256)[lane];
++#pragma unroll
++            for (int i = 0; i < 4; ++i) {
++                const uint32_t w = word(lv, i);
++                lat[st][2 * i]     = bf(static_cast<uint16_t>(w & 0xffffu));
++                lat[st][2 * i + 1] = bf(static_cast<uint16_t>(w >> 16));
++            }
++        }
++    }
++
++    float bv[kMaxSt], lse[kMaxSt];
++    int bi[kMaxSt];
++#pragma unroll
++    for (int st = 0; st < kMaxSt; ++st) {
++        bv[st] = -INFINITY;
++        bi[st] = 0x7fffffff;
++        lse[st] = 0.0f;
++    }
++
++    for (int v = v0 + warp; v < v1; v += 8) {
++        const uint32_t pw = __ldg(reinterpret_cast<const uint32_t*>(phi4 + static_cast<size_t>(v) * 128) + lane);
++        const float sc = __ldg(scales + static_cast<size_t>(v) * 2 + grp);
++        const float bt = bf(__ldg(beta + v));
++        float p[8];
++#pragma unroll
++        for (int i = 0; i < 8; ++i) {
++            p[i] = static_cast<float>(static_cast<int>((pw >> (4 * i)) & 0xfu) - 8) * sc;
++        }
++        for (int st = 0; st < n; ++st) {
++            float s = 0.0f;
++#pragma unroll
++            for (int i = 0; i < 8; ++i) s += p[i] * lat[st][i];
++            s = tf_common::warp_sum(s);
++            if (lane == 0 && v < valid) {
++                const float b = bfr(s + bt);
++                const float xv = bfr(bf(base[static_cast<size_t>(st) * base_stride + v]) + b);
++                const float val = bfr(tanhf(xv / cap) * cap);
++                if (val > bv[st]) {
++                    if (sums) lse[st] = (bv[st] == -INFINITY ? 0.0f : lse[st] * __expf(bv[st] - val)) + 1.0f;
++                    bv[st] = val;
++                    bi[st] = v;
++                } else {
++                    if (val == bv[st] && v < bi[st]) bi[st] = v;
++                    if (sums) lse[st] += __expf(val - bv[st]);
++                }
++            }
++        }
++    }
++
++    __shared__ float sv[kMaxSt][8];
++    __shared__ int si[kMaxSt][8];
++    __shared__ float sl[kMaxSt][8];
++    if (lane == 0) {
++        for (int st = 0; st < n; ++st) {
++            sv[st][warp] = bv[st];
++            si[st][warp] = bi[st];
++            sl[st][warp] = lse[st];
++        }
++    }
++    __syncthreads();
++    if (warp == 0 && lane < n) {
++        const int st = lane;
++        float m = -INFINITY;
++        int mi = 0x7fffffff;
++#pragma unroll
++        for (int w = 0; w < 8; ++w) better(m, mi, sv[st][w], si[st][w]);
++        picks[static_cast<size_t>(st) * parts + blockIdx.x] = make_float2(m, __int_as_float(mi));
++        if (sums) {
++            float t = 0.0f;
++            if (m != -INFINITY) {
++#pragma unroll
++                for (int w = 0; w < 8; ++w)
++                    if (sv[st][w] != -INFINITY) t += sl[st][w] * __expf(sv[st][w] - m);
++            }
++            sums[static_cast<size_t>(st) * parts + blockIdx.x] = t;
++        }
++    }
++}
+diff --git a/zig/src/families/inkling2/dspark.zig b/zig/src/families/inkling2/dspark.zig
+index d0929a3..8747b4f 100644
+--- a/zig/src/families/inkling2/dspark.zig
++++ b/zig/src/families/inkling2/dspark.zig
+@@ -27,6 +27,7 @@ const shard = @import("shard.zig");
+ const follow_steps = @import("follow.zig");
+ 
+ const dr = lanes.drafter;
++const HoldCost = std.meta.Elem(@TypeOf(@as(dr.Facts, undefined).hold_costs));
+ const Stream = lanes.Stream;
+ const DeviceBuffer = cuda.DeviceBuffer;
+ 
+@@ -167,6 +168,7 @@ const Kernels = struct {
+     phi8: cuda.Function,
+     vocab8: cuda.Function,
+     vocab8_pick: cuda.Function, // fused vocab8 + pick_part + lse_part (no x.logits DRAM traffic)
++    vocab4_pick: cuda.Function, // fused group-128 INT4 phi + pick_part + lse_part (TF_INKLING2_DSPARK_Q4)
+     resnorm_parts: cuda.Function,
+     resnorm_parts_c: ?cuda.Function = null, // TF_INKLING2_RESNORM_PARTS_C: P 2, C 4608, s kept in registers
+     pick_local: cuda.Function,
+@@ -195,6 +197,7 @@ const Kernels = struct {
+         k.attn_tc = if (try @import("sys").environment.read(bool, "TF_INKLING2_DSPARK_ATTN_TC", true) and try d.currentCapability() >= 80) try mod.function("tf_ink2s_attn_tc") else null;
+         k.vocab8 = try mod.function("tf_ink2s_vocab8");
+         k.vocab8_pick = try mod.function("tf_ink2s_vocab8_pick");
++        k.vocab4_pick = try mod.function("tf_ink2s_vocab4_pick");
+         k.resnorm_parts = try mod.function("tf_ink2s_resnorm_parts");
+         k.kappa_f = if (try @import("sys").environment.read(bool, "TF_INKLING2_KAPPA_FIXED", true)) try mod.function("tf_ink2s_kappa_r7") else null;
+         k.resnorm_parts_c = if (try @import("sys").environment.read(bool, "TF_INKLING2_RESNORM_PARTS_C", true)) try mod.function("tf_ink2s_resnorm_parts_c") else null;
+@@ -241,6 +244,8 @@ const LaneState = struct {
+     from: u64 = 0, // the first committed row the context holds (a resumed prompt starts past 0)
+     end: u64 = 0, // rows [from, end) absorbed
+     held: u32 = 0,
++    walk_host: [block]i32 = @splat(0),
++    walk_ready: bool = false,
+     chance: [block]f32 = @splat(0), // TF_INKLING2_DSPARK_CHANCES: the held drafts' probabilities under the drafter
+     chance_n: u32 = 0, // how many of them are valid (0: none)
+ };
+@@ -332,6 +337,8 @@ pub const Drafter = struct {
+     chance_dev: u64 = 0, // fp32 [max_batch][block]: the walk's chances
+     step_ms: f64 = 0, // a timed block's ms / depth: the depth rule prices a drafted round by it (fixed block)
+     batch_ms: [max_batch]f64 = @splat(0), // a timed hold pass of 1..max_batch blocks
++    hold_costs: [max_batch]HoldCost = undefined,
++    phi_q4: bool = false,
+ 
+     fn alloc(x: *Drafter, bytes: usize) !u64 {
+         var b = try DeviceBuffer.alloc(x.d, @max(bytes, 256));
+@@ -733,9 +740,22 @@ pub const Drafter = struct {
+         try x.s.synchronize();
+     }
+ 
+-    /// phi as e4m3 rows at amax / 448 each, for the walk (draft logits alone).
++    /// phi as group-128 INT4 (when q4) or e4m3 rows at amax / 448 each, for the walk (draft logits alone).
+     fn fp8Phi(x: *Drafter) !void {
+         const V = x.nv;
++        if (x.q4 and rank % 128 == 0) {
++            const ng = rank / 128;
++            x.phi8 = try x.alloc(V * (rank / 2));
++            x.phi_scales = try x.alloc(V * ng * 4);
++            x.weight_bytes += V * (rank / 2 + ng * 4);
++            x.phi_q4 = true;
++            var a: cuda.Args = .{};
++            for ([_]u64{ x.phi, x.phi8, x.phi_scales }) |v| a.add(v);
++            a.add(@as(i32, @intCast(V)));
++            a.add(@as(i32, @intCast(rank)));
++            try go(x.k.q4_quant_bf16, x.s, .{ .x = @intCast((V * ng + 7) / 8) }, 256, &a);
++            return;
++        }
+         x.phi8 = try x.alloc(V * rank);
+         x.phi_scales = try x.alloc(V * 4);
+         x.weight_bytes += V * (rank + 4);
+@@ -912,7 +932,10 @@ pub const Drafter = struct {
+         try cuda.copy_source.enqueue(x.d, sl.walk, std.mem.sliceAsBytes(&zero), x.s);
+         var items: [max_batch]BatchItem = undefined;
+         for (&items) |*it| it.* = .{ .l = &l, .sl = sl, .anchor = 0, .n = depth, .pending = 0 };
+-        for (0..max_batch) |b| x.batch_ms[b] = try x.timed(io, items[0 .. b + 1], .both);
++        for (0..max_batch) |b| {
++            x.batch_ms[b] = try x.timed(io, items[0 .. b + 1], .both);
++            x.hold_costs[b] = .{ .streams = @intCast(b + 1), .depth = depth, .ms = x.batch_ms[b] };
++        }
+         const enc = try x.timed(io, items[0..1], .encode);
+         const walk = try x.timed(io, items[0..1], .walk);
+         x.freeSlotPages(0);
+@@ -937,7 +960,7 @@ pub const Drafter = struct {
+ 
+     fn factsFn(ptr: *anyopaque) dr.Facts {
+         const x = self(ptr);
+-        return .{ .depth = depth, .step_ms = x.step_ms, .fixed_block = true, .plain_guard = true, .batched = true, .stream_bytes = x.streamBytes(), .chances = x.grant, .copy_first = @import("sys").environment.read(bool, "TF_INKLING2_COPY_DRAFTS", false) catch false };
++        return .{ .depth = depth, .step_ms = x.step_ms, .fixed_block = true, .plain_guard = true, .batched = true, .stream_bytes = x.streamBytes(), .chances = x.grant, .hold_costs = &x.hold_costs, .copy_first = @import("sys").environment.read(bool, "TF_INKLING2_COPY_DRAFTS", false) catch false };
+     }
+ 
+     fn openFn(ptr: *anyopaque, s: *Stream) anyerror!void {
+@@ -964,13 +987,28 @@ pub const Drafter = struct {
+ 
+     fn heldFn(ptr: *anyopaque, streams: []const *Stream, out: []const []u32) anyerror!void {
+         const x = self(ptr);
+-        try x.s.synchronize();
+-        if (x.split) |sp| try sp.group.check(); // a RoCE gather that failed since leaves no valid pick
++        var need_sync = false;
++        for (streams) |s| {
++            const l = x.lanes.getPtr(s) orelse return error.DraftStreamUnknown;
++            if (!l.walk_ready) {
++                need_sync = true;
++                break;
++            }
++        }
++        if (need_sync) {
++            try x.s.synchronize();
++            if (x.split) |sp| try sp.group.check(); // a RoCE gather that failed since leaves no valid pick
++        }
+         for (streams, out) |s, toks| {
+             const l = x.lanes.getPtr(s) orelse return error.DraftStreamUnknown;
+             if (toks.len > l.held) return error.DraftHeldFewer;
+             var steps: [block]i32 = undefined;
+-            try cuda.memory.download(x.d, x.slots.items[l.slot].walk, std.mem.sliceAsBytes(&steps));
++            if (l.walk_ready) {
++                steps = l.walk_host;
++                l.walk_ready = false;
++            } else {
++                try cuda.memory.download(x.d, x.slots.items[l.slot].walk, std.mem.sliceAsBytes(&steps));
++            }
+             for (toks, steps[1..][0..toks.len]) |*t, w| {
+                 if (w < 0 or w >= x.valid) return error.DraftNonfinite;
+                 t.* = @intCast(w);
+@@ -1192,6 +1230,7 @@ pub const Drafter = struct {
+             if (x.chances_on and @import("lanes.zig").trace()) std.log.info("dspark absorb slot={d} rows={d}", .{ l.slot, f.rows });
+             l.end = item.start + f.rows; // rows past a rewound end are rewritten in place
+             l.held = 0;
++            l.walk_ready = false;
+             l.chance_n = 0;
+         }
+         if (nw > 0) try x.tell(.absorb, 0, words[0..nw]);
+@@ -1408,7 +1447,7 @@ pub const Drafter = struct {
+                 b.add(@as(i32, @intCast(B)));
+                 b.add(x.picks);
+                 b.add(if (x.chances_on) x.sums else @as(u64, 0));
+-                try go(x.k.vocab8_pick, x.s, .{ .x = @intCast(parts) }, 256, &b);
++                try go(if (x.phi_q4) x.k.vocab4_pick else x.k.vocab8_pick, x.s, .{ .x = @intCast(parts) }, 256, &b);
+             } else {
+                 for (0..B) |s_| {
+                     var b: cuda.Args = .{};
+@@ -1527,13 +1566,18 @@ pub const Drafter = struct {
+             if (x.chances_on) {
+                 var cs: [max_batch][block]f32 = undefined;
+                 try x.s.synchronize();
++                if (x.split) |sp| try sp.group.check();
+                 try cuda.memory.download(x.d, x.chance_dev, std.mem.sliceAsBytes(cs[0..nb]));
+                 const tr = @import("lanes.zig").trace();
+                 for (batch[0..nb], cs[0..nb]) |b, c| {
+                     b.l.chance = c;
+                     b.l.chance_n = @intCast(b.n);
++                    try cuda.memory.download(x.d, b.sl.walk, std.mem.sliceAsBytes(&b.l.walk_host));
++                    b.l.walk_ready = true;
+                     if (tr) std.log.info("dspark hold slot={d} n={d} p={d:.4} {d:.4} {d:.4} {d:.4} {d:.4} {d:.4} {d:.4}", .{ b.l.slot, b.n, c[0], c[1], c[2], c[3], c[4], c[5], c[6] });
+                 }
++            } else {
++                for (batch[0..nb]) |b| b.l.walk_ready = false;
+             }
+             for (batch[0..nb]) |b| {
+                 b.l.held = @intCast(b.n);
+-- 
+2.43.0
+

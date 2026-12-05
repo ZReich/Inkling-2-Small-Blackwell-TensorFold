@@ -1,0 +1,278 @@
+From cc5f3ab254064b01a6cc876b85f646029de403f3 Mon Sep 17 00:00:00 2001
+From: Zach Reichert <ZReich@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 00:17:52 +0000
+Subject: [PATCH] inkling2: add opt-in TF_INKLING2_DIFF_MIRROR unified-diff
+ shadow copy proposer
+
+---
+ zig/src/families/inkling2/diff_mirror.zig | 154 ++++++++++++++++++++++
+ zig/src/families/inkling2/json_copy.zig   |  25 +++-
+ zig/src/platform/environment.zig          |   1 +
+ 3 files changed, 179 insertions(+), 1 deletion(-)
+ create mode 100644 zig/src/families/inkling2/diff_mirror.zig
+
+diff --git a/zig/src/families/inkling2/diff_mirror.zig b/zig/src/families/inkling2/diff_mirror.zig
+new file mode 100644
+index 0000000..fb364f1
+--- /dev/null
++++ b/zig/src/families/inkling2/diff_mirror.zig
+@@ -0,0 +1,154 @@
++//! Unified-diff shadow suffix proposer (TF_INKLING2_DIFF_MIRROR): pure-CPU, zero GPU sync.
++const std = @import("std");
++const Allocator = std.mem.Allocator;
++const core = @import("core");
++
++pub const ngram: usize = 3;
++pub const Key = [ngram]u32;
++const max_extension: i64 = 64;
++const max_prompt_tokens: usize = 16384;
++const silence_rounds: i64 = 16;
++const silence_window: usize = 4;
++const sentinel: u32 = std.math.maxInt(u32);
++
++pub const Match = struct { len: i64, end: usize };
++
++pub const DiffMirror = struct {
++    gpa: Allocator,
++    tokens: std.ArrayList(u32) = .empty,
++    index: std.AutoHashMapUnmanaged(Key, std.ArrayList(u32)) = .empty,
++    recent: std.ArrayList(i64) = .empty,
++    silent_for: i64 = 0,
++    built: bool = false,
++    cue_scanned: usize = 0,
++    saw_hdr_minus: bool = false,
++    saw_hdr_plus: bool = false,
++    saw_line_minus: bool = false,
++    saw_line_plus: bool = false,
++
++    pub fn init(gpa: Allocator) DiffMirror {
++        return .{ .gpa = gpa };
++    }
++
++    pub fn deinit(m: *DiffMirror) void {
++        var it = m.index.valueIterator();
++        while (it.next()) |list| list.deinit(m.gpa);
++        m.index.deinit(m.gpa);
++        m.tokens.deinit(m.gpa);
++        m.recent.deinit(m.gpa);
++    }
++
++    pub fn observe(m: *DiffMirror, proposed: i64, accepted: i64) void {
++        if (proposed <= 0) return;
++        m.recent.append(m.gpa, accepted) catch return;
++        if (m.recent.items.len > silence_window) _ = m.recent.orderedRemove(0);
++        if (m.recent.items.len < silence_window) return;
++        for (m.recent.items) |acc| if (acc > 0) return;
++        m.silent_for = silence_rounds;
++        m.recent.clearRetainingCapacity();
++    }
++
++    /// O(1) incremental diff-cue detector (ignores bare Markdown '---' horizontal rules).
++    pub fn checkCue(m: *DiffMirror, tok: *const core.tokenizer.Tokenizer, history: []const u32, prompt_len: usize) bool {
++        if (history.len <= prompt_len) return false;
++        const start = @max(prompt_len, m.cue_scanned);
++        if (start >= history.len) return false;
++        m.cue_scanned = history.len;
++        for (history[start..]) |id| {
++            const p = tok.id_to_token.get(id) orelse continue;
++            if (std.mem.indexOf(u8, p, "@@") != null) return true;
++            if (std.mem.indexOf(u8, p, "--- ") != null) m.saw_hdr_minus = true;
++            if (std.mem.indexOf(u8, p, "+++ ") != null) m.saw_hdr_plus = true;
++            if (std.mem.indexOf(u8, p, "\n-") != null) m.saw_line_minus = true;
++            if (std.mem.indexOf(u8, p, "\n+") != null) m.saw_line_plus = true;
++            if ((m.saw_hdr_minus and m.saw_hdr_plus) or (m.saw_line_minus and m.saw_line_plus)) return true;
++        }
++        return false;
++    }
++
++    fn appendPrefixed(m: *DiffMirror, tok: *const core.tokenizer.Tokenizer, decoded: []const u8, prefix: u8) void {
++        var buf: std.ArrayList(u8) = .empty;
++        defer buf.deinit(m.gpa);
++        buf.ensureTotalCapacity(m.gpa, decoded.len + decoded.len / 8 + 4) catch return;
++        buf.append(m.gpa, prefix) catch return;
++        for (decoded) |ch| {
++            buf.append(m.gpa, ch) catch return;
++            if (ch == '\n') buf.append(m.gpa, prefix) catch return;
++        }
++        const ids = tok.encodePlain(m.gpa, buf.items) catch return;
++        defer m.gpa.free(ids);
++        if (ids.len < ngram + 1) return;
++        if (m.tokens.items.len > 0) m.tokens.append(m.gpa, sentinel) catch return;
++        const base = m.tokens.items.len;
++        m.tokens.appendSlice(m.gpa, ids) catch return;
++        var pos: usize = base + ngram - 1;
++        while (pos < m.tokens.items.len) : (pos += 1) {
++            var k: Key = undefined;
++            @memcpy(&k, m.tokens.items[pos + 1 - ngram .. pos + 1]);
++            const got = m.index.getOrPut(m.gpa, k) catch return;
++            if (!got.found_existing) got.value_ptr.* = .empty;
++            got.value_ptr.append(m.gpa, @intCast(pos)) catch return;
++        }
++    }
++
++    pub fn build(m: *DiffMirror, tok: *const core.tokenizer.Tokenizer, prompt_src: []const u32) void {
++        m.built = true;
++        if (prompt_src.len < ngram + 1) return;
++        const slice = if (prompt_src.len > max_prompt_tokens)
++            prompt_src[prompt_src.len - max_prompt_tokens ..]
++        else
++            prompt_src;
++        const decoded = tok.decode(m.gpa, slice, true) catch return;
++        defer m.gpa.free(decoded);
++        m.appendPrefixed(tok, decoded, ' ');
++        m.appendPrefixed(tok, decoded, '-');
++    }
++
++    fn joined(history: []const u32, tail: []const u32, i: usize) u32 {
++        return if (i < history.len) history[i] else tail[i - history.len];
++    }
++
++    pub fn match(m: *DiffMirror, history: []const u32, tail: []const u32, min_match: i64) Match {
++        if (m.silent_for > 0) {
++            m.silent_for -= 1;
++            return .{ .len = 0, .end = 0 };
++        }
++        const toks = m.tokens.items;
++        const total = history.len + tail.len;
++        if (toks.len < ngram + 1 or total < ngram) return .{ .len = 0, .end = 0 };
++        var k: Key = undefined;
++        for (0..ngram) |j| k[j] = joined(history, tail, total - ngram + j);
++        const positions = (m.index.get(k) orelse return .{ .len = 0, .end = 0 }).items;
++        var best_end: usize = 0;
++        var best_len: i64 = 0;
++        var i = positions.len;
++        while (i > 0) {
++            i -= 1;
++            const end: usize = positions[i] + 1;
++            if (end >= toks.len or toks[end] == sentinel) continue;
++            var length: i64 = 0;
++            while (length < max_extension and length < end and length < total) {
++                const tok_id = toks[end - 1 - @as(usize, @intCast(length))];
++                if (tok_id == sentinel) break;
++                if (tok_id != joined(history, tail, total - 1 - @as(usize, @intCast(length)))) break;
++                length += 1;
++            }
++            if (length > best_len) {
++                best_len = length;
++                best_end = end;
++                if (length >= max_extension) break;
++            }
++        }
++        if (best_len < min_match) return .{ .len = 0, .end = 0 };
++        return .{ .len = best_len, .end = best_end };
++    }
++
++    pub fn emit(m: *const DiffMirror, end: usize, max_draft: usize, out: *std.ArrayList(u32), gpa: Allocator) !usize {
++        const toks = m.tokens.items;
++        const avail = @min(toks.len - end, max_draft);
++        var count: usize = 0;
++        while (count < avail and toks[end + count] != sentinel) : (count += 1) {}
++        if (count > 0) try out.appendSlice(gpa, toks[end..][0..count]);
++        return count;
++    }
++};
+diff --git a/zig/src/families/inkling2/json_copy.zig b/zig/src/families/inkling2/json_copy.zig
+index cac6adc..ef167e7 100644
+--- a/zig/src/families/inkling2/json_copy.zig
++++ b/zig/src/families/inkling2/json_copy.zig
+@@ -5,6 +5,7 @@ const core = @import("core");
+ const lanes = @import("lanes");
+ const Proposer = lanes.proposer.Proposer;
+ const SuffixLookup = lanes.SuffixLookup;
++const dm_mod = @import("diff_mirror.zig");
+ 
+ const ngram: usize = 3;
+ const max_extension: i64 = 64;
+@@ -17,13 +18,17 @@ pub const Context = struct {
+     gpa: Allocator,
+     tok: core.tokenizer.Tokenizer,
+     min_match: i64 = 6,
++    diff_mirror: bool = false,
+ 
+     pub fn init(gpa: Allocator, io: std.Io, dir: []const u8) !*Context {
+         const ctx = try gpa.create(Context);
+         errdefer gpa.destroy(ctx);
++        const dm = @import("sys").environment.read(bool, "TF_INKLING2_DIFF_MIRROR", false) catch false;
++        if (dm) std.log.info("inkling2: TF_INKLING2_DIFF_MIRROR=1 (unified-diff context/deleted shadow suffix proposer)", .{});
+         ctx.* = .{
+             .gpa = gpa,
+             .tok = try core.tokenizer.loadTokenizer(io, gpa, dir),
++            .diff_mirror = dm,
+         };
+         return ctx;
+     }
+@@ -53,6 +58,7 @@ pub const DualProposer = struct {
+     gpa: Allocator,
+     ctx: *const Context,
+     prompt_src: []const u32,
++    diff: dm_mod.DiffMirror,
+     raw: SuffixLookup,
+     json_tokens: []u32 = &.{},
+     json_index: std.AutoHashMapUnmanaged(Key, std.ArrayList(u32)) = .empty,
+@@ -60,7 +66,7 @@ pub const DualProposer = struct {
+     json_recent: std.ArrayList(i64) = .empty,
+     json_silent_for: i64 = 0,
+     out: std.ArrayList(u32) = .empty,
+-    last_source: enum { none, raw, json } = .none,
++    last_source: enum { none, raw, json, diff } = .none,
+     last_match: i64 = 0,
+     last_end: usize = 0,
+ 
+@@ -69,11 +75,13 @@ pub const DualProposer = struct {
+             .gpa = gpa,
+             .ctx = ctx,
+             .prompt_src = prompt,
++            .diff = dm_mod.DiffMirror.init(gpa),
+             .raw = try SuffixLookup.init(gpa, .{ .min_match = ctx.min_match }),
+         };
+     }
+ 
+     pub fn deinit(d: *DualProposer) void {
++        d.diff.deinit();
+         d.raw.deinit();
+         var it = d.json_index.valueIterator();
+         while (it.next()) |list| list.deinit(d.gpa);
+@@ -120,6 +128,7 @@ pub const DualProposer = struct {
+         switch (d.last_source) {
+             .raw => d.raw.observe(proposed, accepted) catch {},
+             .json => d.observeJson(proposed, accepted),
++            .diff => d.diff.observe(proposed, accepted),
+             .none => {},
+         }
+     }
+@@ -223,6 +232,20 @@ pub const DualProposer = struct {
+         if (max_draft <= 0) return d.out.items;
+         const raw_res = try d.raw.proposeAfter(history, tail, max_draft);
+         const raw_len = d.raw.last_match;
++        if (d.ctx.diff_mirror and !d.diff.built and raw_res.len == 0 and d.diff.checkCue(&d.ctx.tok, history, d.prompt_src.len)) {
++            d.diff.build(&d.ctx.tok, d.prompt_src);
++        }
++        if (d.diff.built) {
++            const dm = d.diff.match(history, tail, d.ctx.min_match);
++            if (dm.len >= d.ctx.min_match and (raw_res.len == 0 or dm.len >= raw_len)) {
++                if (try d.diff.emit(dm.end, @intCast(max_draft), &d.out, d.gpa) > 0) {
++                    d.last_source = .diff;
++                    d.last_match = dm.len;
++                    d.last_end = dm.end;
++                    return d.out.items;
++                }
++            }
++        }
+         if (raw_res.len >= @as(usize, @intCast(max_draft)) and raw_len >= d.raw.params.confident_match) {
+             d.last_source = .raw;
+             d.last_match = raw_len;
+diff --git a/zig/src/platform/environment.zig b/zig/src/platform/environment.zig
+index 5d18ab1..122feeb 100644
+--- a/zig/src/platform/environment.zig
++++ b/zig/src/platform/environment.zig
+@@ -236,6 +236,7 @@ pub const rules = [_]Rule{
+     .{ .name = "TF_INKLING2_MOE_HALF", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: at two ranks a prompt call's experts swap runs whole on the side stream beside the slot combine of the rank's own rows, the same bits; unset or blank is 0)" },
+     .{ .name = "TF_INKLING2_COPY_DRAFTS", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: verified context copies of the stream's history, priced against its plain rounds; a copy ahead takes the round and DSpark holds no drafts for it; greedy output keeps its bits; unset or blank is 0)" },
+     .{ .name = "TF_INKLING2_JSON_COPY", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: dual raw + JSON-escaped prompt suffix index for TF_INKLING2_COPY_DRAFTS; unset or blank is 0)" },
++    .{ .name = "TF_INKLING2_DIFF_MIRROR", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: unified-diff shadow suffix index for TF_INKLING2_JSON_COPY, matching context and deleted diff lines across newlines; greedy output keeps its bits; unset or blank is 0)" },
+     .{ .name = "TF_INKLING2_KV_ANCHOR2", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: EXP-009 2.25-bit Sink-Protected Page-0 Anchor-WHT global KV pool on --kv-cache int4; unset or blank is 0)" },
+     .{ .name = "TF_INKLING2_DOWN_FUSE", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: a tiled prompt experts call's down sums each row's 8 slots in its epilogue, completion counters a row and 256-column block, tf_exl3_slots_combine's order; the same bits; unset or blank is 1)" },
+     .{ .name = "TF_INKLING2_PROMPT_NB", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: the 64-member tiled prompt experts kernels with the item's 16-member block count fixed at compile time; the same bits; unset or blank is 1)" },
+-- 
+2.43.0
+

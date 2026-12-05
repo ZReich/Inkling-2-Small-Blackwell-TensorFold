@@ -1,0 +1,276 @@
+From 17dd09806b77d6746b0338a8586d1a8bf9bd4886 Mon Sep 17 00:00:00 2001
+From: MiaAI-Lab <MiaAI-Lab@users.noreply.github.com>
+Date: Tue, 1 Dec 2026 01:29:19 +0200
+Subject: [PATCH] 0038: inkling2-small TF_INKLING2_PROMPT_NB: tiled prompt
+ experts with the item's block count fixed at compile time
+
+Opt-in (default 0). tmain/tgateup take NBF (0: run-time blocks, the existing kernels' code); new kernels
+tf_exl3_prompt_gu_capped_nb_k{4,6}, tf_exl3_prompt_down_nb{_k4,_k6,} and tf_exl3_prompt_down{_k4,_k6,}_fuse_nb switch
+once an item on its 16-member block count, so the unrolled k steps have no branches and the next tile's trellis
+decode issues beside the MMAs. Same tiles, MMA chain, epilogues and bits; production kernels' SASS unchanged.
+spark4: gate/up K4 1.07-1.24x, down 1.00-1.21x, fused down 1.01-1.16x; xd, y and fused rows byte-equal.
+
+After MiaAI-Lab GLM-5.3-DERISKED-Cyber-DGX-Sparks-TensorFold patch 0078 (exl3p: the prompt loop compiled per item's
+member blocks); written for these kernels.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ zig/kernels/cuda/exl3_experts.cu       | 117 ++++++++++++++++++++++++-
+ zig/kernels/cuda/exl3_prompt_tiles.cuh |  10 ++-
+ zig/src/families/inkling2/experts.zig  |  18 +++-
+ zig/src/platform/environment.zig       |   1 +
+ 4 files changed, 137 insertions(+), 9 deletions(-)
+
+diff --git a/zig/kernels/cuda/exl3_experts.cu b/zig/kernels/cuda/exl3_experts.cu
+index ca129d6..e25e5ca 100644
+--- a/zig/kernels/cuda/exl3_experts.cu
++++ b/zig/kernels/cuda/exl3_experts.cu
+@@ -663,7 +663,7 @@ __device__ __forceinline__ void down_fuse_arrive(const DownFuse& f, const float*
+ }
+ 
+ // prompt_down's main loop and epilogue, then down_fuse_arrive; (cb, item) from a 1-D launch in band order.
+-template <int K2>
++template <int K2, bool NB = false>
+ __device__ __forceinline__ void prompt_down_fuse(const half* __restrict__ Xd, const uint64_t* __restrict__ Td,
+         const int* __restrict__ items, const int* __restrict__ counts, const int* __restrict__ members, const half* __restrict__ svh_d,
+         float* __restrict__ y, int K, int D, int skip, const DownFuse f) {
+@@ -679,7 +679,16 @@ __device__ __forceinline__ void prompt_down_fuse(const half* __restrict__ Xd, co
+     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+     if (e != skip) {
+         float acc[TMT][TNB][4];
+-        tmain<1, TPM, K2>(Xd, Xd, Td, Td, rows_sh, cnt, e, K, D >> 4, cb, 1, reinterpret_cast<half*>(smem_raw), acc);
++        if constexpr (NB) {
++            switch ((cnt + 15) >> 4) {
++                case 1: tmain<1, TPM, K2, 1>(Xd, Xd, Td, Td, rows_sh, cnt, e, K, D >> 4, cb, 1, reinterpret_cast<half*>(smem_raw), acc); break;
++                case 2: tmain<1, TPM, K2, 2>(Xd, Xd, Td, Td, rows_sh, cnt, e, K, D >> 4, cb, 1, reinterpret_cast<half*>(smem_raw), acc); break;
++                case 3: tmain<1, TPM, K2, 3>(Xd, Xd, Td, Td, rows_sh, cnt, e, K, D >> 4, cb, 1, reinterpret_cast<half*>(smem_raw), acc); break;
++                default: tmain<1, TPM, K2, 4>(Xd, Xd, Td, Td, rows_sh, cnt, e, K, D >> 4, cb, 1, reinterpret_cast<half*>(smem_raw), acc); break;
++            }
++        } else {
++            tmain<1, TPM, K2>(Xd, Xd, Td, Td, rows_sh, cnt, e, K, D >> 4, cb, 1, reinterpret_cast<half*>(smem_raw), acc);
++        }
+         float* Ed = reinterpret_cast<float*>(smem_raw);
+         for (int hf = 0; hf < 2 && hf * TPH < cnt; ++hf) {
+             if (hf) __syncthreads();
+@@ -714,3 +723,107 @@ TF_EXL3_PROMPT_DOWN_FUSE(tf_exl3_prompt_down_k4_fuse, 4)
+ TF_EXL3_PROMPT_DOWN_FUSE(tf_exl3_prompt_down_k6_fuse, 6)
+ TF_EXL3_PROMPT_DOWN_FUSE(tf_exl3_prompt_down_fuse, 8)
+ #undef TF_EXL3_PROMPT_DOWN_FUSE
++
++// Panel V5 round 6 P2 screen (after MiaAI-Lab GLM-5.3-DERISKED-Cyber 0078's per-block specialisation): the shared-input
++// capped gate/up with the item's 16-member block count fixed at compile time (one branch an item, none in the k loop).
++// The same tiles, MMA chain, epilogue and xd.
++template <int K2>
++__device__ __forceinline__ void prompt_gu_capped_nb(const half* __restrict__ Xg, const half* __restrict__ Xu,
++        const uint64_t* __restrict__ Tg, const uint64_t* __restrict__ Tu, const int* __restrict__ items, const int* __restrict__ counts,
++        const int* __restrict__ members, const half* __restrict__ svh_g, const half* __restrict__ svh_u, const half* __restrict__ suh_d,
++        half* __restrict__ xd, int K, int N, int xdiv, float limit, int act_mode, int skip, float gate_cap, float up_cap) {
++    const int item = blockIdx.y;
++    if (item >= counts[0]) return;
++    if (items[3 * item] == skip) return;
++    __shared__ __align__(16) unsigned char smem_raw[tsmem_bytes<K2>()];
++    __shared__ int rows_sh[TPM];
++    const int nb = (items[3 * item + 2] + 15) >> 4;
++    if (xdiv > 1) {
++        switch (nb) {
++#define TF_NB_CASE(B_) case B_: tgateup<TPM, K2, true, B_>(Xg, Xu, Tg, Tu, items, counts, members, svh_g, svh_u, suh_d, xd, K, N, xdiv, limit, act_mode, smem_raw, rows_sh, gate_cap, up_cap); break;
++            TF_NB_CASE(1)
++            TF_NB_CASE(2)
++            TF_NB_CASE(3)
++            default: TF_NB_CASE(4)
++#undef TF_NB_CASE
++        }
++    } else {
++        tgateup<2 * TPM, K2, true>(Xg, Xu, Tg, Tu, items, counts, members, svh_g, svh_u, suh_d, xd, K, N, 1, limit, act_mode, smem_raw, rows_sh, gate_cap, up_cap);
++    }
++}
++#define TF_EXL3_PROMPT_GU_NB(K2_)                                                                                                  \
++    extern "C" __global__ void __launch_bounds__(256, 2) tf_exl3_prompt_gu_capped_nb_k##K2_(const half* __restrict__ Xg,        \
++            const half* __restrict__ Xu, const uint64_t* __restrict__ Tg, const uint64_t* __restrict__ Tu,                         \
++            const int* __restrict__ items, const int* __restrict__ counts, const int* __restrict__ members,                        \
++            const half* __restrict__ svh_g, const half* __restrict__ svh_u, const half* __restrict__ suh_d, half* __restrict__ xd, \
++            int K, int N, int xdiv, float limit, int act_mode, int skip, float gate_cap, float up_cap) {                           \
++        prompt_gu_capped_nb<K2_>(Xg, Xu, Tg, Tu, items, counts, members, svh_g, svh_u, suh_d, xd, K, N, xdiv, limit, act_mode,    \
++                                 skip, gate_cap, up_cap);                                                                          \
++    }
++TF_EXL3_PROMPT_GU_NB(4)
++TF_EXL3_PROMPT_GU_NB(6)
++#undef TF_EXL3_PROMPT_GU_NB
++
++// Panel V5 round 6 P2: the down (plain and fused) with the item's block count fixed at compile time, the same bits.
++template <int K2>
++__device__ __forceinline__ void prompt_down_nb(const half* __restrict__ Xd, const uint64_t* __restrict__ Td,
++        const int* __restrict__ items, const int* __restrict__ counts, const int* __restrict__ members, const half* __restrict__ svh_d,
++        float* __restrict__ y, int K, int D, int skip) {
++    __shared__ __align__(16) unsigned char smem_raw[tsmem_bytes<K2>()];
++    __shared__ int rows_sh[TPM];
++    const int cb = blockIdx.x, item = blockIdx.y;
++    if (item >= counts[0]) return;
++    const int e = items[3 * item];
++    if (e == skip) return;
++    const int first = items[3 * item + 1], cnt = items[3 * item + 2];
++    if (threadIdx.x < TPM) rows_sh[threadIdx.x] = (int)threadIdx.x < cnt ? members[first + threadIdx.x] : -1;
++    __syncthreads();
++    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
++    float acc[TMT][TNB][4];
++    switch ((cnt + 15) >> 4) {
++        case 1: tmain<1, TPM, K2, 1>(Xd, Xd, Td, Td, rows_sh, cnt, e, K, D >> 4, cb, 1, reinterpret_cast<half*>(smem_raw), acc); break;
++        case 2: tmain<1, TPM, K2, 2>(Xd, Xd, Td, Td, rows_sh, cnt, e, K, D >> 4, cb, 1, reinterpret_cast<half*>(smem_raw), acc); break;
++        case 3: tmain<1, TPM, K2, 3>(Xd, Xd, Td, Td, rows_sh, cnt, e, K, D >> 4, cb, 1, reinterpret_cast<half*>(smem_raw), acc); break;
++        default: tmain<1, TPM, K2, 4>(Xd, Xd, Td, Td, rows_sh, cnt, e, K, D >> 4, cb, 1, reinterpret_cast<half*>(smem_raw), acc); break;
++    }
++    float* Ed = reinterpret_cast<float*>(smem_raw);
++    for (int hf = 0; hf < 2 && hf * TPH < cnt; ++hf) {
++        if (hf) __syncthreads();
++        tspill(Ed, DN_ES, warp * TMT * 16, acc, hf);
++        __syncthreads();
++        for (int i = warp; i < TPH && hf * TPH + i < cnt; i += TNW) {
++            const int p = rows_sh[hf * TPH + i];
++#pragma unroll
++            for (int blk = 0; blk < 2; ++blk) {
++                const int n = cb * 256 + blk * 128 + 4 * lane;
++                float v[4];
++#pragma unroll
++                for (int j = 0; j < 4; ++j) v[j] = Ed[(size_t)i * DN_ES + blk * 128 + 4 * lane + j];
++                fwht128(v, lane);
++                float* o = y + (size_t)p * D + n;
++#pragma unroll
++                for (int j = 0; j < 4; ++j) o[j] = v[j] * HAD_SCALE * __half2float(svh_d[(size_t)e * D + n + j]);
++            }
++        }
++    }
++}
++#define TF_EXL3_PROMPT_DOWN_NB(NAME_, K2_)                                                                                         \
++    extern "C" __global__ void __launch_bounds__(256, 2) NAME_(const half* __restrict__ Xd, const uint64_t* __restrict__ Td,      \
++            const int* __restrict__ items, const int* __restrict__ counts, const int* __restrict__ members,                        \
++            const half* __restrict__ svh_d, float* __restrict__ y, int K, int D, int skip) {                                       \
++        prompt_down_nb<K2_>(Xd, Td, items, counts, members, svh_d, y, K, D, skip);                                                 \
++    }
++TF_EXL3_PROMPT_DOWN_NB(tf_exl3_prompt_down_nb_k4, 4)
++TF_EXL3_PROMPT_DOWN_NB(tf_exl3_prompt_down_nb_k6, 6)
++TF_EXL3_PROMPT_DOWN_NB(tf_exl3_prompt_down_nb, 8)
++#undef TF_EXL3_PROMPT_DOWN_NB
++#define TF_EXL3_PROMPT_DOWN_FUSE_NB(NAME_, K2_)                                                                                    \
++    extern "C" __global__ void __launch_bounds__(256, 2) NAME_(const half* __restrict__ Xd, const uint64_t* __restrict__ Td,      \
++            const int* __restrict__ items, const int* __restrict__ counts, const int* __restrict__ members,                        \
++            const half* __restrict__ svh_d, float* __restrict__ y, int K, int D, int skip, const DownFuse f) {                    \
++        prompt_down_fuse<K2_, true>(Xd, Td, items, counts, members, svh_d, y, K, D, skip, f);                                      \
++    }
++TF_EXL3_PROMPT_DOWN_FUSE_NB(tf_exl3_prompt_down_k4_fuse_nb, 4)
++TF_EXL3_PROMPT_DOWN_FUSE_NB(tf_exl3_prompt_down_k6_fuse_nb, 6)
++TF_EXL3_PROMPT_DOWN_FUSE_NB(tf_exl3_prompt_down_fuse_nb, 8)
++#undef TF_EXL3_PROMPT_DOWN_FUSE_NB
+diff --git a/zig/kernels/cuda/exl3_prompt_tiles.cuh b/zig/kernels/cuda/exl3_prompt_tiles.cuh
+index d1fcbae..cd4137d 100644
+--- a/zig/kernels/cuda/exl3_prompt_tiles.cuh
++++ b/zig/kernels/cuda/exl3_prompt_tiles.cuh
+@@ -23,7 +23,9 @@ __device__ __forceinline__ void ttile(int q, int cb, int& mat, int& nt) {
+ }
+ 
+ // Main loop: acc[i][nb] = warp tile i x members nb * 8 .. + 7 over K; XR rows a stage (TPM if X0 == X1, else 2 TPM).
+-template <int MATS, int XR, int K2>
++// NBF: 0 reads the item's 16-member blocks at run time; 1..TPM/16 fixes them at compile time (the caller dispatched on
++// the item's count), so the unrolled k steps have no branches and the next tile's decode can issue beside the MMAs.
++template <int MATS, int XR, int K2, int NBF = 0>
+ __device__ __forceinline__ void tmain(const half* __restrict__ X0, const half* __restrict__ X1, const uint64_t* __restrict__ tp0,
+         const uint64_t* __restrict__ tp1, const int* rows_sh, int cnt, int e, int K, int NTILES, int cb, int xdiv,
+         half* stage, float (&acc)[TMT][TNB][4]) {
+@@ -85,7 +87,7 @@ __device__ __forceinline__ void tmain(const half* __restrict__ X0, const half* _
+             }
+ #pragma unroll
+             for (int jb = 0; jb < TPM / 16; ++jb) {
+-                if (jb < nblocks) {
++                if (NBF ? jb < NBF : jb < nblocks) {
+                     uint32_t r[4];
+                     const int row = jb * 16 + (lane & 7) + ((lane >> 4) & 1) * 8;
+                     ldmatrix4(r, xs + (size_t)row * TXS + kk * 16 + ((lane >> 3) & 1) * 8);
+@@ -120,7 +122,7 @@ __device__ __forceinline__ void tspill(float* E, int ES, int col0, const float (
+ }
+ 
+ // CAPS: Inkling 2's softcapped SwiGLU (tf_exl3_gateup_capped's rounding), act_mode and limit unread.
+-template <int XR, int K2, bool CAPS = false>
++template <int XR, int K2, bool CAPS = false, int NBF = 0>
+ __device__ __forceinline__ void tgateup(const half* __restrict__ Xg, const half* __restrict__ Xu, const uint64_t* __restrict__ Tg,
+         const uint64_t* __restrict__ Tu, const int* __restrict__ items, const int* __restrict__ counts, const int* __restrict__ members,
+         const half* __restrict__ svh_g, const half* __restrict__ svh_u, const half* __restrict__ suh_d, half* __restrict__ xd,
+@@ -133,7 +135,7 @@ __device__ __forceinline__ void tgateup(const half* __restrict__ Xg, const half*
+     __syncthreads();
+     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+     float acc[TMT][TNB][4];
+-    tmain<2, XR, K2>(Xg, Xu, Tg, Tu, rows_sh, cnt, e, K, N >> 4, cb, xdiv, reinterpret_cast<half*>(smem_raw), acc);
++    tmain<2, XR, K2, NBF>(Xg, Xu, Tg, Tu, rows_sh, cnt, e, K, N >> 4, cb, xdiv, reinterpret_cast<half*>(smem_raw), acc);
+     float* Eg = reinterpret_cast<float*>(smem_raw);
+     int mat, nt;
+     ttile<2>(warp * TMT, cb, mat, nt);
+diff --git a/zig/src/families/inkling2/experts.zig b/zig/src/families/inkling2/experts.zig
+index d7ad98f..357a0ee 100644
+--- a/zig/src/families/inkling2/experts.zig
++++ b/zig/src/families/inkling2/experts.zig
+@@ -40,6 +40,7 @@ const Fast = struct {
+     wide: ?Wide = null, // TF_INKLING2_EXL3_PROMPT_128
+     rot_rows: ?cuda.Function = null, // TF_INKLING2_EXL3_SHARED_IN (default 1): tf_exl3_experts_rot_rows
+     dn_fuse: ?[3]cuda.Function = null, // TF_INKLING2_DOWN_FUSE: dn with tf_exl3_slots_combine in its epilogue
++    nb: ?Nb = null, // TF_INKLING2_PROMPT_NB: the 64-member kernels with the item's 16-member blocks fixed at compile time
+ 
+     fn resolve(m: cuda.Module) !Fast {
+         return .{
+@@ -52,6 +53,11 @@ const Fast = struct {
+             .wide = if (try @import("sys").environment.read(bool, "TF_INKLING2_EXL3_PROMPT_128", false)) try Wide.resolve(m) else null,
+             .rot_rows = if (try @import("sys").environment.read(bool, "TF_INKLING2_EXL3_SHARED_IN", true)) try m.function("tf_exl3_experts_rot_rows") else null,
+             .dn_fuse = if (try fuseFromEnv()) .{ try m.function("tf_exl3_prompt_down_k4_fuse"), try m.function("tf_exl3_prompt_down_k6_fuse"), try m.function("tf_exl3_prompt_down_fuse") } else null,
++            .nb = if (try @import("sys").environment.read(bool, "TF_INKLING2_PROMPT_NB", false)) .{
++                .gu = .{ try m.function("tf_exl3_prompt_gu_capped_nb_k4"), try m.function("tf_exl3_prompt_gu_capped_nb_k6"), try m.function("tf_exl3_prompt_gu_capped_k8") },
++                .dn = .{ try m.function("tf_exl3_prompt_down_nb_k4"), try m.function("tf_exl3_prompt_down_nb_k6"), try m.function("tf_exl3_prompt_down_nb") },
++                .dn_fuse = .{ try m.function("tf_exl3_prompt_down_k4_fuse_nb"), try m.function("tf_exl3_prompt_down_k6_fuse_nb"), try m.function("tf_exl3_prompt_down_fuse_nb") },
++            } else null,
+         };
+     }
+ };
+@@ -181,6 +187,12 @@ fn fuseBytes(l: ex.Layer, pairs: usize) usize {
+     return align256(pairs * (l.dims / 256) * 4);
+ }
+ 
++/// TF_INKLING2_PROMPT_NB (opt-in): the 64-member gate/up (2 and 3 bits; 4 bits keeps its kernel), down and fused down
++/// with the item's 16-member block count a compile-time constant: one branch an item and none in the k loop, so the
++/// next tile's trellis decode issues beside the MMAs (after MiaAI-Lab GLM-5.3-DERISKED-Cyber 0078's per-block
++/// specialisation). The same tiles, MMA chain, epilogues and bits.
++const Nb = struct { gu: [3]cuda.Function, dn: [3]cuda.Function, dn_fuse: [3]cuda.Function };
++
+ /// tf_exl3_prompt_down*_fuse's DownFuse (exl3_experts.cu).
+ const DownFuse = extern struct { cnt: u64, wts: u64, out: u64, band: i32, items: i32 };
+ 
+@@ -332,8 +344,8 @@ fn runPromptWith(e: *const Kernels, f: Fast, s: cuda.Stream, l: ex.Layer, x: u64
+     }
+     const kg = promptWidth(l.uniform_k2_gu).?;
+     const kd = promptWidth(l.uniform_k2_d).?;
+-    const gu_f = if (wide) |w| w.gu[kg] else f.gu[kg];
+-    const dn_f = if (wide) |w| w.dn[kd] else f.dn[kd];
++    const gu_f = if (wide) |w| w.gu[kg] else if (f.nb) |nb| nb.gu[kg] else f.gu[kg];
++    const dn_f = if (wide) |w| w.dn[kd] else if (f.nb) |nb| nb.dn[kd] else f.dn[kd];
+     const threads: u32 = if (wide != null) 512 else 256;
+     try goShared(gu_f, s, .{ l.width / 128, items, 1 }, threads, if (wide) |w| w.smem[kg] else 0, .{ sc.xg, if (shared) sc.xg else sc.xu, l.gate, l.up, p.items, p.counts, p.members, l.svh_g, l.svh_u, l.suh_d, sc.xd, int(l.dims), int(l.width), @as(i32, if (shared) @intCast(slots) else 1), l.limit, l.act_mode, int(l.experts), l.caps[0], l.caps[1] });
+     if (f.dn_fuse) |fz| if (combine and wide == null and slots == 8 and l.dims % 256 == 0) {
+@@ -342,7 +354,7 @@ fn runPromptWith(e: *const Kernels, f: Fast, s: cuda.Stream, l: ex.Layer, x: u64
+         const cnt = sc.xd + align256(pairs * l.width * 2);
+         try s.d.check(s.d.api.cuMemsetD32Async(cnt, 0, rows * cbs, s.handle), "cuMemsetD32Async");
+         const df: DownFuse = .{ .cnt = cnt, .wts = wts, .out = out, .band = @intCast(cbs), .items = @intCast(items) };
+-        try go(fz[kd], s, .{ cbs * items, 1, 1 }, threads, .{ sc.xd, l.down, p.items, p.counts, p.members, l.svh_d, sc.y, int(l.width), int(l.dims), int(l.experts), df });
++        try go(if (f.nb) |nb| nb.dn_fuse[kd] else fz[kd], s, .{ cbs * items, 1, 1 }, threads, .{ sc.xd, l.down, p.items, p.counts, p.members, l.svh_d, sc.y, int(l.width), int(l.dims), int(l.experts), df });
+         return;
+     };
+     try goShared(dn_f, s, .{ l.dims / 256, items, 1 }, threads, if (wide) |w| w.smem[kd] else 0, .{ sc.xd, l.down, p.items, p.counts, p.members, l.svh_d, sc.y, int(l.width), int(l.dims), int(l.experts) });
+diff --git a/zig/src/platform/environment.zig b/zig/src/platform/environment.zig
+index 80af134..008f9b3 100644
+--- a/zig/src/platform/environment.zig
++++ b/zig/src/platform/environment.zig
+@@ -216,6 +216,7 @@ pub const rules = [_]Rule{
+     .{ .name = "TF_INKLING2_MOE_HALF", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: at two ranks a prompt call's experts swap runs whole on the side stream beside the slot combine of the rank's own rows, the same bits; unset or blank is 0)" },
+     .{ .name = "TF_INKLING2_COPY_DRAFTS", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: verified context copies of the stream's history, priced against its plain rounds; a copy ahead takes the round and DSpark holds no drafts for it; greedy output keeps its bits; unset or blank is 0)" },
+     .{ .name = "TF_INKLING2_DOWN_FUSE", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: a tiled prompt experts call's down sums each row's 8 slots in its epilogue, completion counters a row and 256-column block, tf_exl3_slots_combine's order; the same bits; unset or blank is 0)" },
++    .{ .name = "TF_INKLING2_PROMPT_NB", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: the 64-member tiled prompt experts kernels with the item's 16-member block count fixed at compile time; the same bits; unset or blank is 0)" },
+     .{ .name = "TF_INKLING2_MOE_PIPE", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: at two ranks a prompt call's experts exchange runs in row chunks beside their slot combines, the same bits; unset or blank is 0)" },
+     .{ .name = "TF_INKLING2_ROW_REDUCE", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: a prompt call's ordered TP reduce gives each rank whole rows, no column split or join, the same bits; unset or blank is 1)" },
+     .{ .name = "TF_INKLING2_ROUTER_TILES2", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: prompt rows' router and conv-tap row dots take tf_ink2_rowdot_tiles2, the same bits; unset or blank is 1)" },
+-- 
+2.43.0
+

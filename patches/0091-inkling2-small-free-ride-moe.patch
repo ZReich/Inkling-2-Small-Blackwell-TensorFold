@@ -1,0 +1,212 @@
+From f9e2c7dc3da1dd27b65cc54171cf952b34fa58b5 Mon Sep 17 00:00:00 2001
+From: Zach Reichert <ZReich@users.noreply.github.com>
+Date: Thu, 3 Dec 2026 22:28:57 +0000
+Subject: [PATCH] 0091: inkling2-small: batch-aware free-ride MoE singleton
+ tail pruning (EXP-010/030, TF_INKLING2_FREE_RIDE)
+
+---
+ zig/kernels/cuda/exl3_experts.cu      |  6 +++
+ zig/kernels/cuda/inkling2/ops.cu      | 67 +++++++++++++++++++++++++++
+ zig/src/families/inkling2/engine.zig  |  1 +
+ zig/src/families/inkling2/forward.zig |  3 ++
+ zig/src/families/inkling2/ops.zig     | 28 +++++++++++
+ zig/src/platform/environment.zig      |  5 ++
+ 6 files changed, 110 insertions(+)
+
+diff --git a/zig/kernels/cuda/exl3_experts.cu b/zig/kernels/cuda/exl3_experts.cu
+index 4d04503..eec04e8 100644
+--- a/zig/kernels/cuda/exl3_experts.cu
++++ b/zig/kernels/cuda/exl3_experts.cu
+@@ -264,6 +264,9 @@ extern "C" __global__ void tf_exl3_down_combine(const DownArgs a) {
+             o[j] = v[j] * HAD_SCALE * __half2float(a.svh_d[(size_t)e * a.d + n + j]);
+             a.y[(size_t)p * a.d + n + j] = o[j];
+         }
++    } else if (a.wts && a.wts[p] == 0.f) {
++#pragma unroll
++        for (int j = 0; j < 4; ++j) o[j] = 0.f;
+     } else {
+ #pragma unroll
+         for (int j = 0; j < 4; ++j) o[j] = a.y[(size_t)p * a.d + n + j];
+@@ -865,6 +868,9 @@ extern "C" __global__ void tf_exl3_down_combine_nd(const DownArgs a) {
+             o[j] = v[j] * HAD_SCALE * __half2float(a.svh_d[(size_t)e * a.d + n + j]);
+             if (!a.wts) a.y[(size_t)p * a.d + n + j] = o[j];
+         }
++    } else if (a.wts && a.wts[p] == 0.f) {
++#pragma unroll
++        for (int j = 0; j < 4; ++j) o[j] = 0.f;
+     } else {
+ #pragma unroll
+         for (int j = 0; j < 4; ++j) o[j] = a.y[(size_t)p * a.d + n + j];
+diff --git a/zig/kernels/cuda/inkling2/ops.cu b/zig/kernels/cuda/inkling2/ops.cu
+index cae7463..76e252b 100644
+--- a/zig/kernels/cuda/inkling2/ops.cu
++++ b/zig/kernels/cuda/inkling2/ops.cu
+@@ -2072,3 +2072,70 @@ tf_ink2_q8_to_mxfp8(const int8_t* __restrict__ codes, const float* __restrict__
+     out[off] = static_cast<uint8_t>(__nv_cvt_float_to_fp8(v * inv_s, __NV_SATFINITE, __NV_E4M3));
+     if (lane == 0) sc[mxfp8q::scale_idx(r, kg, k_groups_pad)] = e;
+ }
++
++// EXP-010/030 FREE-RIDE-MOE: keep free-riders, top k_min, or p_core mass; zero pruned singletons (renorm=0 default).
++extern "C" __global__ void __launch_bounds__(256)
++tf_ink2_free_ride(int* __restrict__ pick, float* __restrict__ wts,
++                  int rows, int E, int K, int k_min, float p_core, int renorm_on) {
++    tf_pdl::enter();
++    if (rows < 1 || rows > 256 || E <= 0 || E > 512 || K <= 0 || K > 16) return;
++    __shared__ int cnt[512];
++    __shared__ float sh_w[256][16];
++    __shared__ uint8_t sh_ord[256][16];
++    const int tid = threadIdx.x;
++    for (int e = tid; e < E; e += 256) cnt[e] = 0;
++    __syncthreads();
++    const int P = rows * K;
++    for (int p = tid; p < P; p += 256) {
++        const int e = pick[p];
++        if (e >= 0 && e < E) atomicAdd(&cnt[e], 1);
++    }
++    __syncthreads();
++    if (tid < rows) {
++        const int base = tid * K;
++        float* const lw = sh_w[tid];
++        uint8_t* const ord = sh_ord[tid];
++        float total_w = 0.0f;
++        for (int j = 0; j < K; ++j) {
++            const float wj = wts[base + j];
++            lw[j] = wj;
++            ord[j] = static_cast<uint8_t>(j);
++            total_w += wj;
++        }
++        // Insertion sort slot indices by weight descending (tie-break by slot index for determinism)
++        for (int i = 1; i < K; ++i) {
++            const uint8_t key = ord[i];
++            const float kw = lw[key];
++            int j = i - 1;
++            while (j >= 0 && (lw[ord[j]] < kw || (lw[ord[j]] == kw && ord[j] > key))) {
++                ord[j + 1] = ord[j];
++                --j;
++            }
++            ord[j + 1] = key;
++        }
++        const float thresh = p_core * total_w;
++        float cum = 0.0f;
++        float kept_w = 0.0f;
++        uint32_t keep_mask = 0u;
++        for (int rank = 0; rank < K; ++rank) {
++            const int slot = static_cast<int>(ord[rank]);
++            const int e = pick[base + slot];
++            const float wr = lw[slot];
++            const bool kflag = (e >= 0 && e < E) && (cnt[e] >= 2 || rank < k_min || cum < thresh);
++            if (kflag) {
++                keep_mask |= (1u << slot);
++                kept_w += wr;
++            }
++            cum += wr;
++        }
++        const float renorm = (renorm_on != 0 && kept_w > 1e-20f) ? (total_w / kept_w) : 1.0f;
++        for (int j = 0; j < K; ++j) {
++            if ((keep_mask & (1u << j)) != 0u) {
++                if (renorm_on != 0) wts[base + j] = lw[j] * renorm;
++            } else {
++                pick[base + j] = E;
++                wts[base + j] = 0.0f;
++            }
++        }
++    }
++}
+diff --git a/zig/src/families/inkling2/engine.zig b/zig/src/families/inkling2/engine.zig
+index 39dae28..f90e009 100644
+--- a/zig/src/families/inkling2/engine.zig
++++ b/zig/src/families/inkling2/engine.zig
+@@ -127,6 +127,7 @@ pub const Engine = struct {
+         std.log.info("inkling2: TF_INKLING2_PDL={d}: decode kernels {s}", .{ @intFromBool(lp.pdl), if (lp.pdl) "launch dependent (griddepcontrol, the same bits)" else "launch plain" });
+         if (lp.l2_stage) std.log.info("inkling2: TF_INKLING2_L2_STAGE=1: decode stages each layer's 8-bit o and its router into L2 from the side stream (hints, the same bits)", .{});
+         std.log.info("inkling2: TF_INKLING2_MOE_PIPE={d}: {s}", .{ @intFromBool(e.m.ops.moe_pipe), if (e.m.ops.moe_pipe) "prompt experts exchanges run in row chunks beside their slot combines (the same bits)" else "prompt experts exchanges follow their slot combines" });
++        if (e.m.ops.free_ride_on) std.log.info("inkling2: TF_INKLING2_FREE_RIDE=1: batch-aware singleton tail pruning (k_min={d}, p_core={d}%, renorm={d}, b1={d})", .{ e.m.ops.free_ride_kmin, @as(u32, @intFromFloat(@round(e.m.ops.free_ride_pcore * 100.0))), @intFromBool(e.m.ops.free_ride_renorm), @intFromBool(e.m.ops.free_ride_b1) });
+         if (e.m.ops.moe_half) std.log.info("inkling2: TF_INKLING2_MOE_HALF=1: prompt experts swaps run beside the combine of the rank's own rows (the same bits)", .{});
+         std.log.info("inkling2: TF_INKLING2_ROW_REDUCE={d}: {s}", .{ @intFromBool(e.m.ops.row_reduce), if (e.m.ops.row_reduce) "ordered prompt reduces own whole rows (no column split or join, the same bits)" else "ordered prompt reduces own column slices" });
+         std.log.info("inkling2: TF_INKLING2_ROUTER_TILES2={d}: {s}", .{ @intFromBool(e.m.ops.tiles2), if (e.m.ops.tiles2) "prompt rows' router row dots take tf_ink2_rowdot_tiles2 (the same bits)" else "prompt rows' router row dots take tf_ink2_rowdot_tiles" });
+diff --git a/zig/src/families/inkling2/forward.zig b/zig/src/families/inkling2/forward.zig
+index 9d2125b..639db65 100644
+--- a/zig/src/families/inkling2/forward.zig
++++ b/zig/src/families/inkling2/forward.zig
+@@ -1396,6 +1396,9 @@ pub const Forward = struct {
+                 try ops.rowdot(k, s, b.normed, l.router, b.scores, n, c.experts, h, false, true);
+                 try ops.topk(k, s, b.scores, l.bias, b.pick, b.wts, n, c.experts, c.topk, c.route_scale);
+             }
++            if (f.decode and (n >= 2 or k.free_ride_b1) and k.free_ride_on and l.experts == .exl3) {
++                try ops.freeRide(k, s, b.pick, b.wts, n, c.experts, c.topk);
++            }
+             const out = f.slot(b.moe, n);
+             // TF_INKLING2_MOE_PIPE: one tiled experts call leaves its slot combine to pipedReduce
+             var pending: ?experts.Combine = null;
+diff --git a/zig/src/families/inkling2/ops.zig b/zig/src/families/inkling2/ops.zig
+index ddbb82b..7284702 100644
+--- a/zig/src/families/inkling2/ops.zig
++++ b/zig/src/families/inkling2/ops.zig
+@@ -108,6 +108,12 @@ pub const Kernels = struct {
+     q8_merge: bool, // TF_INKLING2_Q8_MERGE: a decode row's q, gate, r, k and v take q8dot_set
+     route: cuda.Function, // tf_ink2_route: rowdot's sigmoid scores and topk's picks in one launch
+     route_fused: bool, // TF_INKLING2_ROUTE_FUSED (default on): decode rows take `route`
++    free_ride: cuda.Function, // tf_ink2_free_ride: EXP-010 batch-aware singleton tail pruning on decode verify
++    free_ride_on: bool, // TF_INKLING2_FREE_RIDE (default 0)
++    free_ride_kmin: i32, // TF_INKLING2_FREE_RIDE_KMIN (default 3)
++    free_ride_pcore: f32, // TF_INKLING2_FREE_RIDE_PCORE / 100.0 (default 80 -> 0.80)
++    free_ride_renorm: bool, // TF_INKLING2_FREE_RIDE_RENORM (default 0: leave kept weights untouched, EXP-030)
++    free_ride_b1: bool, // TF_INKLING2_FREE_RIDE_B1 (default 0: rows>=2 only; 1: also prune n==1 tail)
+     conv: cuda.Function,
+     softcap: cuda.Function,
+     top1: cuda.Function,
+@@ -192,6 +198,12 @@ pub const Kernels = struct {
+             .q8_merge = try @import("sys").environment.read(bool, "TF_INKLING2_Q8_MERGE", true),
+             .route = try mod.function("tf_ink2_route"),
+             .route_fused = try @import("sys").environment.read(bool, "TF_INKLING2_ROUTE_FUSED", true),
++            .free_ride = try mod.function("tf_ink2_free_ride"),
++            .free_ride_on = try @import("sys").environment.read(bool, "TF_INKLING2_FREE_RIDE", false),
++            .free_ride_kmin = @intCast(@min(@as(u32, 16), try @import("sys").environment.read(u32, "TF_INKLING2_FREE_RIDE_KMIN", 3))),
++            .free_ride_pcore = @as(f32, @floatFromInt(@min(@as(u32, 100), try @import("sys").environment.read(u32, "TF_INKLING2_FREE_RIDE_PCORE", 80)))) / 100.0,
++            .free_ride_renorm = try @import("sys").environment.read(bool, "TF_INKLING2_FREE_RIDE_RENORM", false),
++            .free_ride_b1 = try @import("sys").environment.read(bool, "TF_INKLING2_FREE_RIDE_B1", false),
+             .conv = try mod.function("tf_ink2_conv"),
+             .softcap = try mod.function("tf_ink2_softcap"),
+             .top1 = try mod.function("tf_ink2_top1"),
+@@ -556,6 +568,22 @@ pub fn route(k: *const Kernels, s: cuda.Stream, x: u64, w: u64, scores: u64, bia
+     try goDep(k, k.route, s, .{ .x = @intCast(rows), .y = @intCast((experts + 7) / 8) }, 256, &a);
+ }
+ 
++/// EXP-010 FREE-RIDE-MOE: prune singleton tail experts on decode verify batches (rows >= 2) and renormalize weights.
++pub fn freeRide(k: *const Kernels, s: cuda.Stream, pick: u64, wts: u64, rows: usize, experts: usize, top: usize) !void {
++    const min_rows: usize = if (k.free_ride_b1) 1 else 2;
++    if (!k.free_ride_on or rows < min_rows or rows > 256 or experts > 512 or top > 16) return;
++    var a: cuda.Args = .{};
++    a.add(pick);
++    a.add(wts);
++    a.add(int(rows));
++    a.add(int(experts));
++    a.add(int(top));
++    a.add(k.free_ride_kmin);
++    a.add(k.free_ride_pcore);
++    a.add(@as(i32, @intFromBool(k.free_ride_renorm)));
++    try goDep(k, k.free_ride, s, .{ .x = 1 }, 256, &a);
++}
++
+ /// A short convolution over each of `streams` streams' rows, their states carried (ops.cu's tf_ink2_conv).
+ pub fn conv(k: *const Kernels, s: cuda.Stream, c: ConvArgs, streams: usize) !void {
+     var a: cuda.Args = .{};
+diff --git a/zig/src/platform/environment.zig b/zig/src/platform/environment.zig
+index d3c7e95..52cd6d1 100644
+--- a/zig/src/platform/environment.zig
++++ b/zig/src/platform/environment.zig
+@@ -249,6 +249,11 @@ pub const rules = [_]Rule{
+     .{ .name = "TF_INKLING2_ROUTER_GEMM", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: prompt routers with >= 32 rows use cuBLASLt BF16->F32 GEMM + tf_ink2_topk_sig; unset or blank is 1)" },
+     .{ .name = "TF_INKLING2_PREFILL_MXFP8", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1 from sm_120: hardware Blackwell MXFP8 VEC32_UE8M0 cuBLASLt GEMMs for prompt q, gate and o at >= 128 rows; unset or blank is 1)" },
+     .{ .name = "TF_INKLING2_MOE_PIPE", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: at two ranks a prompt call's experts exchange runs in row chunks beside their slot combines, the same bits; unset or blank is 0)" },
++    .{ .name = "TF_INKLING2_FREE_RIDE", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: EXP-010 batch-aware singleton tail pruning on decode verify rows>=2; unset or blank is 0)" },
++    .{ .name = "TF_INKLING2_FREE_RIDE_KMIN", .scope = .inkling2, .kind = .u32, .forms = "1 to 16: minimum top-ranked experts kept per token under TF_INKLING2_FREE_RIDE=1; unset or blank is 3" },
++    .{ .name = "TF_INKLING2_FREE_RIDE_PCORE", .scope = .inkling2, .kind = .u32, .forms = "0 to 100: cumulative routing mass percent floor for singleton retention under TF_INKLING2_FREE_RIDE=1; unset or blank is 80" },
++    .{ .name = "TF_INKLING2_FREE_RIDE_RENORM", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (0: leave kept router weights untouched [EXP-030, default]; 1: renormalize kept weights to original sum)" },
++    .{ .name = "TF_INKLING2_FREE_RIDE_B1", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (0: decode verify rows>=2 only [default]; 1: also prune low-mass tail on B=1 undrafted decode)" },
+     .{ .name = "TF_INKLING2_ROW_REDUCE", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: a prompt call's ordered TP reduce gives each rank whole rows, no column split or join, the same bits; unset or blank is 1)" },
+     .{ .name = "TF_INKLING2_ROCE_AR_BF16", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: one-round BF16 RoCE all-reduce for o_proj and MoE down when the BF16 payload fits the RoCE buffer, outputting BF16 directly from o_proj; unset or blank is 1)" },
+     .{ .name = "TF_INKLING2_ROUTER_TILES2", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: prompt rows' router and conv-tap row dots take tf_ink2_rowdot_tiles2, the same bits; unset or blank is 1)" },
+-- 
+2.43.0
+

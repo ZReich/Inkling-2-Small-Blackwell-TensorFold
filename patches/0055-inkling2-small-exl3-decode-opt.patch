@@ -1,0 +1,194 @@
+diff --git a/zig/kernels/cuda/exl3_experts.cu b/zig/kernels/cuda/exl3_experts.cu
+index b5c7430..4d04503 100644
+--- a/zig/kernels/cuda/exl3_experts.cu
++++ b/zig/kernels/cuda/exl3_experts.cu
+@@ -433,6 +433,17 @@ extern "C" __global__ void tf_exl3_grouped_dec_1t(tf_exl3::GroupedArgs a) {
+     tf_exl3::dec_body<1, GROUPED_LOAD>(a, blockIdx.y, blockIdx.x, blockIdx.z);
+ }
+ 
++// Shared-input gate/up decode: reads x0[r / slots] for both gate and up (16x less rot_in traffic).
++extern "C" __global__ void tf_exl3_grouped_dec_1_si(tf_exl3::GroupedArgs a) {
++    tf_pdl::enter();
++    tf_exl3::dec_body<1, GROUPED_LOAD, true>(a, blockIdx.x, blockIdx.y, blockIdx.z);
++}
++
++extern "C" __global__ void tf_exl3_grouped_dec_1t_si(tf_exl3::GroupedArgs a) {
++    tf_pdl::enter();
++    tf_exl3::dec_body<1, GROUPED_LOAD, true>(a, blockIdx.y, blockIdx.x, blockIdx.z);
++}
++
+ // Gate and up of one mcg width (4: 2 bits, 6: 3 bits, 8: 4 bits), the softcapped SwiGLU (act_mode 3), 64-member items.
+ template <int K2>
+ __device__ __forceinline__ void prompt_gu_capped(const half* __restrict__ Xg, const half* __restrict__ Xu,
+diff --git a/zig/kernels/cuda/exl3_grouped_dec.cuh b/zig/kernels/cuda/exl3_grouped_dec.cuh
+index 788a21d..6d607ed 100644
+--- a/zig/kernels/cuda/exl3_grouped_dec.cuh
++++ b/zig/kernels/cuda/exl3_grouped_dec.cuh
+@@ -64,7 +64,8 @@ __device__ __forceinline__ void warp_tiles_ring(const uint32_t* T, int ntiles, i
+ 
+ // grouped_body<CB, DEC_NT, DEC_W, LOAD, 1> with the shared sums and the rings in one buffer: the same programs, k order
+ // and fp32 sums, so the same z as tf_exl3_grouped_1 (64 columns a block: grid y n / 64).
+-template <int CB, int LOAD>
++// SHARED_IN: gate and up share one rotated input per row (x0[r / slots]), eliminating 16x rot_in traffic.
++template <int CB, int LOAD, bool SHARED_IN = false>
+ __device__ __forceinline__ void dec_body(const GroupedArgs a, int u, int nblock, int zz) {
+     constexpr int NT = DEC_NT, W = DEC_W, M = 16;
+     if (u >= a.ucount[0]) return;
+@@ -72,7 +73,7 @@ __device__ __forceinline__ void dec_body(const GroupedArgs a, int u, int nblock,
+     const int mtile = zz % TILES;
+     const int split = (zz / TILES) % a.sk;
+     const int mat = zz / TILES / a.sk;
+-    const half* X = mat ? a.x1 : a.x0;
++    const half* X = SHARED_IN ? a.x0 : (mat ? a.x1 : a.x0);
+     const int e = a.standard ? a.uids[3 * u] : a.uids[u];
+     if (a.standard && e == a.skip) return;
+     const uint32_t* T = reinterpret_cast<const uint32_t*>(mat ? a.tp1[e] : a.tp0[e]);
+@@ -95,8 +96,10 @@ __device__ __forceinline__ void dec_body(const GroupedArgs a, int u, int nblock,
+     __syncthreads();
+     if (rows_sh[0] < 0) return;
+     const int r0[1] = {rows_sh[g]}, r1[1] = {rows_sh[g + 8]};
+-    const half* x0[1] = {X + (size_t)(r0[0] < 0 ? 0 : r0[0]) * a.k + 2 * t};
+-    const half* x1[1] = {X + (size_t)(r1[0] < 0 ? 0 : r1[0]) * a.k + 2 * t};
++    const int xr0 = r0[0] < 0 ? 0 : (SHARED_IN ? r0[0] / a.slots : r0[0]);
++    const int xr1 = r1[0] < 0 ? 0 : (SHARED_IN ? r1[0] / a.slots : r1[0]);
++    const half* x0[1] = {X + (size_t)xr0 * a.k + 2 * t};
++    const half* x1[1] = {X + (size_t)xr1 * a.k + 2 * t};
+     const int per_warp = (a.k >> 4) / a.sk / W;
+     const int kt0 = split * (per_warp * W) + warp * per_warp;
+     const int nt0 = nblock * NT;
+@@ -110,6 +113,9 @@ __device__ __forceinline__ void dec_body(const GroupedArgs a, int u, int nblock,
+             for (int c = 0; c < 4; ++c) acc[0][i][h][c] = 0.f;
+ 
+     switch (k2) {
++        case 4:
++            warp_tiles_ring<CB, 4, NT>(T, NTILES, kt0, per_warp, nt0, x0, x1, r0, r1, lane, acc, sh + warp * RING);
++            break;
+         case DEC_RING_K2:
+             warp_tiles_ring<CB, DEC_RING_K2, NT>(T, NTILES, kt0, per_warp, nt0, x0, x1, r0, r1, lane, acc, sh + warp * RING);
+             break;
+@@ -119,7 +125,6 @@ __device__ __forceinline__ void dec_body(const GroupedArgs a, int u, int nblock,
+         break;
+         TF_EXL3D_CASE(2)
+         TF_EXL3D_CASE(3)
+-        TF_EXL3D_CASE(4)
+         TF_EXL3D_CASE(5)
+         TF_EXL3D_CASE(7)
+         TF_EXL3D_CASE(8)
+diff --git a/zig/src/cuda/exl3_experts.zig b/zig/src/cuda/exl3_experts.zig
+index 0b96d9c..835e9ef 100644
+--- a/zig/src/cuda/exl3_experts.zig
++++ b/zig/src/cuda/exl3_experts.zig
+@@ -59,6 +59,8 @@ pub const Items = struct {
+     gu: ?Proj = null, // 16-member items: gate and up on this kernel instead of the codebook's grouped one
+     dn: ?Proj = null, // the same for the down projection
+     combine: ?Function = null, // the down epilogue and weighted sum instead of down_combine (same out; wts set)
++    rot_rows: ?Function = null, // shared-input rotation (rotates each row once into xg for gate and up)
++    g_sk_override: ?u32 = null, // optional gate/up K-split override (<= plan(d, w, true))
+ };
+ 
+ /// What one projection launches (experts.py default_config): the 8-tile 4-warp K splits, shape-fixed; n % 128 required.
+@@ -213,7 +215,8 @@ pub const Experts = struct {
+         std.debug.assert(l.experts >= 1 and l.experts <= 4096);
+         // SwiGLU-OAI: Grouped only
+         if (l.act_mode != 0 and l.act_mode != 1 and l.act_mode != 3) return error.BadExperts;
+-        const g_sk = try plan(d, w, true);
++        const g_sk_plan = try plan(d, w, true);
++        const g_sk = if (it) |i| (if (i.g_sk_override) |o| @min(o, g_sk_plan) else g_sk_plan) else g_sk_plan;
+         const d_sk = try plan(w, d, false);
+         const p = rows * slots;
+         const maxu = @min(p, l.experts);
+@@ -257,19 +260,30 @@ pub const Experts = struct {
+             try launch_.launch(e.group, .{ .grid = .{ .x = 1, .y = 1, .z = 1 }, .block = .{ .x = 1024, .y = 1, .z = 1 }, .shared = @intCast(rows * slots * 4) }, s, &a);
+         }
+ 
+-        var r: launch_.Args = .{};
+-        r.add(x);
+-        r.add(i32d(x_stride));
+-        r.add(@as(i32, @backingInt(x_dtype)));
+-        r.add(pick);
+-        r.add(l.suh_g);
+-        r.add(l.suh_u);
+-        r.add(sc.xg);
+-        r.add(sc.xu);
+-        r.add(i32d(d));
+-        r.add(i32d(slots));
+-        r.add(i32d(l.experts));
+-        try launch_.launch(e.rot_in, .{ .grid = .{ .x = @intCast(p), .y = @intCast(d / 128), .z = 2 }, .block = .{ .x = 32, .y = 1, .z = 1 } }, s, &r);
++        if (items and it.?.rot_rows != null) {
++            var r: launch_.Args = .{};
++            r.add(x);
++            r.add(i32d(x_stride));
++            r.add(@as(i32, @backingInt(x_dtype)));
++            r.add(l.suh_g);
++            r.add(sc.xg);
++            r.add(i32d(d));
++            try launch_.launch(it.?.rot_rows.?, .{ .grid = .{ .x = @intCast(rows), .y = @intCast(d / 128), .z = 1 }, .block = .{ .x = 32, .y = 1, .z = 1 } }, s, &r);
++        } else {
++            var r: launch_.Args = .{};
++            r.add(x);
++            r.add(i32d(x_stride));
++            r.add(@as(i32, @backingInt(x_dtype)));
++            r.add(pick);
++            r.add(l.suh_g);
++            r.add(l.suh_u);
++            r.add(sc.xg);
++            r.add(sc.xu);
++            r.add(i32d(d));
++            r.add(i32d(slots));
++            r.add(i32d(l.experts));
++            try launch_.launch(e.rot_in, .{ .grid = .{ .x = @intCast(p), .y = @intCast(d / 128), .z = 2 }, .block = .{ .x = 32, .y = 1, .z = 1 } }, s, &r);
++        }
+ 
+         var g: launch_.Args = .{};
+         g.add(sc.xg);
+diff --git a/zig/src/families/inkling2/experts.zig b/zig/src/families/inkling2/experts.zig
+index ea4d4ff..eb0bc2a 100644
+--- a/zig/src/families/inkling2/experts.zig
++++ b/zig/src/families/inkling2/experts.zig
+@@ -32,6 +32,7 @@ const prompt128_tile = 128;
+ /// The fast mcg kernels in core's exl3_experts image (TF_INKLING2_EXL3_FAST, default 1).
+ const Fast = struct {
+     dec: cuda.Function, // tf_exl3_grouped_dec_1: 64 columns by 16 members, tf_exl3_grouped_1's sums
++    dec_si: cuda.Function, // shared-input gate/up variant (reads x0[r / slots])
+     dec_swap: bool = false, // TF_INKLING2_EXL3_DEC_SWAP: `dec` is tf_exl3_grouped_dec_1t (grid x the column block)
+     tail_core: u32 = 0, // TF_INKLING2_EXL3_TAIL_CORE: bit 1 gate/up, bit 2 down on core's 128-column kernel above 16 rows
+     gu: [3]cuda.Function, // the softcapped gate/up prompt kernels at k2 4, 6, 8 (2, 3, 4 bits)
+@@ -44,9 +45,11 @@ const Fast = struct {
+     combine_nd: ?cuda.Function = null, // TF_INKLING2_EXL3_NO_SLOT_ROWS: tf_exl3_down_combine_nd (no dead slot-row stores)
+ 
+     fn resolve(m: cuda.Module) !Fast {
++        const swap = try @import("sys").environment.read(bool, "TF_INKLING2_EXL3_DEC_SWAP", false);
+         return .{
+-            .dec = try m.function(if (try @import("sys").environment.read(bool, "TF_INKLING2_EXL3_DEC_SWAP", false)) "tf_exl3_grouped_dec_1t" else "tf_exl3_grouped_dec_1"),
+-            .dec_swap = try @import("sys").environment.read(bool, "TF_INKLING2_EXL3_DEC_SWAP", false),
++            .dec = try m.function(if (swap) "tf_exl3_grouped_dec_1t" else "tf_exl3_grouped_dec_1"),
++            .dec_si = try m.function(if (swap) "tf_exl3_grouped_dec_1t_si" else "tf_exl3_grouped_dec_1_si"),
++            .dec_swap = swap,
+             .tail_core = try @import("sys").environment.read(u32, "TF_INKLING2_EXL3_TAIL_CORE", 0),
+             .gu = .{ try m.function("tf_exl3_prompt_gu_capped_k4"), try m.function("tf_exl3_prompt_gu_capped_k6"), try m.function("tf_exl3_prompt_gu_capped_k8") },
+             .dn = .{ try m.function("tf_exl3_prompt_down_k4"), try m.function("tf_exl3_prompt_down_k6"), try m.function("tf_exl3_prompt_down") },
+@@ -54,7 +57,7 @@ const Fast = struct {
+             .wide = if (try @import("sys").environment.read(bool, "TF_INKLING2_EXL3_PROMPT_128", false)) try Wide.resolve(m) else null,
+             .rot_rows = if (try @import("sys").environment.read(bool, "TF_INKLING2_EXL3_SHARED_IN", true)) try m.function("tf_exl3_experts_rot_rows") else null,
+             .dn_fuse = if (try fuseFromEnv()) .{ try m.function("tf_exl3_prompt_down_k4_fuse"), try m.function("tf_exl3_prompt_down_k6_fuse"), try m.function("tf_exl3_prompt_down_fuse") } else null,
+-            .combine_nd = if (try @import("sys").environment.read(bool, "TF_INKLING2_EXL3_NO_SLOT_ROWS", false)) try m.function("tf_exl3_down_combine_nd") else null,
++            .combine_nd = if (try @import("sys").environment.read(bool, "TF_INKLING2_EXL3_NO_SLOT_ROWS", true)) try m.function("tf_exl3_down_combine_nd") else null,
+             .nb = if (try @import("sys").environment.read(bool, "TF_INKLING2_PROMPT_NB", true)) .{
+                 .gu = .{ try m.function("tf_exl3_prompt_gu_capped_nb_k4"), try m.function("tf_exl3_prompt_gu_capped_nb_k6"), try m.function("tf_exl3_prompt_gu_capped_k8") },
+                 .dn = .{ try m.function("tf_exl3_prompt_down_nb_k4"), try m.function("tf_exl3_prompt_down_nb_k6"), try m.function("tf_exl3_prompt_down_nb") },
+@@ -298,7 +301,14 @@ pub fn run(e: *const Kernels, s: cuda.Stream, l: ex.Layer, caps: Caps, bits: Bit
+         // TF_INKLING2_EXL3_TAIL_CORE: prompt tails (> 16 rows) may keep core's 128-column kernel per projection;
+         // tf_exl3_grouped_dec_1 makes tf_exl3_grouped_1's sums, so z is the same either way
+         const core = if (rows > 16) f.tail_core else 0;
+-        if (core & 1 == 0) it.gu = .{ .f = f.dec, .cols = 64, .pdl = e.pdl, .swap = f.dec_swap };
++        if (core & 1 == 0) {
++            const use_si = f.rot_rows != null and l.shared_gu_in;
++            if (use_si) it.rot_rows = f.rot_rows;
++            it.gu = .{ .f = if (use_si) f.dec_si else f.dec, .cols = 64, .pdl = e.pdl, .swap = f.dec_swap };
++            if (l.dims % 64 == 0) {
++                it.g_sk_override = if (rows >= 2) 1 else if (l.dims % 128 == 0) 2 else 1;
++            }
++        }
+         // one row: core's 128-column kernel measured ahead on 3- and 4-bit downs after a 2-bit gate/up
+         if (rows > 1 and core & 2 == 0) it.dn = .{ .f = f.dec, .cols = 64, .pdl = e.pdl, .swap = f.dec_swap };
+     };

@@ -1,0 +1,1046 @@
+diff --git a/zig/kernels/cuda/inkling2/mtp.cu b/zig/kernels/cuda/inkling2/mtp.cu
+index 7cea7d5..3aa2a06 100644
+--- a/zig/kernels/cuda/inkling2/mtp.cu
++++ b/zig/kernels/cuda/inkling2/mtp.cu
+@@ -5,6 +5,8 @@
+ // rank 256, 8 taps fused 6 ways (five layers and the Markov head).
+ #include <cstdint>
+ #include <cuda_bf16.h>
++#include <cuda_fp16.h>
++#include <cuda_fp8.h>
+ 
+ #include "common/reduce.cuh"
+ 
+@@ -140,11 +142,13 @@ extern "C" __global__ void __launch_bounds__(128) tf_ink2s_ctx_kv(const uint16_t
+ 
+ // ---- drafter: the proposal block --------------------------------------------------------------------------------
+ 
+-// Row 0: the pending token's embedding (already normed); rows 1..7: mask_embed.
++// Each block of 8 rows: row 0 its stream's pending token's embedding (already normed, anchor [B][C]); rows 1..7
++// mask_embed. Block a row.
+ extern "C" __global__ void __launch_bounds__(256) tf_ink2s_init_rows(const uint16_t* __restrict__ anchor, const uint16_t* __restrict__ mask,
+                                                                      uint16_t* __restrict__ rows, int C) {
++    using namespace ink2s;
+     const int row = blockIdx.x;
+-    const uint16_t* src = row == 0 ? anchor : mask;
++    const uint16_t* src = row % kRows == 0 ? anchor + static_cast<size_t>(row / kRows) * C : mask;
+     for (int d = threadIdx.x; d < C; d += blockDim.x) rows[static_cast<size_t>(row) * C + d] = src[d];
+ }
+ 
+@@ -356,14 +360,19 @@ extern "C" __global__ void __launch_bounds__(256) tf_ink2s_kappa(const uint16_t*
+ }
+ 
+ // A recurrence step's raw sums: raw[o] = ctx[j][o] + rnn_proj[o, :2R] . [state (0 at j = 0), w1[walk[j]]].
+-// A warp an output, 8 outputs a block (96 blocks for 3R = 768).
+-extern "C" __global__ void __launch_bounds__(256) tf_ink2s_rnn_raw(const float* __restrict__ ctx, const uint16_t* __restrict__ W,
+-                                                                   const uint16_t* __restrict__ w1, const int* __restrict__ walk, int j,
+-                                                                   const uint16_t* __restrict__ state, float* __restrict__ raw, int R,
++// A warp an output, 8 outputs a block (96 blocks for 3R = 768); blockIdx.y a held stream: its walk walks[y], its
++// ctx rows ctx_stride floats apart, its state, raw and latent R, 3R and R apart.
++extern "C" __global__ void __launch_bounds__(256) tf_ink2s_rnn_raw(const float* __restrict__ ctx, long long ctx_stride, const uint16_t* __restrict__ W,
++                                                                   const uint16_t* __restrict__ w1, const unsigned long long* __restrict__ walks,
++                                                                   int j, const uint16_t* __restrict__ state, float* __restrict__ raw, int R,
+                                                                    int C) {
+     using namespace ink2s;
+     __shared__ float in[512];
+-    const int t = threadIdx.x, lane = t & 31;
++    const int t = threadIdx.x, lane = t & 31, y = blockIdx.y;
++    const int* walk = reinterpret_cast<const int*>(walks[y]);
++    state += static_cast<size_t>(y) * R;
++    raw += static_cast<size_t>(y) * 3 * R;
++    ctx += static_cast<size_t>(y) * ctx_stride;
+     const size_t prev = static_cast<size_t>(walk[j]);
+     for (int c = t; c < R; c += blockDim.x) {
+         in[c] = j == 0 ? 0.0f : bf(state[c]);
+@@ -387,12 +396,15 @@ extern "C" __global__ void __launch_bounds__(256) tf_ink2s_rnn_raw(const float*
+     if (lane == 0) raw[o] = s + ctx[static_cast<size_t>(j) * 3 * R + o];
+ }
+ 
+-// The step's gates from its raw sums (one block, R threads), rounded as the bf16 ops.
++// The step's gates from its raw sums (a block a held stream, R threads), rounded as the bf16 ops.
+ extern "C" __global__ void __launch_bounds__(256) tf_ink2s_rnn_gate(const float* __restrict__ raw, int j, uint16_t* __restrict__ state,
+                                                                     uint16_t* __restrict__ latent, int R) {
+     using namespace ink2s;
+-    const int c = threadIdx.x;
++    const int c = threadIdx.x, y = blockIdx.x;
+     if (c >= R) return;
++    raw += static_cast<size_t>(y) * 3 * R;
++    state += static_cast<size_t>(y) * R;
++    latent += static_cast<size_t>(y) * R;
+     const float prior = j == 0 ? 0.0f : bf(state[c]);
+     const float gate = bfr(1.0f / (1.0f + expf(-bfr(raw[c]))));
+     const float cand = bfr(tanhf(bfr(raw[R + c])));
+@@ -453,9 +465,13 @@ __device__ __forceinline__ void blockBest(float& bv, int& bi) {
+ 
+ }  // namespace ink2s
+ 
+-// Stage 1: each block's best of its 4,096 logits into part[block] (value, id).
+-extern "C" __global__ void __launch_bounds__(256) tf_ink2s_pick_part(const float* __restrict__ x, int n, float2* __restrict__ part) {
++// Stage 1: each block's best of its 4,096 logits into part[block] (value, id); blockIdx.y a held stream, its logits
++// x_stride apart and its parts gridDim.x apart.
++extern "C" __global__ void __launch_bounds__(256) tf_ink2s_pick_part(const float* __restrict__ x, long long x_stride, int n,
++                                                                     float2* __restrict__ part) {
+     using namespace ink2s;
++    x += static_cast<size_t>(blockIdx.y) * x_stride;
++    part += static_cast<size_t>(blockIdx.y) * gridDim.x;
+     float bv = -INFINITY;
+     int bi = 0x7fffffff;
+     const int base = blockIdx.x * 4096;
+@@ -464,14 +480,17 @@ extern "C" __global__ void __launch_bounds__(256) tf_ink2s_pick_part(const float
+     if (threadIdx.x == 0) part[blockIdx.x] = make_float2(bv, __int_as_float(bi));
+ }
+ 
+-// Stage 2: walk[j + 1] = the best of the parts (the first maximum overall); 0 when no logit beats -inf.
+-extern "C" __global__ void __launch_bounds__(256) tf_ink2s_pick(const float2* __restrict__ part, int parts, int* __restrict__ walk, int j) {
++// Stage 2: walks[y][j + 1] = the best of stream y's parts (the first maximum overall); 0 when no logit beats -inf.
++// A block a held stream.
++extern "C" __global__ void __launch_bounds__(256) tf_ink2s_pick(const float2* __restrict__ part, int parts,
++                                                                const unsigned long long* __restrict__ walks, int j) {
+     using namespace ink2s;
++    part += static_cast<size_t>(blockIdx.x) * parts;
+     float bv = -INFINITY;
+     int bi = 0x7fffffff;
+     for (int i = threadIdx.x; i < parts; i += blockDim.x) better(bv, bi, part[i].x, __float_as_int(part[i].y));
+     blockBest(bv, bi);
+-    if (threadIdx.x == 0) walk[j + 1] = bi == 0x7fffffff ? 0 : bi;
++    if (threadIdx.x == 0) reinterpret_cast<int*>(walks[blockIdx.x])[j + 1] = bi == 0x7fffffff ? 0 : bi;
+ }
+ 
+ // ---- load: the folded Markov output head ------------------------------------------------------------------------
+@@ -487,3 +506,199 @@ extern "C" __global__ void __launch_bounds__(256) tf_ink2s_fold(const float* __r
+     if (r < R) phi[static_cast<size_t>(v) * R + r] = o;
+     else beta[v] = o;
+ }
++
++// ---- fast drafter: FP8 weights (draft proposals alone; the target verifies every draft) ---------------------------
++
++namespace ink2s {
++
++// Two e4m3 codes (low byte first) as an f16x2 word: the same values, exactly.
++__device__ __forceinline__ uint32_t e4m3x2h(uint32_t pair) {
++    const __half2_raw r = __nv_cvt_fp8x2_to_halfraw2(static_cast<__nv_fp8x2_storage_t>(pair & 0xffffu), __NV_E4M3);
++    return static_cast<uint32_t>(r.x) | (static_cast<uint32_t>(r.y) << 16);
++}
++
++// Two bf16 (low first) as an f16x2 word, clamped to f16's finite range.
++__device__ __forceinline__ uint32_t bf2h(uint32_t w) {
++    const float lo = fminf(fmaxf(__uint_as_float(w << 16), -65504.0f), 65504.0f);
++    const float hi = fminf(fmaxf(__uint_as_float(w & 0xffff0000u), -65504.0f), 65504.0f);
++    const __half2 h = __floats2half2_rn(lo, hi);
++    return *reinterpret_cast<const uint32_t*>(&h);
++}
++
++__device__ __forceinline__ void mma16816(float (&c)[4], uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3, uint32_t b0, uint32_t b1) {
++    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
++                 : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
++                 : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
++}
++
++__device__ __forceinline__ uint32_t word(const uint4& v, int i) { return i == 0 ? v.x : i == 1 ? v.y : i == 2 ? v.z : v.w; }
++
++constexpr int kMmWarps = 8;
++constexpr int kMmNT = 4;  // 8-output tiles a warp: 32 outputs a block
++
++// out bf16 [rows][ldo] = scale[n] * (x[rows][K] . codes[n][K]) for rows <= 16 MT: tensor cores (m16n8k16 f16, fp32
++// sums). A 64-column chunk a warp at a time, the block's 8 warps splitting K; lane (g, t) loads weight row g's 16 codes
++// [16t, 16t + 16) of the chunk in one 128-bit load and x's rows g, g + 8 over the same columns, so mma step i's
++// k slots (2t, 2t + 1 | 2t + 8, 2t + 9) are the chunk's columns 16t + 4i + (0, 1 | 2, 3) in A and B alike. Each
++// weight byte is read once for all rows. K % 64 == 0.
++template <int MT>
++__device__ __forceinline__ void mm8(const uint16_t* __restrict__ x, int ldx, const uint8_t* __restrict__ W,
++                                    const float* __restrict__ scale, uint16_t* __restrict__ out, int ldo, int rows, int N,
++                                    int K) {
++    __shared__ float red[kMmWarps][MT * 16][kMmNT * 8 + 1];
++    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, g = lane >> 2, t = lane & 3;
++    const int n0 = blockIdx.x * kMmNT * 8;
++    float acc[MT][kMmNT][4];
++#pragma unroll
++    for (int m = 0; m < MT; ++m)
++#pragma unroll
++        for (int q = 0; q < kMmNT; ++q)
++#pragma unroll
++            for (int e = 0; e < 4; ++e) acc[m][q][e] = 0.0f;
++    const uint8_t* wrow[kMmNT];
++    bool wok[kMmNT];
++#pragma unroll
++    for (int q = 0; q < kMmNT; ++q) {
++        const int n = n0 + q * 8 + g;
++        wok[q] = n < N;
++        wrow[q] = W + static_cast<size_t>(wok[q] ? n : 0) * K + t * 16;
++    }
++    const uint16_t* xrow[MT][2];
++    bool xok[MT][2];
++#pragma unroll
++    for (int m = 0; m < MT; ++m)
++#pragma unroll
++        for (int h = 0; h < 2; ++h) {
++            const int r = m * 16 + h * 8 + g;
++            xok[m][h] = r < rows;
++            xrow[m][h] = x + static_cast<size_t>(xok[m][h] ? r : 0) * ldx + t * 16;
++        }
++    const int chunks = K / 64;
++#pragma unroll 2
++    for (int c = warp; c < chunks; c += kMmWarps) {
++        const int k = c * 64;
++        uint4 wv[kMmNT];
++#pragma unroll
++        for (int q = 0; q < kMmNT; ++q) wv[q] = wok[q] ? __ldg(reinterpret_cast<const uint4*>(wrow[q] + k)) : make_uint4(0, 0, 0, 0);
++        uint32_t a[MT][2][8];
++#pragma unroll
++        for (int m = 0; m < MT; ++m)
++#pragma unroll
++            for (int h = 0; h < 2; ++h) {
++                if (xok[m][h]) {
++                    const uint4 u0 = __ldg(reinterpret_cast<const uint4*>(xrow[m][h] + k));
++                    const uint4 u1 = __ldg(reinterpret_cast<const uint4*>(xrow[m][h] + k + 8));
++#pragma unroll
++                    for (int i = 0; i < 4; ++i) {
++                        a[m][h][i] = bf2h(word(u0, i));
++                        a[m][h][4 + i] = bf2h(word(u1, i));
++                    }
++                } else {
++#pragma unroll
++                    for (int i = 0; i < 8; ++i) a[m][h][i] = 0u;
++                }
++            }
++#pragma unroll
++        for (int i = 0; i < 4; ++i)
++#pragma unroll
++            for (int q = 0; q < kMmNT; ++q) {
++                const uint32_t wd = word(wv[q], i);
++                const uint32_t b0 = e4m3x2h(wd), b1 = e4m3x2h(wd >> 16);
++#pragma unroll
++                for (int m = 0; m < MT; ++m) mma16816(acc[m][q], a[m][0][2 * i], a[m][1][2 * i], a[m][0][2 * i + 1], a[m][1][2 * i + 1], b0, b1);
++            }
++    }
++#pragma unroll
++    for (int m = 0; m < MT; ++m)
++#pragma unroll
++        for (int q = 0; q < kMmNT; ++q) {
++            red[warp][m * 16 + g][q * 8 + 2 * t] = acc[m][q][0];
++            red[warp][m * 16 + g][q * 8 + 2 * t + 1] = acc[m][q][1];
++            red[warp][m * 16 + 8 + g][q * 8 + 2 * t] = acc[m][q][2];
++            red[warp][m * 16 + 8 + g][q * 8 + 2 * t + 1] = acc[m][q][3];
++        }
++    __syncthreads();
++    for (int i = threadIdx.x; i < MT * 16 * kMmNT * 8; i += blockDim.x) {
++        const int r = i / (kMmNT * 8), col = i % (kMmNT * 8), n = n0 + col;
++        if (r >= rows || n >= N) continue;
++        float s = 0.0f;
++#pragma unroll
++        for (int w = 0; w < kMmWarps; ++w) s += red[w][r][col];
++        out[static_cast<size_t>(r) * ldo + n] = tobf(s * __ldg(scale + n));
++    }
++}
++
++}  // namespace ink2s
++
++#define TF_INK2S_MM8(MT)                                                                                               \
++    extern "C" __global__ void __launch_bounds__(256) tf_ink2s_mm8_m##MT(const uint16_t* __restrict__ x, int ldx,     \
++        const uint8_t* __restrict__ W, const float* __restrict__ scale, uint16_t* __restrict__ out, int ldo, int rows, \
++        int N, int K) {                                                                                                \
++        ink2s::mm8<MT>(x, ldx, W, scale, out, ldo, rows, N, K);                                                        \
++    }
++TF_INK2S_MM8(1)
++TF_INK2S_MM8(2)
++
++// phi bf16 [V][256] as e4m3 rows at amax_v / 448 (codes [V][256], scales [V]): the walk reads half the bytes a step.
++extern "C" __global__ void __launch_bounds__(256) tf_ink2s_phi8(const uint16_t* __restrict__ phi, uint8_t* __restrict__ out,
++                                                                float* __restrict__ scales, int nv) {
++    using namespace ink2s;
++    const int v = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5), lane = threadIdx.x & 31;
++    if (v >= nv) return;
++    const uint4 pv = reinterpret_cast<const uint4*>(phi + static_cast<size_t>(v) * 256)[lane];
++    float f[8];
++#pragma unroll
++    for (int i = 0; i < 4; ++i) {
++        const uint32_t w = word(pv, i);
++        f[2 * i] = bf(static_cast<uint16_t>(w & 0xffffu));
++        f[2 * i + 1] = bf(static_cast<uint16_t>(w >> 16));
++    }
++    float m = 0.0f;
++#pragma unroll
++    for (int i = 0; i < 8; ++i) m = fmaxf(m, fabsf(f[i]));
++    m = tf_common::warp_max(m);
++    const float sc = m > 0.0f ? m / 448.0f : 1.0f, inv = 1.0f / sc;
++    uint32_t q[2] = {0u, 0u};
++#pragma unroll
++    for (int i = 0; i < 8; ++i)
++        q[i / 4] |= static_cast<uint32_t>(__nv_cvt_float_to_fp8(f[i] * inv, __NV_SATFINITE, __NV_E4M3)) << (8 * (i % 4));
++    reinterpret_cast<uint2*>(out + static_cast<size_t>(v) * 256)[lane] = make_uint2(q[0], q[1]);
++    if (lane == 0) scales[v] = sc;
++}
++
++// tf_ink2s_vocab over the FP8 phi for n held streams at once (phi read once a step): stream st's logits
++// softcap(bf16(base_st + bf16(beta + scale_v * phi8_v . latent_st))), -inf past `valid`; base rows base_stride apart,
++// latents [n][256], out rows nv apart. A warp a token.
++extern "C" __global__ void __launch_bounds__(256) tf_ink2s_vocab8(const uint16_t* __restrict__ base, long long base_stride,
++                                                                  const uint16_t* __restrict__ latent, const uint8_t* __restrict__ phi,
++                                                                  const float* __restrict__ scales, const uint16_t* __restrict__ beta,
++                                                                  float cap, int valid, int nv, int n, float* __restrict__ out) {
++    using namespace ink2s;
++    const int v = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5), lane = threadIdx.x & 31;
++    if (v >= nv) return;
++    const uint2 pv = reinterpret_cast<const uint2*>(phi + static_cast<size_t>(v) * 256)[lane];
++    float p[8];
++#pragma unroll
++    for (int i = 0; i < 4; ++i) {
++        const __half2_raw r = __nv_cvt_fp8x2_to_halfraw2(static_cast<__nv_fp8x2_storage_t>(((i < 2 ? pv.x : pv.y) >> (16 * (i % 2))) & 0xffffu), __NV_E4M3);
++        p[2 * i] = __half2float(__half(__half_raw{r.x}));
++        p[2 * i + 1] = __half2float(__half(__half_raw{r.y}));
++    }
++    const float bt = bf(beta[v]), sc = scales[v];
++    for (int st = 0; st < n; ++st) {
++        const uint4 lv = reinterpret_cast<const uint4*>(latent + static_cast<size_t>(st) * 256)[lane];
++        float s = 0.0f;
++#pragma unroll
++        for (int i = 0; i < 4; ++i) {
++            const uint32_t w = word(lv, i);
++            s += p[2 * i] * bf(static_cast<uint16_t>(w & 0xffffu));
++            s += p[2 * i + 1] * bf(static_cast<uint16_t>(w >> 16));
++        }
++        s = tf_common::warp_sum(s) * sc;
++        if (lane == 0) {
++            const float b = bfr(s + bt);
++            const float xv = bfr(bf(base[st * base_stride + v]) + b);
++            out[static_cast<size_t>(st) * nv + v] = v < valid ? bfr(tanhf(xv / cap) * cap) : -INFINITY;
++        }
++    }
++}
+diff --git a/zig/src/families/inkling2/dspark.zig b/zig/src/families/inkling2/dspark.zig
+index 4e6727d..891cf9a 100644
+--- a/zig/src/families/inkling2/dspark.zig
++++ b/zig/src/families/inkling2/dspark.zig
+@@ -4,6 +4,10 @@
+ //! the draft logits read a whole copy of the BF16 unembedding (rank 0's head holds a quarter of the vocabulary).
+ //! Math: the Metal Mini drafter (#4337, #4447), Inkling 2 Small's CUDA DSpark kernels (#4128) and the Inkling 2 Mini
+ //! DGX Spark recipe's CUDA drafter (MiaAI-Lab), at Small's widths (mtp.cu).
++//! Fast path (TF_INKLING2_DSPARK_FP8, on unless 0): the five layers' projections, the draft head and the folded
++//! Markov phi as row-scaled e4m3 copies on tensor cores, and a shared round's streams held as one batch of up to
++//! `max_batch` blocks, so each weight is read once a round. Drafts alone read them: the target verifies every draft,
++//! so replies stay token for token those of `"draft": false`.
+ const std = @import("std");
+ const cuda = @import("cuda");
+ const core = @import("core");
+@@ -42,6 +46,9 @@ pub const local_ring = std.mem.alignForward(usize, window + block, 128);
+ pub const absorb_rows = engine.prompt_rows;
+ const chunk = 1024;
+ const row_bytes = taps.len * hidden * 2;
++/// Streams one hold pass batches: 32 rows, mtp.cu's tf_ink2s_mm8_m2 at most.
++pub const max_batch = 4;
++const max_rows = max_batch * block;
+ 
+ /// The global layer's ring: the served window, its block, rounded to 128 (a block past the window never wraps).
+ pub fn globalRing(context: usize) usize {
+@@ -53,8 +60,9 @@ pub fn laneBytes(context: usize) usize {
+     return (n_layers - 1) * 2 * local_ring * kv_width * 2 + 2 * globalRing(context) * kv_width * 2 + hidden * 2 + 256;
+ }
+ 
+-/// A bf16 row-major [n, k] weight on the device.
+-const Linear = struct { ptr: u64, n: usize, k: usize };
++/// A row-major [n, k] weight on the device: bf16 at `ptr` (0: none), and/or e4m3 `codes` [n, k] with an fp32 scale
++/// a row (0: none).
++const Linear = struct { ptr: u64, n: usize, k: usize, codes: u64 = 0, scale: u64 = 0 };
+ 
+ const Layer = struct {
+     qkv: Linear, // [q | k | v][H]
+@@ -86,6 +94,9 @@ const Kernels = struct {
+     pick_part: cuda.Function,
+     pick: cuda.Function,
+     fold: cuda.Function,
++    mm8: [2]cuda.Function, // tf_ink2s_mm8_m1 (<= 16 rows), _m2 (<= 32)
++    phi8: cuda.Function,
++    vocab8: cuda.Function,
+ 
+     fn load(d: *const cuda.Driver) !Kernels {
+         if (!cuda.kernels.available) return error.BuiltWithoutKernels;
+@@ -96,6 +107,9 @@ const Kernels = struct {
+         inline for (.{ "fuse", "ctx_kv", "init_rows", "resnorm", "block_qkv", "attn", "merge", "swiglu", "kappa", "rnn_raw", "rnn_gate", "vocab", "pick_part", "pick", "fold" }) |name| {
+             @field(k, name) = try mod.function("tf_ink2s_" ++ name);
+         }
++        k.mm8 = .{ try mod.function("tf_ink2s_mm8_m1"), try mod.function("tf_ink2s_mm8_m2") };
++        k.phi8 = try mod.function("tf_ink2s_phi8");
++        k.vocab8 = try mod.function("tf_ink2s_vocab8");
+         return k;
+     }
+ };
+@@ -148,7 +162,8 @@ pub const Drafter = struct {
+     vocab: usize, // the head's rows (padded vocabulary)
+     valid: usize, // its real tokens
+     layers: [n_layers]Layer = undefined,
+-    unembed: Linear = undefined, // the whole bf16 head [vocab][H]
++    unembed: Linear = undefined, // the whole head [vocab][H]: e4m3 rows (fp8), else bf16
++    fp8: bool = true, // TF_INKLING2_DSPARK_FP8: e4m3 layers, head and phi
+     fuse: u64 = 0,
+     mask: u64 = 0,
+     norm: u64 = 0,
+@@ -157,27 +172,31 @@ pub const Drafter = struct {
+     w1: u64 = 0,
+     phi: u64 = 0,
+     beta: u64 = 0,
++    phi8: u64 = 0, // e4m3 phi [V][R] (fp8), its row scales in phi_scales
++    phi_scales: u64 = 0,
+     dflare: u64 = 0, // [6][H]: the five layers', then the Markov head's
+-    // scratch, one hold or one absorb pass at a time on the target's stream
++    // scratch, one hold or one absorb pass at a time on the target's stream; a hold's rows are max_rows at most
+     c: u64 = 0, // bf16 [6][absorb_rows][H]
+     kv: u64 = 0, // bf16 [absorb_rows][2 * kv]
+     x: u64 = 0,
+     resid: u64 = 0,
+     next_resid: u64 = 0,
+     y: u64 = 0,
+-    anchor: u64 = 0,
++    anchor: u64 = 0, // bf16 [max_batch][H]
++    pend: u64 = 0, // int32 [max_batch]: the held streams' pending tokens
++    walks: u64 = 0, // u64 [max_batch]: the held streams' walks
+     qkv: u64 = 0,
+     q: u64 = 0,
+     att: u64 = 0,
+     gu: u64 = 0,
+     act: u64 = 0,
+-    base: u64 = 0, // bf16 [7][V]
+-    kappa: u64 = 0, // fp32 [7][3R]
+-    state: u64 = 0,
+-    latent: u64 = 0,
+-    logits: u64 = 0, // fp32 [V]
+-    raw: u64 = 0, // fp32 [3R]: a recurrence step's sums
+-    picks: u64 = 0, // float2 [V / 4096]: the pick's first stage
++    base: u64 = 0, // bf16 [max_rows - 1][V]: stream s's step j at row s * 8 + j
++    kappa: u64 = 0, // fp32 [max_batch][7][3R]
++    state: u64 = 0, // bf16 [max_batch][R]
++    latent: u64 = 0, // bf16 [max_batch][R]
++    logits: u64 = 0, // fp32 [max_batch][V]
++    raw: u64 = 0, // fp32 [max_batch][3R]: a recurrence step's sums
++    picks: u64 = 0, // float2 [max_batch][V / 4096]: the pick's first stage
+     po: u64 = 0,
+     pml: u64 = 0,
+     chunks: usize = 0,
+@@ -188,6 +207,7 @@ pub const Drafter = struct {
+     lanes: std.AutoHashMapUnmanaged(*Stream, LaneState) = .empty,
+     debug: bool = false, // TF_INKLING2_DSPARK_DEBUG: each block's drafts and scales in the log
+     step_ms: f64 = 0, // a timed block's ms / depth: the depth rule prices a drafted round by it (fixed block)
++    batch_ms: [max_batch]f64 = @splat(0), // a timed hold pass of 1..max_batch blocks
+ 
+     fn alloc(x: *Drafter, bytes: usize) !u64 {
+         var b = try DeviceBuffer.alloc(x.d, @max(bytes, 256));
+@@ -204,6 +224,42 @@ pub const Drafter = struct {
+         return b.ptr;
+     }
+ 
++    /// Rows of `parts` stacked as one weight: e4m3 rows (quantized on the device, the bf16 copy dropped) when `fp8`,
++    /// else bf16; `both` keeps the bf16 copy beside the codes.
++    fn stackAs(x: *Drafter, parts: []const core.checkpoint.Tensor, fp8: bool, both: bool) !Linear {
++        if (!fp8) return x.stack(parts);
++        const k = parts[0].dim(1);
++        var n: usize = 0;
++        for (parts) |p| n += p.dim(0);
++        if (k % 64 != 0) return error.DSparkTensorShape;
++        var tmp = try DeviceBuffer.alloc(x.d, n * k * 2);
++        defer tmp.free();
++        var at: usize = 0;
++        for (parts) |p| {
++            if (p.dim(1) != k) return error.DSparkTensorShape;
++            const len = p.dim(0) * k * 2;
++            try cuda.copy_source.enqueue(x.d, tmp.ptr + at, p.bytes[0..len], x.s);
++            at += len;
++        }
++        var w = try x.quantize(tmp.ptr, n, k);
++        if (both) {
++            w.ptr = try x.alloc(n * k * 2);
++            try x.d.check(x.d.api.cuMemcpyDtoDAsync_v2(w.ptr, tmp.ptr, n * k * 2, x.s.handle), "cuMemcpyDtoDAsync");
++            x.weight_bytes += n * k * 2;
++        }
++        try x.s.synchronize();
++        return w;
++    }
++
++    /// A bf16 [n, k] device weight's e4m3 row copy (amax / 448 a row): codes and scales.
++    fn quantize(x: *Drafter, w: u64, n: usize, k: usize) !Linear {
++        const codes = try x.alloc(n * k);
++        const scale = try x.alloc(n * 4);
++        x.weight_bytes += n * k + n * 4;
++        try ops.fp8Rows(x.ops_k, x.s, w, codes, scale, n, k);
++        return .{ .ptr = 0, .n = n, .k = k, .codes = codes, .scale = scale };
++    }
++
+     /// Rows of `parts` stacked as one bf16 [sum n][k] weight.
+     fn stack(x: *Drafter, parts: []const core.checkpoint.Tensor) !Linear {
+         const k = parts[0].dim(1);
+@@ -233,6 +289,7 @@ pub const Drafter = struct {
+         x.* = .{ .gpa = gpa, .d = e.d, .s = e.stream, .target = &e.w, .ops_k = &e.m.ops, .gemm = if (e.m.bf16_gemm) |*g| g else null, .k = try Kernels.load(e.d), .eps = e.c.eps, .theta = mtp.rope_theta, .cap = e.c.logit_softcap, .context = e.capacity, .vocab = e.c.vocab, .valid = e.c.real_vocab };
+         errdefer x.deinit();
+         x.debug = try @import("sys").environment.read(bool, "TF_INKLING2_DSPARK_DEBUG", false);
++        x.fp8 = try @import("sys").environment.read(bool, "TF_INKLING2_DSPARK_FP8", true);
+         {
+             var ck: core.checkpoint.Checkpoint = .{ .gpa = gpa, .io = io };
+             defer ck.close();
+@@ -252,11 +309,24 @@ pub const Drafter = struct {
+                 return error.DSparkMissingTensor;
+             };
+             if (!u.is(.bf16, &.{ x.vocab, hidden })) return error.DSparkTensorShape;
+-            x.unembed = .{ .ptr = try x.upload(u.bytes), .n = x.vocab, .k = hidden };
+-            head.release();
+-            try x.foldHead(&ck);
++            if (x.fp8) {
++                // the bf16 head only while the Markov head folds through it, then its e4m3 rows alone
++                var tmp = try DeviceBuffer.fromHost(x.d, u.bytes);
++                defer tmp.free();
++                head.release();
++                x.unembed = .{ .ptr = tmp.ptr, .n = x.vocab, .k = hidden };
++                try x.foldHead(&ck);
++                x.unembed = try x.quantize(tmp.ptr, x.vocab, hidden);
++                try x.fp8Phi();
++                try x.s.synchronize();
++            } else {
++                x.unembed = .{ .ptr = try x.upload(u.bytes), .n = x.vocab, .k = hidden };
++                head.release();
++                try x.foldHead(&ck);
++            }
+         }
+         try x.s.synchronize();
++        std.log.info("Inkling 2 Small DSpark: {s} drafter weights {d:.2} GiB (layers, head, folded head)", .{ if (x.fp8) "fp8" else "bf16", @as(f64, @floatFromInt(x.weight_bytes)) / (1 << 30) });
+         try x.timeBlock(io);
+         return x;
+     }
+@@ -290,11 +360,12 @@ pub const Drafter = struct {
+             const vc = try layerTensor(ck, i, "self_attn.v_proj_ctx.weight", &.{ kv_width, H });
+             const g = try layerTensor(ck, i, "mlp.gate_proj.weight", &.{ inter, H });
+             const u = try layerTensor(ck, i, "mlp.up_proj.weight", &.{ inter, H });
+-            l.qkv = try x.stack(&.{ q, k, v });
+-            l.ctx = try x.stack(&.{ kc, vc });
+-            l.o = try x.stack(&.{try layerTensor(ck, i, "self_attn.o_proj.weight", &.{ H, q_width })});
+-            l.gu = try x.stack(&.{ g, u });
+-            l.down = try x.stack(&.{try layerTensor(ck, i, "mlp.down_proj.weight", &.{ H, inter })});
++            const f = x.fp8;
++            l.qkv = try x.stackAs(&.{ q, k, v }, f, false);
++            l.ctx = try x.stackAs(&.{ kc, vc }, f, true); // bf16 for absorbed prompt rows (cuBLASLt), e4m3 for a round's
++            l.o = try x.stackAs(&.{try layerTensor(ck, i, "self_attn.o_proj.weight", &.{ H, q_width })}, f, false);
++            l.gu = try x.stackAs(&.{ g, u }, f, false);
++            l.down = try x.stackAs(&.{try layerTensor(ck, i, "mlp.down_proj.weight", &.{ H, inter })}, f, false);
+             l.input_norm = try x.upload((try layerTensor(ck, i, "input_layernorm.weight", &.{H})).bytes);
+             l.post_norm = try x.upload((try layerTensor(ck, i, "post_attention_layernorm.weight", &.{H})).bytes);
+             l.q_norm = try x.upload((try layerTensor(ck, i, "self_attn.q_norm.weight", &.{head_dim})).bytes);
+@@ -320,23 +391,26 @@ pub const Drafter = struct {
+         x.chunks = globalRing(x.context) / chunk + 1;
+         x.c = try x.alloc(fusions * R * H * 2);
+         x.kv = try x.alloc(R * 2 * kv_width * 2);
+-        x.x = try x.alloc(block * H * 2);
+-        x.resid = try x.alloc(block * H * 2);
+-        x.next_resid = try x.alloc(block * H * 2);
+-        x.y = try x.alloc(block * H * 2);
+-        x.anchor = try x.alloc(H * 2);
+-        x.qkv = try x.alloc(block * (q_width + 2 * kv_width) * 2);
+-        x.q = try x.alloc(block * q_width * 2);
+-        x.att = try x.alloc(block * q_width * 2);
+-        x.gu = try x.alloc(block * 2 * inter * 2);
+-        x.act = try x.alloc(block * inter * 2);
+-        x.base = try x.alloc(depth * V * 2);
+-        x.kappa = try x.alloc(depth * 3 * rank * 4);
+-        x.state = try x.alloc(rank * 2);
+-        x.latent = try x.alloc(rank * 2);
+-        x.logits = try x.alloc(V * 4);
+-        x.raw = try x.alloc(3 * rank * 4);
+-        x.picks = try x.alloc(pickParts(V) * 8);
++        const M = max_rows;
++        x.x = try x.alloc(M * H * 2);
++        x.resid = try x.alloc(M * H * 2);
++        x.next_resid = try x.alloc(M * H * 2);
++        x.y = try x.alloc(M * H * 2);
++        x.anchor = try x.alloc(max_batch * H * 2);
++        x.pend = try x.alloc(max_batch * 4);
++        x.walks = try x.alloc(max_batch * 8);
++        x.qkv = try x.alloc(M * (q_width + 2 * kv_width) * 2);
++        x.q = try x.alloc(M * q_width * 2);
++        x.att = try x.alloc(M * q_width * 2);
++        x.gu = try x.alloc(M * 2 * inter * 2);
++        x.act = try x.alloc(M * inter * 2);
++        x.base = try x.alloc((M - 1) * V * 2);
++        x.kappa = try x.alloc(max_batch * depth * 3 * rank * 4);
++        x.state = try x.alloc(max_batch * rank * 2);
++        x.latent = try x.alloc(max_batch * rank * 2);
++        x.logits = try x.alloc(max_batch * V * 4);
++        x.raw = try x.alloc(max_batch * 3 * rank * 4);
++        x.picks = try x.alloc(max_batch * pickParts(V) * 8);
+         x.po = try x.alloc(x.chunks * block * heads * head_dim * 4);
+         x.pml = try x.alloc(x.chunks * block * heads * 2 * 4);
+     }
+@@ -374,6 +448,18 @@ pub const Drafter = struct {
+         try x.s.synchronize();
+     }
+ 
++    /// phi as e4m3 rows at amax / 448 each, for the walk (draft logits alone).
++    fn fp8Phi(x: *Drafter) !void {
++        const V = x.vocab;
++        x.phi8 = try x.alloc(V * rank);
++        x.phi_scales = try x.alloc(V * 4);
++        x.weight_bytes += V * (rank + 4);
++        var a: cuda.Args = .{};
++        for ([_]u64{ x.phi, x.phi8, x.phi_scales }) |v| a.add(v);
++        a.add(@as(i32, @intCast(V)));
++        try go(x.k.phi8, x.s, .{ .x = @intCast((V + 7) / 8) }, 256, &a);
++    }
++
+     pub fn deinit(x: *Drafter) void {
+         x.lanes.deinit(x.gpa);
+         for (x.slot_bufs.items) |*b| b.free();
+@@ -427,31 +513,42 @@ pub const Drafter = struct {
+         return &taps;
+     }
+ 
+-    /// One proposal block and its seven-step walk timed on a scratch slot (median of 3 after a warm-up), so the
+-    /// round loop weighs a drafted round's cost against a plain one (plain_guard) instead of taking drafts as free.
++    /// Hold passes of 1..max_batch blocks and their seven-step walks timed on one scratch slot (median of 3 after a
++    /// warm-up), so the round loop weighs a drafted round's cost against a plain one (plain_guard) instead of taking
++    /// drafts as free. The depth rule prices a draft at one block's ms / depth (a batched pass: the deepest stream's).
+     fn timeBlock(x: *Drafter, io: std.Io) !void {
+         try x.reserve(1);
+         const sl = &x.slots.items[0];
+-        const l: LaneState = .{ .slot = 0 };
++        var l: LaneState = .{ .slot = 0 };
+         const zero = [1]i32{0};
+         try cuda.copy_source.enqueue(x.d, sl.walk, std.mem.sliceAsBytes(&zero), x.s);
++        var items: [max_batch]BatchItem = undefined;
++        for (&items) |*it| it.* = .{ .l = &l, .sl = sl, .anchor = 0, .n = depth, .pending = 0 };
++        for (0..max_batch) |b| x.batch_ms[b] = try x.timed(io, items[0 .. b + 1], .both);
++        const enc = try x.timed(io, items[0..1], .encode);
++        const walk = try x.timed(io, items[0..1], .walk);
++        x.step_ms = x.batch_ms[0] / depth;
++        std.log.info("Inkling 2 Small DSpark: a block takes {d:.2} ms ({d:.2} ms a draft for the depth rule; layers and head {d:.2} ms, walk {d:.2} ms); {d} blocks batched {d:.2} / {d:.2} / {d:.2} ms", .{ x.batch_ms[0], x.step_ms, enc, walk, max_batch, x.batch_ms[1], x.batch_ms[2], x.batch_ms[3] });
++    }
++
++    fn timed(x: *Drafter, io: std.Io, items: []const BatchItem, what: enum { both, encode, walk }) !f64 {
+         var ms: [4]f64 = undefined;
++        if (what == .walk) try x.encodeBatch(items);
+         for (&ms) |*m| {
+             try x.s.synchronize();
+             const t0 = std.Io.Timestamp.now(io, .awake);
+-            try x.encodeBlock(sl, &l, 0);
+-            try x.draftWalk(sl, depth);
++            if (what != .walk) try x.encodeBatch(items);
++            if (what != .encode) try x.walkBatch(items);
+             try x.s.synchronize();
+             m.* = @as(f64, @floatFromInt(t0.durationTo(std.Io.Timestamp.now(io, .awake)).nanoseconds)) / 1e6;
+         }
+         std.mem.sort(f64, ms[1..], {}, std.sort.asc(f64));
+-        x.step_ms = ms[2] / depth;
+-        std.log.info("Inkling 2 Small DSpark: a block takes {d:.2} ms ({d:.2} ms a draft for the depth rule)", .{ ms[2], x.step_ms });
++        return ms[2];
+     }
+ 
+     fn factsFn(ptr: *anyopaque) dr.Facts {
+         const x = self(ptr);
+-        return .{ .depth = depth, .step_ms = x.step_ms, .fixed_block = true, .plain_guard = true, .stream_bytes = laneBytes(x.context) };
++        return .{ .depth = depth, .step_ms = x.step_ms, .fixed_block = true, .plain_guard = true, .batched = true, .stream_bytes = laneBytes(x.context) };
+     }
+ 
+     fn openFn(ptr: *anyopaque, s: *Stream) anyerror!void {
+@@ -487,8 +584,18 @@ pub const Drafter = struct {
+         }
+     }
+ 
+-    /// out bf16 [rows][w.n] = in [rows][w.k] . w^T: cuBLASLt for absorbed prompt rows, row dots for a block's.
++    /// out [rows][w.n] = in [rows][w.k] . w^T: e4m3 rows on tensor cores for a hold's (bf16 out), cuBLASLt for
++    /// absorbed prompt rows, else row dots.
+     fn matmul(x: *Drafter, in: u64, rows: usize, w: Linear, out: u64, out_bf16: bool) !void {
++        if (w.codes != 0 and rows <= max_rows and out_bf16) {
++            var a: cuda.Args = .{};
++            a.add(in);
++            a.add(@as(i32, @intCast(w.k)));
++            for ([_]u64{ w.codes, w.scale, out }) |v| a.add(v);
++            for ([_]usize{ w.n, rows, w.n, w.k }) |v| a.add(@as(i32, @intCast(v)));
++            return go(x.k.mm8[@intFromBool(rows > 16)], x.s, .{ .x = @intCast((w.n + 31) / 32) }, 256, &a);
++        }
++        if (w.ptr == 0) return error.DSparkNoBf16Weight;
+         if (rows >= 16) if (x.gemm) |g| return g.run(x.s, .{ .ptr = w.ptr, .n = @intCast(w.n), .k = @intCast(w.k) }, in, rows, out, !out_bf16);
+         try ops.rowdot(x.ops_k, x.s, in, w.ptr, out, rows, w.n, w.k, out_bf16, false);
+     }
+@@ -541,113 +648,152 @@ pub const Drafter = struct {
+         }
+     }
+ 
+-    fn resnorm(x: *Drafter, in: u64, resid: u64, w: u64, new_resid: u64, out: u64, init_: bool) !void {
++    fn resnorm(x: *Drafter, in: u64, resid: u64, w: u64, new_resid: u64, out: u64, init_: bool, rows: usize) !void {
+         var a: cuda.Args = .{};
+         for ([_]u64{ in, resid, w, new_resid, out }) |v| a.add(v);
+         a.add(@as(i32, hidden));
+         a.add(@as(i32, @intFromBool(init_)));
+         a.add(x.eps);
+-        try go(x.k.resnorm, x.s, .{ .x = block }, 256, &a);
++        try go(x.k.resnorm, x.s, .{ .x = @intCast(rows) }, 256, &a);
+     }
+ 
+-    /// The proposal block at `anchor` through the five layers, the head's base rows and the Markov contexts.
+-    fn encodeBlock(x: *Drafter, sl: *const Slot, l: *const LaneState, anchor: u64) !void {
++    /// The held streams' proposal blocks (block rows each, stacked) through the five layers as one batch, the head's
++    /// base rows and each stream's Markov contexts. Each stream's own rows meet its own caches in block_qkv and the
++    /// attention; every projection reads its weight once for all of them.
++    fn encodeBatch(x: *Drafter, items: []const BatchItem) !void {
+         const H = hidden;
+-        try ops.embed(x.ops_k, x.s, sl.walk, 1, x.target.embed, x.target.embed_norm, x.anchor, H, x.eps);
++        const B = items.len;
++        const T = B * block;
++        var pend: [max_batch]i32 = undefined;
++        var walks: [max_batch]u64 = undefined;
++        for (items, 0..) |it, b| {
++            pend[b] = @intCast(it.pending);
++            walks[b] = it.sl.walk;
++        }
++        try cuda.copy_source.enqueue(x.d, x.pend, std.mem.sliceAsBytes(pend[0..B]), x.s);
++        try cuda.copy_source.enqueue(x.d, x.walks, std.mem.sliceAsBytes(walks[0..B]), x.s);
++        try ops.embed(x.ops_k, x.s, x.pend, B, x.target.embed, x.target.embed_norm, x.anchor, H, x.eps);
+         var a: cuda.Args = .{};
+         for ([_]u64{ x.anchor, x.mask, x.x }) |v| a.add(v);
+         a.add(@as(i32, H));
+-        try go(x.k.init_rows, x.s, .{ .x = block }, 256, &a);
+-        try x.resnorm(x.x, x.resid, x.layers[0].input_norm, x.resid, x.x, true);
+-        const hi: usize = @intCast(anchor + block - 1);
++        try go(x.k.init_rows, x.s, .{ .x = @intCast(T) }, 256, &a);
++        try x.resnorm(x.x, x.resid, x.layers[0].input_norm, x.resid, x.x, true, T);
++        const ld = q_width + 2 * kv_width;
+         for (x.layers, 0..) |ly, i| {
+-            const ld = q_width + 2 * kv_width;
+-            try x.matmul(x.x, block, ly.qkv, x.qkv, true);
+-            var b: cuda.Args = .{};
+-            b.add(x.qkv);
+-            b.add(@as(i32, ld));
+-            for ([_]u64{ ly.q_norm, ly.k_norm, x.q, sl.k[i], sl.v[i] }) |v| b.add(v);
+-            b.add(@as(i32, heads));
+-            b.add(@as(i32, kv_heads));
+-            b.add(@as(i32, @intCast(anchor)));
+-            b.add(@as(i32, @intCast(sl.rings[i])));
+-            b.add(x.eps);
+-            b.add(x.theta);
+-            try go(x.k.block_qkv, x.s, .{ .x = block, .y = heads + kv_heads }, head_dim, &b);
+-            // keys: the committed context (a sliding layer's last window of it) and the block itself
+-            const local = i != global_layer;
+-            var lo: usize = @intCast(l.from);
+-            if (local and anchor > window) lo = @max(lo, @as(usize, @intCast(anchor)) - window);
+-            const c0 = lo / chunk;
+-            const nc = hi / chunk - c0 + 1;
+-            const aa: AttnArgs = .{ .q = x.q, .kc = sl.k[i], .vc = sl.v[i], .po = x.po, .pml = x.pml, .T = block, .hq = heads, .hk = kv_heads, .ring = @intCast(sl.rings[i]), .lo = @intCast(lo), .hi = @intCast(hi), .c0 = @intCast(c0), .scale = 1.0 / @sqrt(@as(f32, head_dim)) };
+-            var c: cuda.Args = .{};
+-            c.add(aa);
+-            try go(x.k.attn, x.s, .{ .x = @intCast(nc), .y = kv_heads }, 256, &c);
+-            var m: cuda.Args = .{};
+-            for ([_]u64{ x.po, x.pml }) |v| m.add(v);
+-            m.add(@as(i32, @intCast(nc)));
+-            m.add(@as(i32, block * heads));
+-            m.add(x.att);
+-            try go(x.k.merge, x.s, .{ .x = block * heads }, head_dim, &m);
+-            try x.matmul(x.att, block, ly.o, x.y, true);
+-            try x.resnorm(x.y, x.resid, ly.post_norm, x.next_resid, x.x, false);
+-            try x.matmul(x.x, block, ly.gu, x.gu, true);
++            try x.matmul(x.x, T, ly.qkv, x.qkv, true);
++            for (items, 0..) |it, b| {
++                const anchor = it.anchor;
++                const hi: usize = @intCast(anchor + block - 1);
++                var bq: cuda.Args = .{};
++                bq.add(x.qkv + b * block * ld * 2);
++                bq.add(@as(i32, ld));
++                for ([_]u64{ ly.q_norm, ly.k_norm, x.q + b * block * q_width * 2, it.sl.k[i], it.sl.v[i] }) |v| bq.add(v);
++                bq.add(@as(i32, heads));
++                bq.add(@as(i32, kv_heads));
++                bq.add(@as(i32, @intCast(anchor)));
++                bq.add(@as(i32, @intCast(it.sl.rings[i])));
++                bq.add(x.eps);
++                bq.add(x.theta);
++                try go(x.k.block_qkv, x.s, .{ .x = block, .y = heads + kv_heads }, head_dim, &bq);
++                // keys: the committed context (a sliding layer's last window of it) and the block itself
++                const local = i != global_layer;
++                var lo: usize = @intCast(it.l.from);
++                if (local and anchor > window) lo = @max(lo, @as(usize, @intCast(anchor)) - window);
++                const c0 = lo / chunk;
++                const nc = hi / chunk - c0 + 1;
++                const aa: AttnArgs = .{ .q = x.q + b * block * q_width * 2, .kc = it.sl.k[i], .vc = it.sl.v[i], .po = x.po, .pml = x.pml, .T = block, .hq = heads, .hk = kv_heads, .ring = @intCast(it.sl.rings[i]), .lo = @intCast(lo), .hi = @intCast(hi), .c0 = @intCast(c0), .scale = 1.0 / @sqrt(@as(f32, head_dim)) };
++                var c: cuda.Args = .{};
++                c.add(aa);
++                try go(x.k.attn, x.s, .{ .x = @intCast(nc), .y = kv_heads }, 256, &c);
++                var m: cuda.Args = .{};
++                for ([_]u64{ x.po, x.pml }) |v| m.add(v);
++                m.add(@as(i32, @intCast(nc)));
++                m.add(@as(i32, block * heads));
++                m.add(x.att + b * block * q_width * 2);
++                try go(x.k.merge, x.s, .{ .x = block * heads }, head_dim, &m);
++            }
++            try x.matmul(x.att, T, ly.o, x.y, true);
++            try x.resnorm(x.y, x.resid, ly.post_norm, x.next_resid, x.x, false, T);
++            try x.matmul(x.x, T, ly.gu, x.gu, true);
+             var g: cuda.Args = .{};
+             for ([_]u64{ x.gu, x.gu + inter * 2 }) |v| g.add(v);
+             g.add(@as(i32, 2 * inter));
+             g.add(x.act);
+             g.add(@as(i32, inter));
+-            try go(x.k.swiglu, x.s, .{ .x = (inter + 255) / 256, .y = block }, 256, &g);
+-            try x.matmul(x.act, block, ly.down, x.y, true);
++            try go(x.k.swiglu, x.s, .{ .x = (inter + 255) / 256, .y = @intCast(T) }, 256, &g);
++            try x.matmul(x.act, T, ly.down, x.y, true);
+             const next = if (i + 1 < x.layers.len) x.layers[i + 1].input_norm else x.norm;
+-            try x.resnorm(x.y, x.next_resid, next, x.resid, x.x, false);
++            try x.resnorm(x.y, x.next_resid, next, x.resid, x.x, false, T);
++        }
++        // rows 1..7 of every block: the head's base logits (stream b's step j at row b * 8 + j; the other blocks'
++        // row 0 between them unread), and each stream's Markov contexts with its newest f
++        try x.matmul(x.x + H * 2, T - 1, x.unembed, x.base, true);
++        for (items, 0..) |it, b| {
++            var k: cuda.Args = .{};
++            for ([_]u64{ x.x + (b * block + 1) * H * 2, it.sl.newest, x.rnn, x.rnn_bias, x.kappa + b * depth * 3 * rank * 4 }) |v| k.add(v);
++            k.add(@as(i32, depth));
++            k.add(@as(i32, H));
++            k.add(@as(i32, rank));
++            try go(x.k.kappa, x.s, .{ .x = 3 * rank / 8 }, 256, &k);
+         }
+-        // rows 1..7: the head's base logits, and each row's Markov context with the stream's newest f
+-        try x.matmul(x.x + H * 2, depth, x.unembed, x.base, true);
+-        var k: cuda.Args = .{};
+-        for ([_]u64{ x.x + H * 2, sl.newest, x.rnn, x.rnn_bias, x.kappa }) |v| k.add(v);
+-        k.add(@as(i32, depth));
+-        k.add(@as(i32, H));
+-        k.add(@as(i32, rank));
+-        try go(x.k.kappa, x.s, .{ .x = 3 * rank / 8 }, 256, &k);
+-    }
+-
+-    /// `n` greedy drafts: each step's state and latent, its folded logits, its pick into walk[j + 1].
+-    fn draftWalk(x: *Drafter, sl: *const Slot, n: usize) !void {
++    }
++
++    /// Greedy drafts for every held stream, its deepest's steps: each step's states and latents, the folded logits
++    /// (the FP8 phi read once for all streams), each stream's pick into its walk[j + 1] (past a stream's own depth: unread).
++    fn walkBatch(x: *Drafter, items: []const BatchItem) !void {
+         const V = x.vocab;
++        const B = items.len;
++        const parts = pickParts(V);
++        var n: usize = 0;
++        for (items) |it| n = @max(n, it.n);
+         for (0..n) |j| {
+             var a: cuda.Args = .{};
+-            for ([_]u64{ x.kappa, x.rnn, x.w1, sl.walk }) |v| a.add(v);
++            a.add(x.kappa);
++            a.add(@as(i64, depth * 3 * rank));
++            for ([_]u64{ x.rnn, x.w1, x.walks }) |v| a.add(v);
+             a.add(@as(i32, @intCast(j)));
+             for ([_]u64{ x.state, x.raw }) |v| a.add(v);
+             a.add(@as(i32, rank));
+             a.add(@as(i32, hidden));
+-            try go(x.k.rnn_raw, x.s, .{ .x = 3 * rank / 8 }, 256, &a);
++            try go(x.k.rnn_raw, x.s, .{ .x = 3 * rank / 8, .y = @intCast(B) }, 256, &a);
+             var g: cuda.Args = .{};
+             g.add(x.raw);
+             g.add(@as(i32, @intCast(j)));
+             for ([_]u64{ x.state, x.latent }) |v| g.add(v);
+             g.add(@as(i32, rank));
+-            try go(x.k.rnn_gate, x.s, .{ .x = 1 }, rank, &g);
+-            var b: cuda.Args = .{};
+-            for ([_]u64{ x.base + j * V * 2, x.latent, x.phi, x.beta }) |v| b.add(v);
+-            b.add(x.cap);
+-            b.add(@as(i32, @intCast(x.valid)));
+-            b.add(@as(i32, @intCast(V)));
+-            b.add(x.logits);
+-            try go(x.k.vocab, x.s, .{ .x = @intCast((V + 7) / 8) }, 256, &b);
++            try go(x.k.rnn_gate, x.s, .{ .x = @intCast(B) }, rank, &g);
++            if (x.phi8 != 0) {
++                var b: cuda.Args = .{};
++                b.add(x.base + j * V * 2);
++                b.add(@as(i64, @intCast(block * V)));
++                for ([_]u64{ x.latent, x.phi8, x.phi_scales, x.beta }) |v| b.add(v);
++                b.add(x.cap);
++                b.add(@as(i32, @intCast(x.valid)));
++                b.add(@as(i32, @intCast(V)));
++                b.add(@as(i32, @intCast(B)));
++                b.add(x.logits);
++                try go(x.k.vocab8, x.s, .{ .x = @intCast((V + 7) / 8) }, 256, &b);
++            } else for (0..B) |s_| {
++                var b: cuda.Args = .{};
++                for ([_]u64{ x.base + (s_ * block + j) * V * 2, x.latent + s_ * rank * 2, x.phi, x.beta }) |v| b.add(v);
++                b.add(x.cap);
++                b.add(@as(i32, @intCast(x.valid)));
++                b.add(@as(i32, @intCast(V)));
++                b.add(x.logits + s_ * V * 4);
++                try go(x.k.vocab, x.s, .{ .x = @intCast((V + 7) / 8) }, 256, &b);
++            }
+             var c: cuda.Args = .{};
+             c.add(x.logits);
++            c.add(@as(i64, @intCast(V)));
+             c.add(@as(i32, @intCast(V)));
+             c.add(x.picks);
+-            try go(x.k.pick_part, x.s, .{ .x = @intCast(pickParts(V)) }, 256, &c);
++            try go(x.k.pick_part, x.s, .{ .x = @intCast(parts), .y = @intCast(B) }, 256, &c);
+             var e: cuda.Args = .{};
+             e.add(x.picks);
+-            e.add(@as(i32, @intCast(pickParts(V))));
+-            e.add(sl.walk);
++            e.add(@as(i32, @intCast(parts)));
++            e.add(x.walks);
+             e.add(@as(i32, @intCast(j)));
+-            try go(x.k.pick, x.s, .{ .x = 1 }, 256, &e);
++            try go(x.k.pick, x.s, .{ .x = @intCast(B) }, 256, &e);
+         }
+     }
+ 
+@@ -661,25 +807,44 @@ pub const Drafter = struct {
+ 
+     fn holdFn(ptr: *anyopaque, items: []const dr.Hold) anyerror!void {
+         const x = self(ptr);
+-        for (items) |item| {
+-            const l = x.lanes.getPtr(item.stream) orelse return error.DraftStreamUnknown;
+-            if (item.lanes != null) return error.TreesNotBuilt;
+-            if (item.depth == 0 or item.position == 0) return error.DraftDepth;
+-            const anchor = item.position - 1;
+-            if (l.end != anchor) return error.DraftContextGap;
+-            if (anchor + block > x.context + block) return error.DraftContextGap;
+-            const n: usize = @min(item.depth, depth);
+-            const sl = &x.slots.items[l.slot];
+-            const pending = [1]i32{@intCast(item.pending)};
+-            try cuda.copy_source.enqueue(x.d, sl.walk, std.mem.sliceAsBytes(&pending), x.s);
+-            try x.encodeBlock(sl, l, anchor);
+-            try x.draftWalk(sl, n);
+-            l.held = @intCast(n);
+-            if (x.debug) try x.logBlock(sl, anchor, n);
++        var batch: [max_batch]BatchItem = undefined;
++        var at: usize = 0;
++        while (at < items.len) {
++            const nb = @min(max_batch, items.len - at);
++            for (items[at..][0..nb], batch[0..nb]) |item, *b| {
++                const l = x.lanes.getPtr(item.stream) orelse return error.DraftStreamUnknown;
++                if (item.lanes != null) return error.TreesNotBuilt;
++                if (item.depth == 0 or item.position == 0) return error.DraftDepth;
++                const anchor = item.position - 1;
++                if (l.end != anchor) return error.DraftContextGap;
++                if (anchor + block > x.context + block) return error.DraftContextGap;
++                const sl = &x.slots.items[l.slot];
++                const pending = [1]i32{@intCast(item.pending)};
++                try cuda.copy_source.enqueue(x.d, sl.walk, std.mem.sliceAsBytes(&pending), x.s);
++                b.* = .{ .l = l, .sl = sl, .anchor = anchor, .n = @min(item.depth, depth), .pending = item.pending };
++            }
++            const t0: ?u64 = if (@import("lanes.zig").trace()) @import("lanes.zig").clockNs() else null;
++            try x.encodeBatch(batch[0..nb]);
++            try x.walkBatch(batch[0..nb]);
++            if (t0) |t| {
++                try x.s.synchronize();
++                var deepest: usize = 0;
++                for (batch[0..nb]) |b| deepest = @max(deepest, b.n);
++                const ns = @import("lanes.zig").clockNs() - t;
++                std.log.info("hold streams={d} depth={d} ms={d:.3}", .{ nb, deepest, @as(f64, @floatFromInt(ns)) / 1e6 });
++            }
++            for (batch[0..nb]) |b| {
++                b.l.held = @intCast(b.n);
++                if (x.debug) try x.logBlock(b.sl, b.anchor, b.n);
++            }
++            at += nb;
+         }
+     }
+ };
+ 
++/// A held stream in one hold pass: its draft state, slot, block anchor, drafts and pending token.
++const BatchItem = struct { l: *LaneState, sl: *const Slot, anchor: u64, n: usize, pending: u32 };
++
+ fn rms(v: []align(1) const u16) f64 {
+     var s: f64 = 0;
+     for (v) |h| {
+diff --git a/zig/src/families/inkling2/lanes.zig b/zig/src/families/inkling2/lanes.zig
+index b8e8147..d19ca53 100644
+--- a/zig/src/families/inkling2/lanes.zig
++++ b/zig/src/families/inkling2/lanes.zig
+@@ -72,7 +72,12 @@ pub const Lanes = struct {
+     /// several streams' windows in one shared forward.
+     pub fn facts(self: *const Lanes) lanes.Model {
+         _ = self;
++        const lone = costs.read("TF_INKLING2_LONE_COSTS", &costs.lone);
++        const shared = costs.read("TF_INKLING2_SHARED_COSTS", &costs.shared);
+         return .{
++            .window_costs = lone,
++            .window_costs_lone = lone.len > 0,
++            .shared_costs = shared,
+             .copy_drafts = false,
+             .exact_width = max_rows,
+             .gpu_tokens = false,
+@@ -276,7 +281,14 @@ pub const Lanes = struct {
+             @memcpy(ids[k][1..rows], w.tokens);
+             parts[k] = .{ .slot = l.slot, .ids = ids[k][0..rows], .out = sampled[k][0..rows] };
+         }
++        const t0: ?u64 = if (trace()) clockNs() else null;
+         try self.x.verifyShared(parts[0..windows.len]);
++        if (t0) |t| {
++            var total: usize = 0;
++            for (parts[0..windows.len]) |p| total += p.ids.len;
++            const ns = clockNs() - t;
++            std.log.info("verify rows={d} streams={d} ms={d:.3}", .{ total, windows.len, @as(f64, @floatFromInt(ns)) / 1e6 });
++        }
+         if (windows.len > 1) self.shared += 1;
+         for (out[0..windows.len], parts[0..windows.len]) |*o, p| {
+             @memcpy(o.sampled[0..p.ids.len], p.out);
+@@ -373,3 +385,47 @@ test "lanes: a new stream's slot is chosen before its entry exists, and a failed
+     try std.testing.expectEqual(@as(u32, 2), map.count());
+     try std.testing.expect(map.get(&streams[2]) == null);
+ }
++
++/// TF_INKLING2_VERIFY_TRACE=1: rank 0 logs each verify forward's rows, streams and wall ms (through its sampled rows).
++pub fn trace() bool {
++    const S = struct {
++        var on: ?bool = null;
++    };
++    if (S.on == null) S.on = @import("sys").environment.read(bool, "TF_INKLING2_VERIFY_TRACE", false) catch false;
++    return S.on.?;
++}
++
++pub fn clockNs() u64 {
++    var t: std.c.timespec = undefined;
++    _ = std.c.clock_gettime(.MONOTONIC, &t);
++    return @as(u64, @intCast(t.sec)) * 1_000_000_000 + @as(u64, @intCast(t.nsec));
++}
++
++/// The depth rule's forward costs, measured on this cluster and given as "rows:ms,rows:ms,..." (recipe config):
++/// TF_INKLING2_LONE_COSTS a lone stream's window by its rows, TF_INKLING2_SHARED_COSTS a shared forward by its total
++/// rows. Unset: none, so the rule prices rows from its own rounds alone.
++const costs = struct {
++    var lone: [64]lanes.config.Cost = undefined;
++    var shared: [64]lanes.config.Cost = undefined;
++
++    fn read(comptime name: [:0]const u8, out: *[64]lanes.config.Cost) []const lanes.config.Cost {
++        const raw = std.c.getenv(name) orelse return &.{};
++        const text = std.mem.span(raw);
++        var n: usize = 0;
++        var it = std.mem.tokenizeAny(u8, text, ", ");
++        while (it.next()) |pair| {
++            const colon = std.mem.indexOfScalar(u8, pair, ':') orelse return bad(name, text);
++            const w = std.fmt.parseInt(u32, pair[0..colon], 10) catch return bad(name, text);
++            const ms = std.fmt.parseFloat(f64, pair[colon + 1 ..]) catch return bad(name, text);
++            if (w == 0 or !(ms > 0) or n == out.len) return bad(name, text);
++            out[n] = .{ .width = w, .ms = ms };
++            n += 1;
++        }
++        return out[0..n];
++    }
++
++    fn bad(name: []const u8, text: []const u8) []const lanes.config.Cost {
++        std.log.warn("inkling2: {s}={s} is not rows:ms pairs; ignored", .{ name, text });
++        return &.{};
++    }
++};
+diff --git a/zig/src/families/inkling2/native.zig b/zig/src/families/inkling2/native.zig
+index 63bf16b..c0d9b6f 100644
+--- a/zig/src/families/inkling2/native.zig
++++ b/zig/src/families/inkling2/native.zig
+@@ -206,7 +206,7 @@ pub fn openDrafter(gpa: std.mem.Allocator, io: std.Io, p: *anyopaque, dir: []con
+     const own: *Owned = @ptrCast(@alignCast(p));
+     if (own.lanes.lanes.count() != 0) return error.TapsAfterStreams;
+     const d = try dspark.Drafter.init(gpa, io, own.e, own.dir, dir);
+-    std.log.info("Inkling 2 Small DSpark: {d} drafts a block from {s} on rank 0, bf16 weights and the whole head, {d:.2} GiB fixed, {d:.2} GiB a stream", .{ dspark.depth, dir, gib(d.fixedBytes()), gib(dspark.laneBytes(own.e.capacity)) });
++    std.log.info("Inkling 2 Small DSpark: {d} drafts a block from {s} on rank 0, {s} weights and the whole head, {d:.2} GiB fixed, {d:.2} GiB a stream", .{ dspark.depth, dir, if (d.fp8) "fp8" else "bf16", gib(d.fixedBytes()), gib(dspark.laneBytes(own.e.capacity)) });
+     return .{ .drafter = d.drafter(), .ctx = d, .close = closeDrafter, .reserve = reserveDrafter };
+ }
+ 
+diff --git a/zig/src/platform/environment.zig b/zig/src/platform/environment.zig
+index 5b28015..5ca0908 100644
+--- a/zig/src/platform/environment.zig
++++ b/zig/src/platform/environment.zig
+@@ -184,6 +184,10 @@ pub const rules = [_]Rule{
+     .{ .name = "TF_INKLING2_WORLD", .scope = .inkling2, .kind = .u32, .min = 1, .forms = "a whole rank count, 2 or 4 on CUDA (unset with TF_INKLING2_RANK gives one rank)" },
+     .{ .name = "TF_INKLING2_ATTN_FP8", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1, lossy: decode rows read e4m3 row-scaled copies of the q, gate and o projections; unset or blank is 0)" },
+     .{ .name = "TF_INKLING2_PREFILL_TC", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1, lossy: prompt experts quantize activations to NVFP4 and run sm_121a block-scaled FP4 mma; unset or blank is 0)" },
++    .{ .name = "TF_INKLING2_DSPARK_FP8", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: DSpark's layers, draft head and folded Markov head read e4m3 row-scaled copies, drafts alone; unset or blank is 1)" },
++    .{ .name = "TF_INKLING2_VERIFY_TRACE", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: rank 0 logs each verify forward's rows, streams and ms, and each DSpark hold's; unset or blank is 0)" },
++    .{ .name = "TF_INKLING2_LONE_COSTS", .scope = .inkling2, .kind = .path, .forms = "rows:ms pairs, comma-separated: a lone stream's verify window ms by its rows, for the depth rule (unset: none)" },
++    .{ .name = "TF_INKLING2_SHARED_COSTS", .scope = .inkling2, .kind = .path, .forms = "rows:ms pairs, comma-separated: a shared verify forward's ms by its total rows, for the depth rule (unset: none)" },
+     .{ .name = "TF_INKLING2_DSPARK_DEBUG", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: rank 0 logs each DSpark block's drafts and its features' scale; unset or blank is 0)" },
+     .{ .name = "TF_INKLING2_TAP48_PRENORM", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: DSpark's tap 48 is the last layer's output before the final mix and norm; unset or blank is 0, the normed row)" },
+     .{ .name = "TF_INKLING2_TAP_SHIFT", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: DSpark's taps 5..41 are those layers' outputs, not their inputs; unset or blank is 0)" },

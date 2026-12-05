@@ -1,0 +1,95 @@
+From b718c89f2d364251895fbe16e7461b059f1da3d5 Mon Sep 17 00:00:00 2001
+From: Zach Reichert <ZReich@users.noreply.github.com>
+Date: Thu, 3 Dec 2026 22:28:07 +0000
+Subject: [PATCH] 0087: inkling2-small: add q4_tcf FP32-out kernel for non-RoCE
+ TP=2 DSpark reduced()
+
+---
+ zig/kernels/cuda/inkling2/mtp.cu     | 22 +++++++++++++++++++---
+ zig/src/families/inkling2/dspark.zig |  8 +++++++-
+ 2 files changed, 26 insertions(+), 4 deletions(-)
+
+diff --git a/zig/kernels/cuda/inkling2/mtp.cu b/zig/kernels/cuda/inkling2/mtp.cu
+index 016c828..0887603 100644
+--- a/zig/kernels/cuda/inkling2/mtp.cu
++++ b/zig/kernels/cuda/inkling2/mtp.cu
+@@ -1540,9 +1540,9 @@ __device__ __forceinline__ void mma_bf16(float (&d)[4], uint32_t a0, uint32_t a1
+ #endif
+ }
+ 
+-template <int MT>
++template <int MT, bool F32 = false>
+ __device__ __forceinline__ void q4_tc_body(const uint16_t* __restrict__ x, int ldx, const uint8_t* __restrict__ W,
+-                                           const float* __restrict__ scale, uint16_t* __restrict__ out, int ldo,
++                                           const float* __restrict__ scale, void* __restrict__ out, int ldo,
+                                            int rows, int N, int K) {
+     constexpr int WK = 8, NT = 2;
+     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3;
+@@ -1626,7 +1626,11 @@ __device__ __forceinline__ void q4_tc_body(const uint16_t* __restrict__ x, int l
+             float sum = red[0][r][cl];
+ #pragma unroll
+             for (int w = 1; w < WK; ++w) sum += red[w][r][cl];
+-            out[static_cast<size_t>(r) * ldo + col] = ink2s::tobf(sum);
++            if constexpr (F32) {
++                static_cast<float*>(out)[static_cast<size_t>(r) * ldo + col] = sum;
++            } else {
++                static_cast<uint16_t*>(out)[static_cast<size_t>(r) * ldo + col] = ink2s::tobf(sum);
++            }
+         }
+     }
+ }
+@@ -1701,6 +1705,18 @@ extern "C" __global__ void __launch_bounds__(256) tf_ink2s_q4_tc_m2(
+     ink2s_q4::q4_tc_body<2>(x, ldx, W, scale, out, ldo, rows, N, K);
+ }
+ 
++extern "C" __global__ void __launch_bounds__(256) tf_ink2s_q4_tcf_m1(
++    const uint16_t* __restrict__ x, int ldx, const uint8_t* __restrict__ W, const float* __restrict__ scale,
++    float* __restrict__ out, int ldo, int rows, int N, int K) {
++    ink2s_q4::q4_tc_body<1, true>(x, ldx, W, scale, out, ldo, rows, N, K);
++}
++
++extern "C" __global__ void __launch_bounds__(256) tf_ink2s_q4_tcf_m2(
++    const uint16_t* __restrict__ x, int ldx, const uint8_t* __restrict__ W, const float* __restrict__ scale,
++    float* __restrict__ out, int ldo, int rows, int N, int K) {
++    ink2s_q4::q4_tc_body<2, true>(x, ldx, W, scale, out, ldo, rows, N, K);
++}
++
+ // Fused DSpark vocab4 (group-128 symmetric INT4 phi) + pick_part + lse_part: halves phi DRAM traffic vs vocab8_pick.
+ extern "C" __global__ void __launch_bounds__(256)
+ tf_ink2s_vocab4_pick(const uint16_t* __restrict__ base, long long base_stride,
+diff --git a/zig/src/families/inkling2/dspark.zig b/zig/src/families/inkling2/dspark.zig
+index 979f802..eac5d34 100644
+--- a/zig/src/families/inkling2/dspark.zig
++++ b/zig/src/families/inkling2/dspark.zig
+@@ -174,6 +174,7 @@ const Kernels = struct {
+     q4_quant_bf16: cuda.Function,
+     q4_quant_q8: cuda.Function,
+     q4_tc: [2]cuda.Function, // tf_ink2s_q4_tc_m1 (<= 16 rows), _m2 (<= 32)
++    q4_tcf: [2]cuda.Function, // tf_ink2s_q4_tcf_m1 (<= 16 rows), _m2 (<= 32), fp32 out for non-RoCE TP=2
+     phi8: cuda.Function,
+     vocab8: cuda.Function,
+     vocab8_pick: cuda.Function, // fused vocab8 + pick_part + lse_part (no x.logits DRAM traffic)
+@@ -208,6 +209,7 @@ const Kernels = struct {
+         k.q4_quant_bf16 = try mod.function("tf_ink2s_q4_quant_bf16");
+         k.q4_quant_q8 = try mod.function("tf_ink2s_q4_quant_q8");
+         k.q4_tc = .{ try mod.function("tf_ink2s_q4_tc_m1"), try mod.function("tf_ink2s_q4_tc_m2") };
++        k.q4_tcf = .{ try mod.function("tf_ink2s_q4_tcf_m1"), try mod.function("tf_ink2s_q4_tcf_m2") };
+         k.phi8 = try mod.function("tf_ink2s_phi8");
+         // k starts undefined: every optional kernel is set either way
+         k.attn_f = if (try @import("sys").environment.read(bool, "TF_INKLING2_DSPARK_ATTN_FIXED", true)) try mod.function("tf_ink2s_attn_f") else null;
+@@ -1341,7 +1343,11 @@ pub const Drafter = struct {
+         a.add(@as(i32, @intCast(w.k)));
+         for ([_]u64{ w.codes, w.scale, mine }) |v| a.add(v);
+         for ([_]usize{ w.n, rows, w.n, w.k }) |v| a.add(@as(i32, @intCast(v)));
+-        try go(x.k.mm8f[@intFromBool(rows > 16)], x.s, .{ .x = @intCast((w.n + 31) / 32) }, 256, &a);
++        if (w.q4) {
++            try go(x.k.q4_tcf[@intFromBool(rows > 16)], x.s, .{ .x = @intCast((w.n + 15) / 16) }, 256, &a);
++        } else {
++            try go(x.k.mm8f[@intFromBool(rows > 16)], x.s, .{ .x = @intCast((w.n + 31) / 32) }, 256, &a);
++        }
+         try sp.group.allGather(x.s, mine, x.gath, bytes);
+         var b: cuda.Args = .{};
+         b.add(x.gath);
+-- 
+2.43.0
+

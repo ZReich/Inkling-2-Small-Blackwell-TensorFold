@@ -1,0 +1,308 @@
+From b40abe14ac7c46d7017ae75fa1ab007911bab780 Mon Sep 17 00:00:00 2001
+From: MiaAI-Lab <MiaAI-Lab@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 10:22:39 +0200
+Subject: [PATCH] 0022: inkling2-small DSpark drafts carry their probability;
+ optional chance-priced verify rows
+
+TF_INKLING2_DSPARK_CHANCES (default 0): the split (TP=2) drafter also computes each greedy draft's probability under
+its own head. tf_ink2s_lse_part sums exp(x - block max) beside the pick's first stage; tf_ink2s_lse_local folds a
+rank's blocks into one denominator, which rides in each rank's gathered chunk after its (value, id) pairs (the chunk
+grows from 8 to 16 bytes a stream: still one gather a step); tf_ink2s_chance_join gives 1 / sum_p S_p exp(v_p - V).
+The picks are unchanged: tf_ink2s_pick_join reads the same pairs at the wider stride, and every existing mtp.cu
+kernel's sm_121 SASS is unchanged (the new kernels are defined last). With TF_INKLING2_VERIFY_TRACE=1 rank 0 logs each
+hold's probabilities and each absorb's kept rows, to fit acceptance against them.
+
+TF_INKLING2_DSPARK_GRANT (default 0, needs CHANCES): the drafter reports chances (Drafter.chances, the running
+product of the drafts' probabilities) and sets Facts.chances, so core's depth rule grants verify rows by them.
+
+Idea: claude (mythos 5.2) and codex (gpt-6.2-astra), panel V4. Written against core's Drafter contract.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ zig/kernels/cuda/inkling2/mtp.cu     | 56 +++++++++++++++++
+ zig/src/families/inkling2/dspark.zig | 90 ++++++++++++++++++++++++++--
+ zig/src/platform/environment.zig     |  2 +
+ 3 files changed, 144 insertions(+), 4 deletions(-)
+
+diff --git a/zig/kernels/cuda/inkling2/mtp.cu b/zig/kernels/cuda/inkling2/mtp.cu
+index 10ae8b8..7878fc0 100644
+--- a/zig/kernels/cuda/inkling2/mtp.cu
++++ b/zig/kernels/cuda/inkling2/mtp.cu
+@@ -777,3 +777,59 @@ extern "C" __global__ void __launch_bounds__(256) tf_ink2s_vocab8(const uint16_t
+         }
+     }
+ }
++
++// ---- TF_INKLING2_DSPARK_CHANCES: each greedy draft's probability under the drafter (read only; picks unchanged) ----
++// Defined last, so the other kernels' SASS stays as it was.
++
++// sums[y][b] = sum over block b's 4,096 logits of exp(x - m_b), m_b the block's best from tf_ink2s_pick_part (0 when
++// m_b is -inf). Grid (parts, held streams), 256 threads.
++extern "C" __global__ void __launch_bounds__(256) tf_ink2s_lse_part(const float* __restrict__ x, long long x_stride, int n,
++                                                                    const float2* __restrict__ part, float* __restrict__ sums) {
++    __shared__ float red[8];
++    x += static_cast<size_t>(blockIdx.y) * x_stride;
++    const size_t at = static_cast<size_t>(blockIdx.y) * gridDim.x + blockIdx.x;
++    const float m = part[at].x;
++    float s = 0.0f;
++    const int base = blockIdx.x * 4096;
++    if (m != -INFINITY)
++        for (int i = base + threadIdx.x; i < min(n, base + 4096); i += blockDim.x) s += __expf(x[i] - m);
++    for (int o = 16; o > 0; o >>= 1) s += __shfl_xor_sync(0xffffffffu, s, o);
++    if ((threadIdx.x & 31) == 0) red[threadIdx.x >> 5] = s;
++    __syncthreads();
++    if (threadIdx.x == 0) {
++        float t = 0.0f;
++        for (int w = 0; w < 8; ++w) t += red[w];
++        sums[at] = t;
++    }
++}
++
++// This rank's softmax denominator for stream y relative to its best: S = sum_b sums_b * exp(m_b - M), into out[y]
++// (beside `mine`'s (value, id) pairs in the gathered chunk). A block a stream, 32 threads.
++extern "C" __global__ void __launch_bounds__(32) tf_ink2s_lse_local(const float2* __restrict__ part, const float* __restrict__ sums,
++                                                                    int parts, float* __restrict__ out) {
++    part += static_cast<size_t>(blockIdx.x) * parts;
++    sums += static_cast<size_t>(blockIdx.x) * parts;
++    float M = -INFINITY;
++    for (int i = threadIdx.x; i < parts; i += 32) M = fmaxf(M, part[i].x);
++    for (int o = 16; o > 0; o >>= 1) M = fmaxf(M, __shfl_xor_sync(0xffffffffu, M, o));
++    float s = 0.0f;
++    if (M != -INFINITY)
++        for (int i = threadIdx.x; i < parts; i += 32) if (part[i].x != -INFINITY) s += sums[i] * __expf(part[i].x - M);
++    for (int o = 16; o > 0; o >>= 1) s += __shfl_xor_sync(0xffffffffu, s, o);
++    if (threadIdx.x == 0) out[blockIdx.x] = s;
++}
++
++// chances[y][j] = 1 / sum_p S_p * exp(v_p - V): the drafter's probability of the token tf_ink2s_pick_join picked,
++// from every rank's (value, id) at all[p * stride + y] and its S at sums[p * sstride + y]. One warp.
++extern "C" __global__ void __launch_bounds__(32) tf_ink2s_chance_join(const float2* __restrict__ all, int P, int stride,
++                                                                      const float* __restrict__ sums, int sstride, int n,
++                                                                      float* __restrict__ chances, int cstride, int j) {
++    for (int y = threadIdx.x; y < n; y += blockDim.x) {
++        float V = -INFINITY;
++        for (int p = 0; p < P; ++p) V = fmaxf(V, all[p * stride + y].x);
++        float s = 0.0f;
++        if (V != -INFINITY)
++            for (int p = 0; p < P; ++p) if (all[p * stride + y].x != -INFINITY) s += sums[p * sstride + y] * __expf(all[p * stride + y].x - V);
++        chances[y * cstride + j] = s > 0.0f ? 1.0f / s : 0.0f;
++    }
++}
+diff --git a/zig/src/families/inkling2/dspark.zig b/zig/src/families/inkling2/dspark.zig
+index e17e39d..238f8c1 100644
+--- a/zig/src/families/inkling2/dspark.zig
++++ b/zig/src/families/inkling2/dspark.zig
+@@ -117,8 +117,10 @@ const Rows = struct {
+     }
+ };
+ 
+-/// One rank's (value, id) a held stream: a walk step's gather takes max_batch of them (16-byte aligned).
+-const pair_bytes = max_batch * 8;
++/// One rank's chunk of a walk step's gather: max_batch (value, id) pairs, then (TF_INKLING2_DSPARK_CHANCES) max_batch
++/// fp32 softmax denominators and padding (16 bytes a stream, 16-byte aligned).
++const pair_bytes = max_batch * 16;
++const pair_stride = pair_bytes / 8; // float2 units between two ranks' pairs (tf_ink2s_pick_join's stride)
+ 
+ /// A row-major [n, k] weight on the device: bf16 at `ptr` (0: none), and/or e4m3 `codes` [n, k] with an fp32 scale
+ /// a row (0: none).
+@@ -161,6 +163,9 @@ const Kernels = struct {
+     resnorm_parts: cuda.Function,
+     pick_local: cuda.Function,
+     pick_join: cuda.Function,
++    lse_part: cuda.Function, // TF_INKLING2_DSPARK_CHANCES
++    lse_local: cuda.Function,
++    chance_join: cuda.Function,
+ 
+     fn load(d: *const cuda.Driver) !Kernels {
+         if (!cuda.kernels.available) return error.BuiltWithoutKernels;
+@@ -178,6 +183,9 @@ const Kernels = struct {
+         k.resnorm_parts = try mod.function("tf_ink2s_resnorm_parts");
+         k.pick_local = try mod.function("tf_ink2s_pick_local");
+         k.pick_join = try mod.function("tf_ink2s_pick_join");
++        k.lse_part = try mod.function("tf_ink2s_lse_part");
++        k.lse_local = try mod.function("tf_ink2s_lse_local");
++        k.chance_join = try mod.function("tf_ink2s_chance_join");
+         return k;
+     }
+ };
+@@ -213,6 +221,8 @@ const LaneState = struct {
+     from: u64 = 0, // the first committed row the context holds (a resumed prompt starts past 0)
+     end: u64 = 0, // rows [from, end) absorbed
+     held: u32 = 0,
++    chance: [block]f32 = @splat(0), // TF_INKLING2_DSPARK_CHANCES: the held drafts' probabilities under the drafter
++    chance_n: u32 = 0, // how many of them are valid (0: none)
+ };
+ 
+ pub const Drafter = struct {
+@@ -283,6 +293,10 @@ pub const Drafter = struct {
+     slot_bufs: std.ArrayList(DeviceBuffer) = .empty,
+     lanes: std.AutoHashMapUnmanaged(*Stream, LaneState) = .empty,
+     debug: bool = false, // TF_INKLING2_DSPARK_DEBUG: each block's drafts and scales in the log
++    chances_on: bool = false, // TF_INKLING2_DSPARK_CHANCES: each draft's probability (logged with TF_INKLING2_VERIFY_TRACE)
++    grant: bool = false, // TF_INKLING2_DSPARK_GRANT: the depth rule prices verify rows by them (needs chances_on)
++    sums: u64 = 0, // fp32 [max_batch][V / 4096]: tf_ink2s_lse_part's block sums
++    chance_dev: u64 = 0, // fp32 [max_batch][block]: the walk's chances
+     step_ms: f64 = 0, // a timed block's ms / depth: the depth rule prices a drafted round by it (fixed block)
+     batch_ms: [max_batch]f64 = @splat(0), // a timed hold pass of 1..max_batch blocks
+ 
+@@ -420,6 +434,12 @@ pub const Drafter = struct {
+         x.* = .{ .gpa = gpa, .d = e.d, .s = e.stream, .target = &e.w, .ops_k = &e.m.ops, .gemm = if (e.m.bf16_gemm) |*g| g else null, .k = try Kernels.load(e.d), .eps = e.c.eps, .theta = mtp.rope_theta, .cap = e.c.logit_softcap, .context = e.capacity, .vocab = e.c.vocab, .valid = e.c.real_vocab, .eng = e, .split = split };
+         errdefer x.deinit();
+         x.debug = try @import("sys").environment.read(bool, "TF_INKLING2_DSPARK_DEBUG", false);
++        x.chances_on = try @import("sys").environment.read(bool, "TF_INKLING2_DSPARK_CHANCES", false);
++        x.grant = x.chances_on and try @import("sys").environment.read(bool, "TF_INKLING2_DSPARK_GRANT", false);
++        if (split == null) {
++            x.chances_on = false; // the chance kernels follow the split pick (TP=2) only
++            x.grant = false;
++        }
+         x.fp8 = try @import("sys").environment.read(bool, "TF_INKLING2_DSPARK_FP8", true);
+         if (split) |sp| {
+             if (!x.fp8) return error.DSparkSplitFp8; // native.splitFor refuses this first
+@@ -588,6 +608,10 @@ pub const Drafter = struct {
+         x.logits = try x.alloc(max_batch * V * 4);
+         x.raw = try x.alloc(max_batch * 3 * rank * 4);
+         x.picks = try x.alloc(max_batch * pickParts(V) * 8);
++        if (x.chances_on) {
++            x.sums = try x.alloc(max_batch * pickParts(V) * 4);
++            x.chance_dev = try x.alloc(max_batch * block * 4);
++        }
+         x.po = try x.alloc(x.chunks * block * x.part.heads.len() * head_dim * 4);
+         x.pml = try x.alloc(x.chunks * block * x.part.heads.len() * 2 * 4);
+     }
+@@ -702,6 +726,7 @@ pub const Drafter = struct {
+     }
+ 
+     pub fn drafter(x: *Drafter) dr.Drafter {
++        if (x.grant) return .{ .kind = "DSpark", .ptr = x, .vtable = &.{ .taps = tapsFn, .facts = factsFn, .open = openFn, .absorb = absorbFn, .hold = holdFn, .held = heldFn, .release = releaseFn, .chances = chancesFn } };
+         return .{ .kind = "DSpark", .ptr = x, .vtable = &.{ .taps = tapsFn, .facts = factsFn, .open = openFn, .absorb = absorbFn, .hold = holdFn, .held = heldFn, .release = releaseFn } };
+     }
+ 
+@@ -748,7 +773,7 @@ pub const Drafter = struct {
+ 
+     fn factsFn(ptr: *anyopaque) dr.Facts {
+         const x = self(ptr);
+-        return .{ .depth = depth, .step_ms = x.step_ms, .fixed_block = true, .plain_guard = true, .batched = true, .stream_bytes = x.streamBytes() };
++        return .{ .depth = depth, .step_ms = x.step_ms, .fixed_block = true, .plain_guard = true, .batched = true, .stream_bytes = x.streamBytes(), .chances = x.grant };
+     }
+ 
+     fn openFn(ptr: *anyopaque, s: *Stream) anyerror!void {
+@@ -785,6 +810,20 @@ pub const Drafter = struct {
+         }
+     }
+ 
++    /// TF_INKLING2_DSPARK_GRANT: held draft i's chance of landing, its parents' included (the product of the drafter's
++    /// probabilities of drafts 0..i, the hold's download).
++    fn chancesFn(ptr: *anyopaque, s: *Stream, out: []f64) anyerror!bool {
++        const x = self(ptr);
++        const l = x.lanes.getPtr(s) orelse return error.DraftStreamUnknown;
++        if (l.chance_n == 0 or out.len > l.chance_n) return false;
++        var run: f64 = 1;
++        for (out, l.chance[0..out.len]) |*o, c| {
++            run *= @as(f64, c);
++            o.* = run;
++        }
++        return true;
++    }
++
+     /// out [rows][w.n] = in [rows][w.k] . w^T: e4m3 rows on tensor cores for a hold's (bf16 out), cuBLASLt for
+     /// absorbed prompt rows, else row dots.
+     fn matmul(x: *Drafter, in: u64, rows: usize, w: Linear, out: u64, out_bf16: bool) !void {
+@@ -937,8 +976,10 @@ pub const Drafter = struct {
+             }
+             try x.absorbAll(sl, f.buffer + f.offset, item.start, f.rows);
+             if (x.debug) try x.logFeatures(f.buffer + f.offset + (f.rows - 1) * row_bytes, item.start + f.rows - 1, item.follow);
++            if (x.chances_on and @import("lanes.zig").trace()) std.log.info("dspark absorb slot={d} rows={d}", .{ l.slot, f.rows });
+             l.end = item.start + f.rows; // rows past a rewound end are rewritten in place
+             l.held = 0;
++            l.chance_n = 0;
+         }
+         if (nw > 0) try x.tell(.absorb, 0, words[0..nw]);
+     }
+@@ -1136,6 +1177,15 @@ pub const Drafter = struct {
+             c.add(@as(i32, @intCast(V)));
+             c.add(x.picks);
+             try go(x.k.pick_part, x.s, .{ .x = @intCast(parts), .y = @intCast(B) }, 256, &c);
++            if (x.chances_on) {
++                var q: cuda.Args = .{};
++                q.add(x.logits);
++                q.add(@as(i64, @intCast(V)));
++                q.add(@as(i32, @intCast(V)));
++                q.add(x.picks);
++                q.add(x.sums);
++                try go(x.k.lse_part, x.s, .{ .x = @intCast(parts), .y = @intCast(B) }, 256, &q);
++            }
+             if (x.split) |sp| {
+                 // each rank's best (value, global id) a stream, gathered; every rank picks the same from them
+                 const mine = x.pairs + sp.rank * pair_bytes;
+@@ -1145,15 +1195,36 @@ pub const Drafter = struct {
+                 e.add(@as(i32, @intCast(x.vlo)));
+                 e.add(mine);
+                 try go(x.k.pick_local, x.s, .{ .x = @intCast(B) }, 256, &e);
++                if (x.chances_on) {
++                    var q: cuda.Args = .{};
++                    q.add(x.picks);
++                    q.add(x.sums);
++                    q.add(@as(i32, @intCast(parts)));
++                    q.add(mine + max_batch * 8); // the chunk's denominators, after its pairs
++                    try go(x.k.lse_local, x.s, .{ .x = @intCast(B) }, 32, &q);
++                }
+                 try sp.group.allGather(x.s, mine, x.pairs, pair_bytes);
+                 var jn: cuda.Args = .{};
+                 jn.add(x.pairs);
+                 jn.add(@as(i32, @intCast(sp.world)));
+-                jn.add(@as(i32, max_batch));
++                jn.add(@as(i32, pair_stride));
+                 jn.add(@as(i32, @intCast(B)));
+                 jn.add(x.walks);
+                 jn.add(@as(i32, @intCast(j)));
+                 try go(x.k.pick_join, x.s, .{ .x = 1 }, 32, &jn);
++                if (x.chances_on) {
++                    var q: cuda.Args = .{};
++                    q.add(x.pairs);
++                    q.add(@as(i32, @intCast(sp.world)));
++                    q.add(@as(i32, pair_stride));
++                    q.add(x.pairs + max_batch * 8);
++                    q.add(@as(i32, pair_bytes / 4));
++                    q.add(@as(i32, @intCast(B)));
++                    q.add(x.chance_dev);
++                    q.add(@as(i32, block));
++                    q.add(@as(i32, @intCast(j)));
++                    try go(x.k.chance_join, x.s, .{ .x = 1 }, 32, &q);
++                }
+                 continue;
+             }
+             var e: cuda.Args = .{};
+@@ -1204,6 +1275,17 @@ pub const Drafter = struct {
+                 const ns = @import("lanes.zig").clockNs() - t;
+                 std.log.info("hold streams={d} depth={d} ms={d:.3}", .{ nb, deepest, @as(f64, @floatFromInt(ns)) / 1e6 });
+             }
++            if (x.chances_on) {
++                var cs: [max_batch][block]f32 = undefined;
++                try x.s.synchronize();
++                try cuda.memory.download(x.d, x.chance_dev, std.mem.sliceAsBytes(cs[0..nb]));
++                const tr = @import("lanes.zig").trace();
++                for (batch[0..nb], cs[0..nb]) |b, c| {
++                    b.l.chance = c;
++                    b.l.chance_n = @intCast(b.n);
++                    if (tr) std.log.info("dspark hold slot={d} n={d} p={d:.4} {d:.4} {d:.4} {d:.4} {d:.4} {d:.4} {d:.4}", .{ b.l.slot, b.n, c[0], c[1], c[2], c[3], c[4], c[5], c[6] });
++                }
++            }
+             for (batch[0..nb]) |b| {
+                 b.l.held = @intCast(b.n);
+                 if (x.debug) try x.logBlock(b.sl, b.anchor, b.n);
+diff --git a/zig/src/platform/environment.zig b/zig/src/platform/environment.zig
+index 708b9ab..9b63eda 100644
+--- a/zig/src/platform/environment.zig
++++ b/zig/src/platform/environment.zig
+@@ -205,6 +205,8 @@ pub const rules = [_]Rule{
+     .{ .name = "TF_INKLING2_ATTN_DB", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: decode attention loads each next K/V tile while summing the current one, the same bits; 0: never; unset or blank: where GB10 measured faster, int4 always, fp8 on global layers, bf16 while its grid fits a block a multiprocessor)" },
+     .{ .name = "TF_INKLING2_PDL", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1 from sm_90: the decode kernels (mix, row dots, 8-bit rows, router, convs, attention prep, table, attention, merge, mcg experts) launch as programmatic dependent launches, each waiting on the grid before at its start, the same bits; 0: plain launches; unset or blank is 1)" },
+     .{ .name = "TF_INKLING2_EXL3_SHARED_IN", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: prompt experts rotate each row once for every slot's gate and up when the layer shares one input scale, the same bits; unset or blank is 0)" },
++    .{ .name = "TF_INKLING2_DSPARK_CHANCES", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: the split DSpark drafter computes each greedy draft's probability, logged with TF_INKLING2_VERIFY_TRACE; the picks are unchanged; unset or blank is 0)" },
++    .{ .name = "TF_INKLING2_DSPARK_GRANT", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1, with TF_INKLING2_DSPARK_CHANCES=1: the depth rule prices verify rows by the drafts' chances; unset or blank is 0)" },
+     .{ .name = "TF_INKLING2_Q8_MERGE", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: a decode row's 8-bit q, gate, r, k and v projections in one grid, the same bits; unset or blank is 1)" },
+     .{ .name = "TF_INKLING2_L2_STAGE", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: decode calls stage each layer's 8-bit o and its router into L2 from the side stream in windows that move little memory; hints only, the same bits; unset or blank is 0)" },
+     .{ .name = "TF_INKLING2_L2_PREFETCH", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: decode calls prefetch the next layer's 8-bit q weight into L2 from the side stream after each layer's experts, at most half the L2; hints only, the same bits; unset or blank is 0)" },
+-- 
+2.43.0
+

@@ -1,0 +1,164 @@
+From 974e674c2c3de402a952a89fc5687f1270395a32 Mon Sep 17 00:00:00 2001
+From: MiaAI-Lab <MiaAI-Lab@users.noreply.github.com>
+Date: Tue, 1 Dec 2026 05:20:39 +0200
+Subject: [PATCH] 0045: inkling2-small TF_INKLING2_MIX_CL_FIXED: the decode mix
+ cluster at C = 4608 with nine columns a thread fixed
+
+Opt-in (default 0). tf_ink2_mix_cl_c4608: tf_ink2_mix_cl with K = 9 (every thread's columns t + 512 k at C = 4608) a
+compile-time count; the same loads, sums, cluster trees and outputs in the same order. ops.mix takes it for C = 4608
+calls. tools/mix_cluster (spark5): 216 of 216 C = 4608 shapes bit-equal to tf_ink2_mix; 1.21x over the shape set
+(1.05-1.23x at 16 rows).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ zig/kernels/cuda/inkling2/ops.cu  | 94 +++++++++++++++++++++++++++++++
+ zig/src/families/inkling2/ops.zig |  4 +-
+ zig/src/platform/environment.zig  |  1 +
+ 3 files changed, 98 insertions(+), 1 deletion(-)
+
+diff --git a/zig/kernels/cuda/inkling2/ops.cu b/zig/kernels/cuda/inkling2/ops.cu
+index 2aa2e5c..1ce46a8 100644
+--- a/zig/kernels/cuda/inkling2/ops.cu
++++ b/zig/kernels/cuda/inkling2/ops.cu
+@@ -1282,3 +1282,97 @@ extern "C" __global__ void __launch_bounds__(256) tf_ink2_q8dot_r4_c2_x(const ui
+         q8Rows<4, 2>(x, W, scale, out, rows, J, C, out_bf16, act, blockIdx.x, blockIdx.y);
+     }
+ }
++
++// TF_INKLING2_MIX_CL_FIXED: tf_ink2_mix_cl at C = 4608 (Inkling 2 Small's hidden size) with each thread's nine columns
++// a compile-time count: the same loads, sums, cluster trees and outputs in the same order, so tf_ink2_mix_cl's bits.
++// tools/mix_cluster (GB10): 216 of 216 C = 4608 shapes bit-equal to tf_ink2_mix; 1.21x over the shape set. Defined last.
++extern "C" __global__ void TF_INK2_MIX_CL_DIMS __launch_bounds__(kMixClT) tf_ink2_mix_cl_c4608(const MixArgs a) {
++#if __CUDA_ARCH__ < 900
++    __trap();
++#else
++    tf_pdl::enter();
++    auto cl = cooperative_groups::this_cluster();
++    cl.barrier_arrive();  // waited before the first remote write: every CTA of the cluster has started by then
++    constexpr int kN = kMaxBlocks + 1;
++    __shared__ float sx[kN][kMixCache][kMixClT];           // source j's column t + 512 k (j = n_blocks: the partial)
++    __shared__ float sq[kMaxQueries][kMixCache][kMixClT];  // query q's column; then the mixed row h
++    __shared__ float p_ss[kN][16], p_v[kN * kMaxQueries][16], p_s[kMaxQueries][16];
++    __shared__ float rr[kN], wts[kMaxQueries][kN];
++    const size_t row = blockIdx.x;
++    const int C = a.C, n = a.n_blocks + 1, nq = a.nq, tid = threadIdx.x;
++    const int t = static_cast<int>(cl.block_rank()) * kMixClT + tid, w = t >> 5;
++    constexpr int K = 9;  // C = 4608: every thread's nine columns t + 512 k
++    for (int j = 0; j < n; ++j)
++#pragma unroll
++        for (int k = 0; k < K; ++k) {
++            const size_t at = row * C + t + k * 512;
++            sx[j][k][tid] = j < a.n_blocks ? bf(a.blocks[j][at])
++                            : a.partial_bf16 ? bf(static_cast<const uint16_t*>(a.partial)[at])
++                                             : static_cast<const float*>(a.partial)[at];
++        }
++    for (int q = 0; q < nq; ++q)
++#pragma unroll
++        for (int k = 0; k < K; ++k) sq[q][k][tid] = a.query[static_cast<size_t>(q) * C + t + k * 512];
++    cl.barrier_wait();
++    for (int j = 0; j < n; ++j) {  // each thread's own shared columns: no barrier before reading them
++        float ss = 0.0f;
++#pragma unroll
++        for (int k = 0; k < K; ++k) ss += sx[j][k][tid] * sx[j][k][tid];
++        clusterPut(ss, p_ss[j], cl, w);
++    }
++    cl.sync();
++    if (tid < 32)  // warp 0 takes each total's tree in turn
++        for (int j = 0; j < n; ++j) {
++            const float ss = clusterTotal(p_ss[j]);
++            if (tid == 0) rr[j] = rsqrtf(ss / C + 1e-6f);
++        }
++    __syncthreads();
++    for (int j = 0; j < n; ++j)
++        for (int q = 0; q < nq; ++q) {
++            float v = 0.0f;
++    #pragma unroll
++        for (int k = 0; k < K; ++k) {
++                const float normalized = sx[j][k][tid] * rr[j];
++                v += sq[q][k][tid] * normalized;
++            }
++            clusterPut(v, p_v[j * kMaxQueries + q], cl, w);
++        }
++    cl.sync();
++    if (tid < 32)
++        for (int j = 0; j < n; ++j)
++            for (int q = 0; q < nq; ++q) {
++                const float v = clusterTotal(p_v[j * kMaxQueries + q]);
++                if (tid == 0) wts[q][j] = v * rsqrtf(static_cast<float>(C));
++            }
++    __syncthreads();
++    if (tid < nq) {
++        float* l = wts[tid];
++        float m = -INFINITY, tt = 0.0f;
++        for (int j = 0; j < n; ++j) m = fmaxf(m, l[j]);
++        for (int j = 0; j < n; ++j) tt += expf(l[j] - m);
++        for (int j = 0; j < n; ++j) l[j] = expf(l[j] - m) / tt;
++    }
++    __syncthreads();
++    for (int q = 0; q < nq; ++q) {
++        float s = 0.0f;
++#pragma unroll
++        for (int k = 0; k < K; ++k) {
++            float h = 0.0f;
++            for (int j = 0; j < n; ++j) h += wts[q][j] * (sx[j][k][tid] * rr[j]);
++            s += h * h;
++            sq[q][k][tid] = h;  // this thread's own query column, read above: now its mixed value
++        }
++        clusterPut(s, p_s[q], cl, w);
++    }
++    cl.sync();
++    for (int q = 0; q < nq; ++q) {
++        const float r = rsqrtf(clusterTotal(p_s[q]) / C + a.eps);
++        uint16_t* o = a.out + (static_cast<size_t>(q) * a.rows + row) * C;
++#pragma unroll
++        for (int k = 0; k < K; ++k) {
++            const int c = t + k * 512;
++            o[c] = tobf(bf(a.norm[q][c]) * (sq[q][k][tid] * r));
++        }
++    }
++#endif
++}
+diff --git a/zig/src/families/inkling2/ops.zig b/zig/src/families/inkling2/ops.zig
+index 89336e9..e41bfb0 100644
+--- a/zig/src/families/inkling2/ops.zig
++++ b/zig/src/families/inkling2/ops.zig
+@@ -73,6 +73,7 @@ pub const Kernels = struct {
+     mix: cuda.Function,
+     mix_cl: cuda.Function, // tf_ink2_mix_cl: tf_ink2_mix's bits from an 8-CTA cluster a row
+     mix_cluster: bool, // TF_INKLING2_MIX_CLUSTER (default on): decode rows with a query take `mix_cl`
++    mix_cl_c4608: ?cuda.Function = null, // TF_INKLING2_MIX_CL_FIXED: mix_cl with C = 4608 fixed (C = 4608 calls)
+     mix_rows: cuda.Function,
+     mix_pre: cuda.Function, // tf_ink2_mix_pre: a completed block's rr and its later mix scores (TF_INKLING2_MIX_PRE)
+     mix_rows_pre: cuda.Function, // tf_ink2_mix_rows_pre: tf_ink2_mix_rows with completed blocks' rr and scores read
+@@ -124,6 +125,7 @@ pub const Kernels = struct {
+             .embed = try mod.function("tf_ink2_embed"),
+             .mix = try mod.function("tf_ink2_mix"),
+             .mix_cl = try mod.function("tf_ink2_mix_cl"),
++            .mix_cl_c4608 = if (try @import("sys").environment.read(bool, "TF_INKLING2_MIX_CL_FIXED", false)) try mod.function("tf_ink2_mix_cl_c4608") else null,
+             .mix_cluster = try @import("sys").environment.read(bool, "TF_INKLING2_MIX_CLUSTER", true) and try d.currentCapability() >= 90, // clusters: sm_90 on
+             .mix_rows = try mod.function("tf_ink2_mix_rows"),
+             .mix_pre = try mod.function("tf_ink2_mix_pre"),
+@@ -237,7 +239,7 @@ pub fn mix(k: *const Kernels, s: cuda.Stream, m: MixArgs) !void {
+     // equal bits either way; tf_ink2_mix (decode rows) a dependent launch under TF_INKLING2_PDL, mix_rows plain.
+     // tf_ink2_mix_cl (ops.cu: __cluster_dims__ 1 x 8) measured 1.4-3.4x faster than tf_ink2_mix up to 12 rows with a
+     // query on GB10 (tools/mix_cluster), slower at 16 rows with 3 queries and without a query.
+-    if (m.rows <= mix_cl_rows and m.query != 0 and k.mix_cluster) return goDep(k, k.mix_cl, s, .{ .x = @intCast(m.rows), .y = mix_cl_ctas }, 512 / mix_cl_ctas, &a);
++    if (m.rows <= mix_cl_rows and m.query != 0 and k.mix_cluster) return goDep(k, if (k.mix_cl_c4608) |f| (if (m.c == 4608) f else k.mix_cl) else k.mix_cl, s, .{ .x = @intCast(m.rows), .y = mix_cl_ctas }, 512 / mix_cl_ctas, &a);
+     if (m.rows <= 16) return goDep(k, k.mix, s, .{ .x = @intCast(m.rows) }, 512, &a);
+     try go(k.mix_rows, s, .{ .x = @intCast(m.rows) }, 512, &a);
+ }
+diff --git a/zig/src/platform/environment.zig b/zig/src/platform/environment.zig
+index dd23cb4..ac2ec61 100644
+--- a/zig/src/platform/environment.zig
++++ b/zig/src/platform/environment.zig
+@@ -221,6 +221,7 @@ pub const rules = [_]Rule{
+     .{ .name = "TF_INKLING2_Q8_FIXED", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: head-sized int8 row dots at 5 to 16 rows take kernels with the row count fixed at compile time; the same bits; unset or blank is 1)" },
+     .{ .name = "TF_INKLING2_Q8_DENSE_X", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: mid-size int8 row dots at 4 rows and more take tf_ink2_q8dot_r4_c2_x, full block rows with the row count fixed at compile time; the same bits; unset or blank is 0)" },
+     .{ .name = "TF_INKLING2_DSPARK_ATTN_FIXED", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: DSpark's hold attention at 48 query rows a key head takes tf_ink2s_attn_f, the query and complete-tile key counts fixed and conflict-free key rows; the same bits; unset or blank is 0)" },
++    .{ .name = "TF_INKLING2_MIX_CL_FIXED", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: decode mixes at C = 4608 take tf_ink2_mix_cl_c4608, nine columns a thread fixed at compile time; the same bits; unset or blank is 0)" },
+     .{ .name = "TF_INKLING2_MOE_PIPE", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: at two ranks a prompt call's experts exchange runs in row chunks beside their slot combines, the same bits; unset or blank is 0)" },
+     .{ .name = "TF_INKLING2_ROW_REDUCE", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: a prompt call's ordered TP reduce gives each rank whole rows, no column split or join, the same bits; unset or blank is 1)" },
+     .{ .name = "TF_INKLING2_ROUTER_TILES2", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: prompt rows' router and conv-tap row dots take tf_ink2_rowdot_tiles2, the same bits; unset or blank is 1)" },
+-- 
+2.43.0
+

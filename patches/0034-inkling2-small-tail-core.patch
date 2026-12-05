@@ -1,0 +1,64 @@
+From 4379a2e269ac1cd87450129ce87776d889d8ef82 Mon Sep 17 00:00:00 2001
+From: MiaAI-Lab <MiaAI-Lab@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 22:09:54 +0200
+Subject: [PATCH] 0034: inkling2-small TF_INKLING2_EXL3_TAIL_CORE: grouped
+ prompt tails may keep core's 128-column kernel per projection
+
+Opt-in (default 0). tf_exl3_grouped_dec_1 makes tf_exl3_grouped_1's sums, so z is the same either way.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ zig/src/families/inkling2/experts.zig | 9 +++++++--
+ zig/src/platform/environment.zig      | 1 +
+ 2 files changed, 8 insertions(+), 2 deletions(-)
+
+diff --git a/zig/src/families/inkling2/experts.zig b/zig/src/families/inkling2/experts.zig
+index 2a1876b..fa9e265 100644
+--- a/zig/src/families/inkling2/experts.zig
++++ b/zig/src/families/inkling2/experts.zig
+@@ -33,6 +33,7 @@ const prompt128_tile = 128;
+ const Fast = struct {
+     dec: cuda.Function, // tf_exl3_grouped_dec_1: 64 columns by 16 members, tf_exl3_grouped_1's sums
+     dec_swap: bool = false, // TF_INKLING2_EXL3_DEC_SWAP: `dec` is tf_exl3_grouped_dec_1t (grid x the column block)
++    tail_core: u32 = 0, // TF_INKLING2_EXL3_TAIL_CORE: bit 1 gate/up, bit 2 down on core's 128-column kernel above 16 rows
+     gu: [3]cuda.Function, // the softcapped gate/up prompt kernels at k2 4, 6, 8 (2, 3, 4 bits)
+     dn: [3]cuda.Function, // the down prompt kernels at k2 4, 6, 8
+     combine: cuda.Function, // tf_exl3_slots_combine: the routing-weighted sum of a row's slot outputs
+@@ -43,6 +44,7 @@ const Fast = struct {
+         return .{
+             .dec = try m.function(if (try @import("sys").environment.read(bool, "TF_INKLING2_EXL3_DEC_SWAP", false)) "tf_exl3_grouped_dec_1t" else "tf_exl3_grouped_dec_1"),
+             .dec_swap = try @import("sys").environment.read(bool, "TF_INKLING2_EXL3_DEC_SWAP", false),
++            .tail_core = try @import("sys").environment.read(u32, "TF_INKLING2_EXL3_TAIL_CORE", 0),
+             .gu = .{ try m.function("tf_exl3_prompt_gu_capped_k4"), try m.function("tf_exl3_prompt_gu_capped_k6"), try m.function("tf_exl3_prompt_gu_capped_k8") },
+             .dn = .{ try m.function("tf_exl3_prompt_down_k4"), try m.function("tf_exl3_prompt_down_k6"), try m.function("tf_exl3_prompt_down") },
+             .combine = try m.function("tf_exl3_slots_combine"),
+@@ -260,9 +262,12 @@ pub fn run(e: *const Kernels, s: cuda.Stream, l: ex.Layer, caps: Caps, bits: Bit
+     // below the prompt kernels' rows only: at 1,024 rows and up full 16-member items read twice the activations a
+     // weight tile on 64 columns, and core's 128-column kernel is ahead
+     if (e.fast) |f| if (l.codebook == .mcg and rows < prompt_from) {
+-        it.gu = .{ .f = f.dec, .cols = 64, .pdl = e.pdl, .swap = f.dec_swap };
++        // TF_INKLING2_EXL3_TAIL_CORE: prompt tails (> 16 rows) may keep core's 128-column kernel per projection;
++        // tf_exl3_grouped_dec_1 makes tf_exl3_grouped_1's sums, so z is the same either way
++        const core = if (rows > 16) f.tail_core else 0;
++        if (core & 1 == 0) it.gu = .{ .f = f.dec, .cols = 64, .pdl = e.pdl, .swap = f.dec_swap };
+         // one row: core's 128-column kernel measured ahead on 3- and 4-bit downs after a 2-bit gate/up
+-        if (rows > 1) it.dn = .{ .f = f.dec, .cols = 64, .pdl = e.pdl, .swap = f.dec_swap };
++        if (rows > 1 and core & 2 == 0) it.dn = .{ .f = f.dec, .cols = 64, .pdl = e.pdl, .swap = f.dec_swap };
+     };
+     try e.main.runWith(s, c, x, x_stride, x_dtype, pick, wts, rows, out, try carve(l, sc, rows, true), 0, it);
+ }
+diff --git a/zig/src/platform/environment.zig b/zig/src/platform/environment.zig
+index 3debd13..b5f1fd6 100644
+--- a/zig/src/platform/environment.zig
++++ b/zig/src/platform/environment.zig
+@@ -211,6 +211,7 @@ pub const rules = [_]Rule{
+     .{ .name = "TF_INKLING2_DSPARK_CALIB", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: verify grants price a draft by its p's measured landing rate, Phase 13C's table, not p; unset or blank is 0)" },
+     .{ .name = "TF_INKLING2_MIX_PRE", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: each completed residual block's rr and later mix scores are made once, tf_ink2_mix_pre, and wide mixes read them, tf_ink2_mix_rows_pre; the same bits; unset or blank is 1)" },
+     .{ .name = "TF_INKLING2_REL_FUSED", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: sliding prompt calls on int4 caches make their rel biases inside attention, tf_ink2_attn_db4r, with no bias table; the same bits; unset or blank is 1)" },
++    .{ .name = "TF_INKLING2_EXL3_TAIL_CORE", .scope = .inkling2, .kind = .u32, .forms = "0 to 3 (bit 1: grouped prompt calls above 16 rows run gate/up on core's 128-column tf_exl3_grouped_1, bit 2: down; the same z; unset or blank is 0)" },
+     .{ .name = "TF_INKLING2_EXL3_DEC_SWAP", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: tf_exl3_grouped_dec_1's grid takes the column block on x and the item on y, the same work and sums a CTA; unset or blank is 0)" },
+     .{ .name = "TF_INKLING2_MOE_PIPE", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: at two ranks a prompt call's experts exchange runs in row chunks beside their slot combines, the same bits; unset or blank is 0)" },
+     .{ .name = "TF_INKLING2_ROW_REDUCE", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: a prompt call's ordered TP reduce gives each rank whole rows, no column split or join, the same bits; unset or blank is 1)" },
+-- 
+2.43.0
+

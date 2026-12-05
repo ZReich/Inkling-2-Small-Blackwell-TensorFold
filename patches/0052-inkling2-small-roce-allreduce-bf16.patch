@@ -1,0 +1,369 @@
+diff --git a/zig/kernels/cuda/roce_gather.cu b/zig/kernels/cuda/roce_gather.cu
+index 302041f..bf7e948 100644
+--- a/zig/kernels/cuda/roce_gather.cu
++++ b/zig/kernels/cuda/roce_gather.cu
+@@ -1,6 +1,7 @@
+ // One-shot RoCE all-gather after b12x (github.com/local-inference-lab/b12x, Apache-2.0): docs/roce-gather.md.
+ 
+ #include <stdint.h>
++#include <cuda_bf16.h>
+ 
+ namespace {
+ 
+@@ -103,3 +104,173 @@ extern "C" __global__ void __launch_bounds__(512) roce_gather(
+         if (ld_relaxed_sys(ctrl + C_ERROR) == 0u) st_release_gpu(counters + K_EPOCH, seq);
+     }
+ }
++
++namespace {
++
++__device__ __forceinline__ void bf16x8_to_f32(uint4 v, float (&f)[8]) {
++    const uint32_t u[4] = {v.x, v.y, v.z, v.w};
++#pragma unroll
++    for (int k = 0; k < 4; ++k) {
++        const __nv_bfloat162 b = *reinterpret_cast<const __nv_bfloat162*>(&u[k]);
++        const float2 p = __bfloat1622float2(b);
++        f[2 * k] = p.x;
++        f[2 * k + 1] = p.y;
++    }
++}
++
++__device__ __forceinline__ uint4 f32_to_bf16x8(const float (&f)[8]) {
++    uint32_t u[4];
++#pragma unroll
++    for (int k = 0; k < 4; ++k) {
++        const __nv_bfloat162 b = __floats2bfloat162_rn(f[2 * k], f[2 * k + 1]);
++        u[k] = *reinterpret_cast<const uint32_t*>(&b);
++    }
++    return make_uint4(u[0], u[1], u[2], u[3]);
++}
++
++__device__ __forceinline__ uint4 f32x8_to_bf16x8(float4 a, float4 b) {
++    const float f[8] = {a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w};
++    return f32_to_bf16x8(f);
++}
++
++__device__ __forceinline__ uint4 reduce_bf16x8(uint4 self_v, int rank, int world, int i, const char* recv,
++                                               uint32_t slot, long long slot_bytes) {
++    const int peers = world - 1;
++    if (world == 2) {
++        const uint4* theirs = reinterpret_cast<const uint4*>(recv + (long long)slot * slot_bytes);
++        const uint4 peer_v = ld_relaxed_sys4(theirs + i);
++        float a[8], b[8];
++        bf16x8_to_f32(self_v, a);
++        bf16x8_to_f32(peer_v, b);
++#pragma unroll
++        for (int k = 0; k < 8; ++k) a[k] += b[k];
++        return f32_to_bf16x8(a);
++    }
++    float acc[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
++    for (int r = 0; r < world; ++r) {
++        uint4 v;
++        if (r == rank) {
++            v = self_v;
++        } else {
++            const int p = r < rank ? r : r - 1;
++            const uint4* theirs = reinterpret_cast<const uint4*>(recv + ((long long)slot * peers + p) * slot_bytes);
++            v = ld_relaxed_sys4(theirs + i);
++        }
++        float t[8];
++        bf16x8_to_f32(v, t);
++#pragma unroll
++        for (int k = 0; k < 8; ++k) acc[k] += t[k];
++    }
++    return f32_to_bf16x8(acc);
++}
++
++}  // namespace
++
++// One-round BF16 RoCE all-reduce: exchanges packs x 16B of BF16, sums in FP32 in rank order, rounds to BF16 into out.
++// Safe when in == out. Bit-identical across ranks.
++extern "C" __global__ void __launch_bounds__(512) roce_allreduce_bf16(
++    const uint4* __restrict__ in, uint4* __restrict__ out, int packs, int rank, char* recv, char* flags, char* send,
++    uint32_t* ctrl, long long slot_bytes, uint32_t* counters, int klass, uint32_t spin_limit, int n_hca, int world) {
++    const int tid = threadIdx.x;
++    const int peers = world - 1;
++    uint32_t* stage = counters + 2 + klass;
++    uint32_t* tail = counters + 2 + K_CLASSES + klass;
++    if (ld_relaxed_gpu(counters + K_POISON) != 0u) return;
++    const uint32_t seq = ld_relaxed_gpu(counters + K_EPOCH) + 1u;
++    const uint32_t slot = seq & 1u;
++    const int at = blockIdx.x * blockDim.x + tid, stride = gridDim.x * blockDim.x;
++
++    uint4* mine = reinterpret_cast<uint4*>(send + (long long)slot * slot_bytes);
++    for (int i = at; i < packs; i += stride) mine[i] = in[i];
++    __syncthreads();
++    if (tid == 0) {
++        fence_sys();
++        if ((arrive(stage) + 1u) % gridDim.x == 0u) {
++            st_relaxed_sys(ctrl + C_NBYTES + slot, (uint32_t)packs * 16u);
++            fence_sys();
++            st_relaxed_sys(ctrl + C_SEQ, seq);
++        }
++    }
++    if (tid < peers * n_hca) {
++        const int p = tid / n_hca, h = tid - p * n_hca;
++        const uint32_t* flag = reinterpret_cast<const uint32_t*>(flags + (((long long)slot * peers + p) * n_hca + h) * FLAG_STRIDE);
++        uint32_t polls = 0;
++        while (ld_acquire_sys(flag) != seq) {
++            if (++polls >= spin_limit) {
++                st_relaxed_sys(ctrl + C_HCA, (uint32_t)h);
++                st_relaxed_sys(ctrl + C_PEER, (uint32_t)(p < rank ? p : p + 1));
++                st_relaxed_sys(ctrl + C_ERROR, seq);
++                st_release_gpu(counters + K_POISON, seq);
++                break;
++            }
++        }
++    }
++    __syncthreads();
++    if (ld_relaxed_gpu(counters + K_POISON) == 0u) {
++        for (int i = at; i < packs; i += stride) {
++            out[i] = reduce_bf16x8(in[i], rank, world, i, recv, slot, slot_bytes);
++        }
++    }
++    fence_gpu();
++    __syncthreads();
++    if (tid == 0 && (arrive(tail) + 1u) % gridDim.x == 0u) {
++        fence_gpu();
++        if (ld_relaxed_sys(ctrl + C_ERROR) == 0u) st_release_gpu(counters + K_EPOCH, seq);
++    }
++}
++
++// One-round FP32->BF16 RoCE all-reduce: rounds FP32 partials to BF16 while staging (halving wire bytes), exchanges BF16,
++// sums every rank's BF16 partial in FP32 in rank order, rounds to BF16 into out. `packs` is the BF16 16-byte pack count
++// (8 elements per pack = 2 float4s in `in`). Safe when in == out. Bit-identical across ranks.
++extern "C" __global__ void __launch_bounds__(512) roce_allreduce_f32_to_bf16(
++    const float4* __restrict__ in, uint4* __restrict__ out, int packs, int rank, char* recv, char* flags, char* send,
++    uint32_t* ctrl, long long slot_bytes, uint32_t* counters, int klass, uint32_t spin_limit, int n_hca, int world) {
++    const int tid = threadIdx.x;
++    const int peers = world - 1;
++    uint32_t* stage = counters + 2 + klass;
++    uint32_t* tail = counters + 2 + K_CLASSES + klass;
++    if (ld_relaxed_gpu(counters + K_POISON) != 0u) return;
++    const uint32_t seq = ld_relaxed_gpu(counters + K_EPOCH) + 1u;
++    const uint32_t slot = seq & 1u;
++    const int at = blockIdx.x * blockDim.x + tid, stride = gridDim.x * blockDim.x;
++
++    uint4* mine = reinterpret_cast<uint4*>(send + (long long)slot * slot_bytes);
++    for (int i = at; i < packs; i += stride) {
++        mine[i] = f32x8_to_bf16x8(in[2 * i], in[2 * i + 1]);
++    }
++    __syncthreads();
++    if (tid == 0) {
++        fence_sys();
++        if ((arrive(stage) + 1u) % gridDim.x == 0u) {
++            st_relaxed_sys(ctrl + C_NBYTES + slot, (uint32_t)packs * 16u);
++            fence_sys();
++            st_relaxed_sys(ctrl + C_SEQ, seq);
++        }
++    }
++    if (tid < peers * n_hca) {
++        const int p = tid / n_hca, h = tid - p * n_hca;
++        const uint32_t* flag = reinterpret_cast<const uint32_t*>(flags + (((long long)slot * peers + p) * n_hca + h) * FLAG_STRIDE);
++        uint32_t polls = 0;
++        while (ld_acquire_sys(flag) != seq) {
++            if (++polls >= spin_limit) {
++                st_relaxed_sys(ctrl + C_HCA, (uint32_t)h);
++                st_relaxed_sys(ctrl + C_PEER, (uint32_t)(p < rank ? p : p + 1));
++                st_relaxed_sys(ctrl + C_ERROR, seq);
++                st_release_gpu(counters + K_POISON, seq);
++                break;
++            }
++        }
++    }
++    __syncthreads();
++    if (ld_relaxed_gpu(counters + K_POISON) == 0u) {
++        for (int i = at; i < packs; i += stride) {
++            out[i] = reduce_bf16x8(ld_relaxed_sys4(mine + i), rank, world, i, recv, slot, slot_bytes);
++        }
++    }
++    fence_gpu();
++    __syncthreads();
++    if (tid == 0 && (arrive(tail) + 1u) % gridDim.x == 0u) {
++        fence_gpu();
++        if (ld_relaxed_sys(ctrl + C_ERROR) == 0u) st_release_gpu(counters + K_EPOCH, seq);
++    }
++}
+diff --git a/zig/src/cuda/roce.zig b/zig/src/cuda/roce.zig
+index 5c9a2e0..01076fd 100644
+--- a/zig/src/cuda/roce.zig
++++ b/zig/src/cuda/roce.zig
+@@ -95,6 +95,8 @@ pub const Gather = struct {
+     counters: memory.DeviceBuffer,
+     module: Module,
+     f: Function,
++    f_ar_bf16: Function,
++    f_ar_f32_bf16: Function,
+     max_bytes: usize,
+     peer_addr: [max_peers]u64 = @splat(0), // by peerIndex
+     peer_rkey: [max_peers][verbs.max_hcas]u32 = @splat(@splat(0)), // by peerIndex, then stripe
+@@ -193,7 +195,7 @@ pub const Gather = struct {
+     }
+ 
+     fn setup(g: *Gather, gpa: std.mem.Allocator, io: std.Io, d: *const Driver, rank: u8, world: u8, max_bytes: usize) !void {
+-        g.* = .{ .gpa = gpa, .d = d, .lib = undefined, .api = undefined, .rank = rank, .world = world, .layout = .of(max_bytes, world), .region = undefined, .region_dev = 0, .counters = undefined, .module = undefined, .f = undefined, .max_bytes = max_bytes };
++        g.* = .{ .gpa = gpa, .d = d, .lib = undefined, .api = undefined, .rank = rank, .world = world, .layout = .of(max_bytes, world), .region = undefined, .region_dev = 0, .counters = undefined, .module = undefined, .f = undefined, .f_ar_bf16 = undefined, .f_ar_f32_bf16 = undefined, .max_bytes = max_bytes };
+         g.lib = platform.DynLib.open("libibverbs.so.1") catch return platform.optional_libraries.unavailable(.verbs);
+         errdefer g.lib.close();
+         const info = @typeInfo(verbs.Api).@"struct";
+@@ -214,6 +216,8 @@ pub const Gather = struct {
+         g.module = try Module.load(d, kernels.roce_gather);
+         errdefer g.module.unload();
+         g.f = try g.module.function("roce_gather");
++        g.f_ar_bf16 = try g.module.function("roce_allreduce_bf16");
++        g.f_ar_f32_bf16 = try g.module.function("roce_allreduce_f32_to_bf16");
+         errdefer g.closeHcas();
+         for (0..g.n_hca) |h| try g.openHca(io, gpa, h, names[h][0..lens[h]]);
+     }
+@@ -477,6 +481,20 @@ pub const Gather = struct {
+ 
+     /// Every rank's ``bytes`` from ``send`` into ``recv`` in rank order (as ncclAllGather); misaligned is an error.
+     pub fn gather(g: *Gather, stream: abi.Stream, send: abi.DevicePtr, recv: abi.DevicePtr, bytes: usize) !void {
++        return g.launchOp(g.f, stream, send, recv, bytes);
++    }
++
++    /// One-round BF16 all-reduce of ``bytes`` (16B-aligned) from ``in`` into ``out`` (may alias ``in``).
++    pub fn allReduceBf16(g: *Gather, stream: abi.Stream, in: abi.DevicePtr, out: abi.DevicePtr, bytes: usize) !void {
++        return g.launchOp(g.f_ar_bf16, stream, in, out, bytes);
++    }
++
++    /// One-round FP32->BF16 all-reduce: rounds ``2 * bf16_bytes`` of FP32 at ``in`` while staging, sums to BF16 at ``out``.
++    pub fn allReduceF32ToBf16(g: *Gather, stream: abi.Stream, in: abi.DevicePtr, out: abi.DevicePtr, bf16_bytes: usize) !void {
++        return g.launchOp(g.f_ar_f32_bf16, stream, in, out, bf16_bytes);
++    }
++
++    fn launchOp(g: *Gather, func: Function, stream: abi.Stream, send: abi.DevicePtr, recv: abi.DevicePtr, bytes: usize) !void {
+         if (send % 16 != 0 or recv % 16 != 0) return error.Misaligned;
+         const packs = bytes / 16;
+         const need = @max(1, std.math.divCeil(usize, packs, 2 * threads) catch unreachable);
+@@ -498,7 +516,7 @@ pub const Gather = struct {
+         a.add(spin_limit);
+         a.add(@as(i32, @intCast(g.plan.stripes)));
+         a.add(@as(i32, g.world));
+-        try launch.launch(g.f, .{ .grid = .{ .x = grid }, .block = .{ .x = threads } }, .{ .handle = stream, .d = g.d }, &a);
++        try launch.launch(func, .{ .grid = .{ .x = grid }, .block = .{ .x = threads } }, .{ .handle = stream, .d = g.d }, &a);
+         g.gathers += 1;
+     }
+ 
+diff --git a/zig/src/cuda/tp_group.zig b/zig/src/cuda/tp_group.zig
+index 147b046..d0d405f 100644
+--- a/zig/src/cuda/tp_group.zig
++++ b/zig/src/cuda/tp_group.zig
+@@ -94,6 +94,22 @@ pub const Group = struct {
+         try g.call(g.lib.api.ncclAllGather(mine, all, bytes, .u8, g.comm, s.handle), "ncclAllGather");
+     }
+ 
++    /// Whether one-round BF16 RoCE all-reduce of `bf16_bytes` is available on this group.
++    pub fn canRoceAllReduce(g: *const Group, bf16_bytes: usize) bool {
++        if (g.fast) |f| return f.fits(bf16_bytes);
++        return false;
++    }
++
++    /// One-round BF16 RoCE all-reduce of `bf16_bytes` from `in` into `out` (may alias), on `s`.
++    pub fn allReduceBf16(g: *const Group, s: Stream, in: u64, out: u64, bf16_bytes: usize) !void {
++        return g.fast.?.allReduceBf16(s.handle, in, out, bf16_bytes);
++    }
++
++    /// One-round FP32->BF16 RoCE all-reduce of `2 * bf16_bytes` FP32 at `in` into `bf16_bytes` BF16 at `out`, on `s`.
++    pub fn allReduceF32ToBf16(g: *const Group, s: Stream, in: u64, out: u64, bf16_bytes: usize) !void {
++        return g.fast.?.allReduceF32ToBf16(s.handle, in, out, bf16_bytes);
++    }
++
+     /// A call's result: once the group is aborted, a failure ends as Aborted, not at lib.check's fatal stop.
+     fn call(g: *const Group, res: nccl.Result, what: []const u8) !void {
+         if (res != 0 and g.aborted.load(.acquire)) return error.Aborted;
+diff --git a/zig/src/families/inkling2/forward.zig b/zig/src/families/inkling2/forward.zig
+index f599af8..c7ab7ba 100644
+--- a/zig/src/families/inkling2/forward.zig
++++ b/zig/src/families/inkling2/forward.zig
+@@ -741,10 +741,25 @@ pub const Forward = struct {
+         return .{ .x = f.b.gathered, .parts = @intCast(f.w.share.world), .stride = @intCast(n * h) };
+     }
+ 
++    /// Whether one-round BF16 RoCE all-reduce handles `n` rows on this group (TF_INKLING2_ROCE_AR_BF16).
++    fn canRoceAr(f: Forward, n: usize) bool {
++        if (!f.m.ops.roce_ar_bf16 or f.w.share.world <= 1) return false;
++        const x = switch (f.exchange) {
++            .local => return false,
++            .nccl => |x| x,
++        };
++        const g = x.group orelse return false;
++        return g.canRoceAllReduce(n * @as(usize, f.w.config.hidden) * 2);
++    }
++
+     /// The conv input of a partial site: the local buffer at one rank, else the gathered parts (or ordered sums).
+     /// `free`: an n * hidden * 4-byte buffer the site does not use (its local partial; ranks write the gathered slot).
+     fn summed(f: Forward, own: u64, n: usize, free: u64) !Parts {
+         if (f.w.share.world == 1) return .{ .x = own, .parts = 1, .stride = 0 };
++        if (f.canRoceAr(n)) {
++            try f.exchange.nccl.group.?.allReduceF32ToBf16(f.stream, f.slot(own, n), own, n * @as(usize, f.w.config.hidden) * 2);
++            return .{ .x = own, .parts = 1, .stride = 0, .bf16 = true };
++        }
+         if (try f.reduceOrdered(n, own, free)) |p| return p;
+         return f.gather(n);
+     }
+@@ -806,6 +821,7 @@ pub const Forward = struct {
+ 
+     /// Whether a call's experts exchange can be piped: the ordered, row-owned reduce at two ranks, whole chunks.
+     fn pipes(f: Forward, n: usize) bool {
++        if (f.canRoceAr(n)) return false;
+         const x = switch (f.exchange) {
+             .local => return false,
+             .nccl => |x| x,
+@@ -1147,14 +1163,22 @@ pub const Forward = struct {
+                     try kernels.attend(&f.m.attn, s, sr, lay_i, p.stride, b.parts.slots, b.qo + r0 * hh * hd * 2, st.cache(i), b.tab + r0 * hh * kernels.extent * 2, b.parts.o, b.parts.ml, b.sink + r0 * hh * 2, b.gate + r0 * hh * hd * 2, b.att + r0 * hh * hd * 2, null);
+                 }
+             }
+-            try f.dense8(a.o, if (a.fp8) |q| q.o else null, exAt(qp, i, 5), b.att, n, f.slot(b.ao, n), .f32);
++            const ar_bf16 = f.canRoceAr(n);
++            if (ar_bf16) {
++                try f.dense8(a.o, if (a.fp8) |q| q.o else null, exAt(qp, i, 5), b.att, n, b.ao, .bf16);
++            } else {
++                try f.dense8(a.o, if (a.fp8) |q| q.o else null, exAt(qp, i, 5), b.att, n, f.slot(b.ao, n), .f32);
++            }
+             // TF_INKLING2_L2_STAGE: and the router's bf16 rows beside the exchange, the conv and the mlp mix
+             if (f.decode and f.m.launches.l2_stage and i + 1 < f.w.layers.len) {
+                 try sd.fork.record(s);
+                 try sd.stream.wait(sd.fork);
+                 try ops.l2Prefetch(k, sd.stream, l.router, @as(usize, c.experts) * h * 2);
+             }
+-            const ao = try f.summed(b.ao, n, b.moe);
++            const ao: Parts = if (ar_bf16) blk: {
++                try f.exchange.nccl.group.?.allReduceBf16(s, b.ao, b.ao, n * h * 2);
++                break :blk .{ .x = b.ao, .parts = 1, .stride = 0, .bf16 = true };
++            } else try f.summed(b.ao, n, b.moe);
+             const boundary = i % c.block_layers == 0;
+             if (boundary) {
+                 if (nb == ops.max_blocks) return error.Inkling2Blocks;
+diff --git a/zig/src/families/inkling2/ops.zig b/zig/src/families/inkling2/ops.zig
+index a18c180..bff0898 100644
+--- a/zig/src/families/inkling2/ops.zig
++++ b/zig/src/families/inkling2/ops.zig
+@@ -66,6 +66,7 @@ pub const Kernels = struct {
+     rowdot_tiles2: cuda.Function, // tf_ink2_rowdot_tiles2: rowdot_tiles's bits, 1.9x on GB10
+     tiles2: bool, // TF_INKLING2_ROUTER_TILES2 (default on): prompt rows take rowdot_tiles2
+     row_reduce: bool, // TF_INKLING2_ROW_REDUCE (default on): ordered prompt reduces own whole rows (forward.zig)
++    roce_ar_bf16: bool, // TF_INKLING2_ROCE_AR_BF16 (default on): 1-round BF16 RoCE all-reduce for o_proj and MoE down
+     moe_pipe: bool, // TF_INKLING2_MOE_PIPE: the experts' exchange in row chunks beside their slot combines (forward.zig)
+     moe_half: bool, // TF_INKLING2_MOE_HALF: the experts' whole swap beside the combine of this rank's own rows
+     prompt_tail: cuda.Function,
+@@ -124,6 +125,7 @@ pub const Kernels = struct {
+             .rowdot_tiles2 = try rows_mod.function("tf_ink2_rowdot_tiles2"),
+             .tiles2 = try @import("sys").environment.read(bool, "TF_INKLING2_ROUTER_TILES2", true),
+             .row_reduce = try @import("sys").environment.read(bool, "TF_INKLING2_ROW_REDUCE", true),
++            .roce_ar_bf16 = try @import("sys").environment.read(bool, "TF_INKLING2_ROCE_AR_BF16", true),
+             .moe_pipe = try @import("sys").environment.read(bool, "TF_INKLING2_MOE_PIPE", false),
+             .moe_half = try @import("sys").environment.read(bool, "TF_INKLING2_MOE_HALF", false),
+             .prompt_tail = try rows_mod.function("tf_ink2_prompt_tail"),
+diff --git a/zig/src/platform/environment.zig b/zig/src/platform/environment.zig
+index b30db22..89ce0ee 100644
+--- a/zig/src/platform/environment.zig
++++ b/zig/src/platform/environment.zig
+@@ -227,6 +227,7 @@ pub const rules = [_]Rule{
+     .{ .name = "TF_INKLING2_MIX_PRE_C", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: wide mixes at C = 4608 take tf_ink2_mix_rows_pre_c, each column's blend kept in registers between the sum of squares and the output; the same bits; unset or blank is 1)" },
+     .{ .name = "TF_INKLING2_MOE_PIPE", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: at two ranks a prompt call's experts exchange runs in row chunks beside their slot combines, the same bits; unset or blank is 0)" },
+     .{ .name = "TF_INKLING2_ROW_REDUCE", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: a prompt call's ordered TP reduce gives each rank whole rows, no column split or join, the same bits; unset or blank is 1)" },
++    .{ .name = "TF_INKLING2_ROCE_AR_BF16", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: one-round BF16 RoCE all-reduce for o_proj and MoE down when the BF16 payload fits the RoCE buffer, outputting BF16 directly from o_proj; unset or blank is 1)" },
+     .{ .name = "TF_INKLING2_ROUTER_TILES2", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: prompt rows' router and conv-tap row dots take tf_ink2_rowdot_tiles2, the same bits; unset or blank is 1)" },
+     .{ .name = "TF_INKLING2_Q8_MERGE", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: a decode row's 8-bit q, gate, r, k and v projections in one grid, the same bits; unset or blank is 1)" },
+     .{ .name = "TF_INKLING2_Q8_TC", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1 from sm_80: single-pass Tensor Core int8 GEMM for 1..16 decode rows and fused q/gate/r/k/v set; unset or blank is 1)" },

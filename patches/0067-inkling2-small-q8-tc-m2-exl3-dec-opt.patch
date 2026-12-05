@@ -1,0 +1,559 @@
+From 8d84cd9dc23f276e8038e4fd462a9deb9c64d5f2 Mon Sep 17 00:00:00 2001
+From: MiaAI-Lab <MiaAI-Lab@users.noreply.github.com>
+Date: Tue, 1 Dec 2026 15:21:48 +0200
+Subject: [PATCH] 0067: q8_tc and q8_top1 MT=2 (17..32 rows), EXL3 decode
+ empty-CTA cap and k2=8 ring
+
+---
+ zig/kernels/cuda/exl3_grouped_dec.cuh |  10 +-
+ zig/kernels/cuda/inkling2/ops.cu      | 226 ++++++++++++++++++--------
+ zig/src/cuda/exl3_experts.zig         |   2 +-
+ zig/src/families/inkling2/engine.zig  |   2 +-
+ zig/src/families/inkling2/forward.zig |  13 +-
+ zig/src/families/inkling2/ops.zig     |  44 ++---
+ 6 files changed, 197 insertions(+), 100 deletions(-)
+
+diff --git a/zig/kernels/cuda/exl3_grouped_dec.cuh b/zig/kernels/cuda/exl3_grouped_dec.cuh
+index 6d607ed..d1d7e08 100644
+--- a/zig/kernels/cuda/exl3_grouped_dec.cuh
++++ b/zig/kernels/cuda/exl3_grouped_dec.cuh
+@@ -11,7 +11,7 @@
+ namespace tf_exl3 {
+ 
+ constexpr int DEC_NT = 4, DEC_W = 4, DEC_STAGES = 3;   // 64 columns, 4 warps, k tiles in flight a warp (ring)
+-constexpr int DEC_RING_K2 = 6;                         // the width that takes the ring: 3 bits (96-byte tiles)
++constexpr int DEC_RING_K2 = 8;                         // widest width that takes the ring: 4 bits (128-byte tiles)
+ 
+ // warp_tiles' sums from a ring of DEC_STAGES k tiles a warp: NT tiles of a k row are one contiguous run of NT * TW
+ // words, copied as 16-byte pieces, so the lanes read whole sectors and the next tiles load while this one decodes.
+@@ -116,8 +116,11 @@ __device__ __forceinline__ void dec_body(const GroupedArgs a, int u, int nblock,
+         case 4:
+             warp_tiles_ring<CB, 4, NT>(T, NTILES, kt0, per_warp, nt0, x0, x1, r0, r1, lane, acc, sh + warp * RING);
+             break;
+-        case DEC_RING_K2:
+-            warp_tiles_ring<CB, DEC_RING_K2, NT>(T, NTILES, kt0, per_warp, nt0, x0, x1, r0, r1, lane, acc, sh + warp * RING);
++        case 6:
++            warp_tiles_ring<CB, 6, NT>(T, NTILES, kt0, per_warp, nt0, x0, x1, r0, r1, lane, acc, sh + warp * RING);
++            break;
++        case 8:
++            warp_tiles_ring<CB, 8, NT>(T, NTILES, kt0, per_warp, nt0, x0, x1, r0, r1, lane, acc, sh + warp * RING);
+             break;
+ #define TF_EXL3D_CASE(K2_)                                                                               \
+     case K2_:                                                                                            \
+@@ -127,7 +130,6 @@ __device__ __forceinline__ void dec_body(const GroupedArgs a, int u, int nblock,
+         TF_EXL3D_CASE(3)
+         TF_EXL3D_CASE(5)
+         TF_EXL3D_CASE(7)
+-        TF_EXL3D_CASE(8)
+         TF_EXL3D_CASE(9)
+         TF_EXL3D_CASE(10)
+         TF_EXL3D_CASE(11)
+diff --git a/zig/kernels/cuda/inkling2/ops.cu b/zig/kernels/cuda/inkling2/ops.cu
+index 4ccaf01..cae7463 100644
+--- a/zig/kernels/cuda/inkling2/ops.cu
++++ b/zig/kernels/cuda/inkling2/ops.cu
+@@ -1492,36 +1492,49 @@ __device__ __forceinline__ void q8_mma16816(float (&d)[4], uint32_t a0, uint32_t
+ #endif
+ }
+ 
+-template <bool OUT_BF16, bool CAP = false, bool TOP1 = false>
++template <int MT>
++union Q8TcSmem {
++    uint32_t wsh[8][8][36];
++    float red[8][MT * 16][16];
++};
++
++template <bool OUT_BF16, bool CAP = false, bool TOP1 = false, int MT = 1>
+ __device__ __forceinline__ void q8TcCore(const uint16_t* __restrict__ x, const int8_t* __restrict__ W,
+                                          const float* __restrict__ scale, void* __restrict__ out,
+-                                         int rows, int J, int C, int c0, float cap = 0.0f, int real = 0,
+-                                         uint32_t base = 0u, uint32_t* __restrict__ part_ids = nullptr,
+-                                         int n_blocks = 0) {
++                                         int rows, int J, int C, int c0, Q8TcSmem<MT>& sh,
++                                         float cap = 0.0f, int real = 0, uint32_t base = 0u,
++                                         uint32_t* __restrict__ part_ids = nullptr, int n_blocks = 0) {
+     constexpr int WK = 8, NT = 2;
+     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+     const int g = lane >> 2, t = lane & 3;
+     const int ng = C >> 7;
+-    const uint16_t* xr0 = (g < rows) ? x + static_cast<size_t>(g) * C : nullptr;
+-    const uint16_t* xr1 = (g + 8 < rows) ? x + static_cast<size_t>(g + 8) * C : nullptr;
+-
+-    __shared__ __align__(16) uint32_t wsh[WK][8][36];
+-    __shared__ float red[WK][16][NT * 8];
++    const uint16_t* xr0[MT];
++    const uint16_t* xr1[MT];
++#pragma unroll
++    for (int m = 0; m < MT; ++m) {
++        xr0[m] = (m * 16 + g < rows) ? x + static_cast<size_t>(m * 16 + g) * C : nullptr;
++        xr1[m] = (m * 16 + g + 8 < rows) ? x + static_cast<size_t>(m * 16 + g + 8) * C : nullptr;
++    }
+ 
+-    float acc[NT][4];
++    float acc[MT][NT][4];
++#pragma unroll
++    for (int m = 0; m < MT; ++m)
+ #pragma unroll
+-    for (int i = 0; i < NT; ++i) acc[i][0] = acc[i][1] = acc[i][2] = acc[i][3] = 0.0f;
++        for (int i = 0; i < NT; ++i) acc[m][i][0] = acc[m][i][1] = acc[m][i][2] = acc[m][i][3] = 0.0f;
+ 
+     for (int grp = warp; grp < ng; grp += WK) {
+         const int kb = grp * 128;
+-        uint32_t a[8][4];
++        uint32_t a[MT][8][4];
++#pragma unroll
++        for (int m = 0; m < MT; ++m) {
+ #pragma unroll
+-        for (int kt = 0; kt < 8; ++kt) {
+-            const int o0 = kb + kt * 16 + 2 * t;
+-            a[kt][0] = xr0 ? *reinterpret_cast<const uint32_t*>(xr0 + o0) : 0u;
+-            a[kt][1] = xr1 ? *reinterpret_cast<const uint32_t*>(xr1 + o0) : 0u;
+-            a[kt][2] = xr0 ? *reinterpret_cast<const uint32_t*>(xr0 + o0 + 8) : 0u;
+-            a[kt][3] = xr1 ? *reinterpret_cast<const uint32_t*>(xr1 + o0 + 8) : 0u;
++            for (int kt = 0; kt < 8; ++kt) {
++                const int o0 = kb + kt * 16 + 2 * t;
++                a[m][kt][0] = xr0[m] ? *reinterpret_cast<const uint32_t*>(xr0[m] + o0) : 0u;
++                a[m][kt][1] = xr1[m] ? *reinterpret_cast<const uint32_t*>(xr1[m] + o0) : 0u;
++                a[m][kt][2] = xr0[m] ? *reinterpret_cast<const uint32_t*>(xr0[m] + o0 + 8) : 0u;
++                a[m][kt][3] = xr1[m] ? *reinterpret_cast<const uint32_t*>(xr1[m] + o0 + 8) : 0u;
++            }
+         }
+ #pragma unroll
+         for (int i = 0; i < NT; ++i) {
+@@ -1531,70 +1544,88 @@ __device__ __forceinline__ void q8TcCore(const uint16_t* __restrict__ x, const i
+             const float s = ok ? __ldg(scale + static_cast<size_t>(col) * ng + grp) : 0.0f;
+             const uint4 u0 = ok ? __ldg(reinterpret_cast<const uint4*>(wp + t * 16)) : make_uint4(0u, 0u, 0u, 0u);
+             const uint4 u1 = ok ? __ldg(reinterpret_cast<const uint4*>(wp + 64 + t * 16)) : make_uint4(0u, 0u, 0u, 0u);
+-            uint4* dst = reinterpret_cast<uint4*>(wsh[warp][g]);
++            uint4* dst = reinterpret_cast<uint4*>(sh.wsh[warp][g]);
+             dst[t] = u0;
+             dst[4 + t] = u1;
+             __syncwarp();
+-            const uint16_t* row16 = reinterpret_cast<const uint16_t*>(wsh[warp][g]);
+-            float f[4] = {0.0f, 0.0f, 0.0f, 0.0f};
++            const uint16_t* row16 = reinterpret_cast<const uint16_t*>(sh.wsh[warp][g]);
++            float f[MT][4];
++#pragma unroll
++            for (int m = 0; m < MT; ++m) f[m][0] = f[m][1] = f[m][2] = f[m][3] = 0.0f;
+ #pragma unroll
+             for (int kt = 0; kt < 8; ++kt) {
+                 const uint32_t p0 = row16[kt * 8 + t];
+                 const uint32_t p1 = row16[kt * 8 + 4 + t];
+-                q8_mma16816(f, a[kt][0], a[kt][1], a[kt][2], a[kt][3], q8_i8x2_bf16x2(p0), q8_i8x2_bf16x2(p1));
++                const uint32_t b0 = q8_i8x2_bf16x2(p0);
++                const uint32_t b1 = q8_i8x2_bf16x2(p1);
++#pragma unroll
++                for (int m = 0; m < MT; ++m) {
++                    q8_mma16816(f[m], a[m][kt][0], a[m][kt][1], a[m][kt][2], a[m][kt][3], b0, b1);
++                }
+             }
+             const float s0 = __shfl_sync(0xffffffffu, s, (2 * t) << 2);
+             const float s1 = __shfl_sync(0xffffffffu, s, (2 * t + 1) << 2);
+-            acc[i][0] += f[0] * s0;
+-            acc[i][1] += f[1] * s1;
+-            acc[i][2] += f[2] * s0;
+-            acc[i][3] += f[3] * s1;
++#pragma unroll
++            for (int m = 0; m < MT; ++m) {
++                acc[m][i][0] += f[m][0] * s0;
++                acc[m][i][1] += f[m][1] * s1;
++                acc[m][i][2] += f[m][2] * s0;
++                acc[m][i][3] += f[m][3] * s1;
++            }
+         }
+     }
+ 
++    __syncthreads();
++#pragma unroll
++    for (int m = 0; m < MT; ++m) {
+ #pragma unroll
+-    for (int i = 0; i < NT; ++i) {
+-        red[warp][g][i * 8 + 2 * t]         = acc[i][0];
+-        red[warp][g][i * 8 + 2 * t + 1]     = acc[i][1];
+-        red[warp][g + 8][i * 8 + 2 * t]     = acc[i][2];
+-        red[warp][g + 8][i * 8 + 2 * t + 1] = acc[i][3];
++        for (int i = 0; i < NT; ++i) {
++            sh.red[warp][m * 16 + g][i * 8 + 2 * t]         = acc[m][i][0];
++            sh.red[warp][m * 16 + g][i * 8 + 2 * t + 1]     = acc[m][i][1];
++            sh.red[warp][m * 16 + g + 8][i * 8 + 2 * t]     = acc[m][i][2];
++            sh.red[warp][m * 16 + g + 8][i * 8 + 2 * t + 1] = acc[m][i][3];
++        }
+     }
+     __syncthreads();
+-    const int r = threadIdx.x >> 4, col_local = threadIdx.x & 15;
++    const int r_base = threadIdx.x >> 4, col_local = threadIdx.x & 15;
+     const int col = c0 + col_local;
+-    if constexpr (TOP1) {
+-        float v = -INFINITY;
+-        uint32_t id = 0xffffffffu;
+-        if (r < rows && col < real) {
+-            float sum = red[0][r][col_local];
+ #pragma unroll
+-            for (int w = 1; w < WK; ++w) sum += red[w][r][col_local];
+-            v = tanhf(sum / cap) * cap;
+-            id = base + static_cast<uint32_t>(col);
+-        }
++    for (int m = 0; m < MT; ++m) {
++        const int r = m * 16 + r_base;
++        if constexpr (TOP1) {
++            float v = -INFINITY;
++            uint32_t id = 0xffffffffu;
++            if (r < rows && col < real) {
++                float sum = sh.red[0][r][col_local];
++#pragma unroll
++                for (int w = 1; w < WK; ++w) sum += sh.red[w][r][col_local];
++                v = tanhf(sum / cap) * cap;
++                id = base + static_cast<uint32_t>(col);
++            }
+ #pragma unroll
+-        for (int m = 8; m >= 1; m >>= 1) {
+-            const float ov = __shfl_xor_sync(0xffffffffu, v, m);
+-            const uint32_t oid = __shfl_xor_sync(0xffffffffu, id, m);
+-            if (ov > v || (ov == v && oid < id)) {
+-                v = ov;
+-                id = oid;
++            for (int step = 8; step >= 1; step >>= 1) {
++                const float ov = __shfl_xor_sync(0xffffffffu, v, step);
++                const uint32_t oid = __shfl_xor_sync(0xffffffffu, id, step);
++                if (ov > v || (ov == v && oid < id)) {
++                    v = ov;
++                    id = oid;
++                }
+             }
++            if (r < rows && col_local == 0) {
++                static_cast<float*>(out)[static_cast<size_t>(r) * n_blocks + blockIdx.x] = v;
++                part_ids[static_cast<size_t>(r) * n_blocks + blockIdx.x] = id;
++            }
++        } else if (r < rows && col < J) {
++            float sum = sh.red[0][r][col_local];
++#pragma unroll
++            for (int w = 1; w < WK; ++w) sum += sh.red[w][r][col_local];
++            if constexpr (OUT_BF16)
++                static_cast<uint16_t*>(out)[static_cast<size_t>(r) * J + col] = tobf(sum);
++            else if constexpr (CAP)
++                static_cast<float*>(out)[static_cast<size_t>(r) * J + col] = tanhf(sum / cap) * cap;
++            else
++                static_cast<float*>(out)[static_cast<size_t>(r) * J + col] = sum;
+         }
+-        if (r < rows && col_local == 0) {
+-            static_cast<float*>(out)[static_cast<size_t>(r) * n_blocks + blockIdx.x] = v;
+-            part_ids[static_cast<size_t>(r) * n_blocks + blockIdx.x] = id;
+-        }
+-    } else if (r < rows && col < J) {
+-        float sum = red[0][r][col_local];
+-#pragma unroll
+-        for (int w = 1; w < WK; ++w) sum += red[w][r][col_local];
+-        if constexpr (OUT_BF16)
+-            static_cast<uint16_t*>(out)[static_cast<size_t>(r) * J + col] = tobf(sum);
+-        else if constexpr (CAP)
+-            static_cast<float*>(out)[static_cast<size_t>(r) * J + col] = tanhf(sum / cap) * cap;
+-        else
+-            static_cast<float*>(out)[static_cast<size_t>(r) * J + col] = sum;
+     }
+ }
+ }  // namespace
+@@ -1604,8 +1635,19 @@ extern "C" __global__ void __launch_bounds__(256) tf_ink2_q8_tc_bf16(const uint1
+                                                                      const float* __restrict__ scale,
+                                                                      void* __restrict__ out,
+                                                                      int rows, int J, int C) {
++    __shared__ __align__(16) Q8TcSmem<1> sh;
+     tf_pdl::enter();
+-    q8TcCore<true>(x, W, scale, out, rows, J, C, static_cast<int>(blockIdx.x) * 16);
++    q8TcCore<true, false, false, 1>(x, W, scale, out, rows, J, C, static_cast<int>(blockIdx.x) * 16, sh);
++}
++
++extern "C" __global__ void __launch_bounds__(256) tf_ink2_q8_tc_bf16_m2(const uint16_t* __restrict__ x,
++                                                                        const int8_t* __restrict__ W,
++                                                                        const float* __restrict__ scale,
++                                                                        void* __restrict__ out,
++                                                                        int rows, int J, int C) {
++    __shared__ __align__(16) Q8TcSmem<2> sh;
++    tf_pdl::enter();
++    q8TcCore<true, false, false, 2>(x, W, scale, out, rows, J, C, static_cast<int>(blockIdx.x) * 16, sh);
+ }
+ 
+ extern "C" __global__ void __launch_bounds__(256) tf_ink2_q8_tc_f32(const uint16_t* __restrict__ x,
+@@ -1613,8 +1655,19 @@ extern "C" __global__ void __launch_bounds__(256) tf_ink2_q8_tc_f32(const uint16
+                                                                     const float* __restrict__ scale,
+                                                                     void* __restrict__ out,
+                                                                     int rows, int J, int C) {
++    __shared__ __align__(16) Q8TcSmem<1> sh;
++    tf_pdl::enter();
++    q8TcCore<false, false, false, 1>(x, W, scale, out, rows, J, C, static_cast<int>(blockIdx.x) * 16, sh);
++}
++
++extern "C" __global__ void __launch_bounds__(256) tf_ink2_q8_tc_f32_m2(const uint16_t* __restrict__ x,
++                                                                       const int8_t* __restrict__ W,
++                                                                       const float* __restrict__ scale,
++                                                                       void* __restrict__ out,
++                                                                       int rows, int J, int C) {
++    __shared__ __align__(16) Q8TcSmem<2> sh;
+     tf_pdl::enter();
+-    q8TcCore<false, false>(x, W, scale, out, rows, J, C, static_cast<int>(blockIdx.x) * 16);
++    q8TcCore<false, false, false, 2>(x, W, scale, out, rows, J, C, static_cast<int>(blockIdx.x) * 16, sh);
+ }
+ 
+ extern "C" __global__ void __launch_bounds__(256) tf_ink2_q8_tc_f32_cap(const uint16_t* __restrict__ x,
+@@ -1622,17 +1675,39 @@ extern "C" __global__ void __launch_bounds__(256) tf_ink2_q8_tc_f32_cap(const ui
+                                                                         const float* __restrict__ scale,
+                                                                         void* __restrict__ out,
+                                                                         int rows, int J, int C, float cap) {
++    __shared__ __align__(16) Q8TcSmem<1> sh;
++    tf_pdl::enter();
++    q8TcCore<false, true, false, 1>(x, W, scale, out, rows, J, C, static_cast<int>(blockIdx.x) * 16, sh, cap);
++}
++
++extern "C" __global__ void __launch_bounds__(256) tf_ink2_q8_tc_f32_cap_m2(const uint16_t* __restrict__ x,
++                                                                           const int8_t* __restrict__ W,
++                                                                           const float* __restrict__ scale,
++                                                                           void* __restrict__ out,
++                                                                           int rows, int J, int C, float cap) {
++    __shared__ __align__(16) Q8TcSmem<2> sh;
+     tf_pdl::enter();
+-    q8TcCore<false, true>(x, W, scale, out, rows, J, C, static_cast<int>(blockIdx.x) * 16, cap);
++    q8TcCore<false, true, false, 2>(x, W, scale, out, rows, J, C, static_cast<int>(blockIdx.x) * 16, sh, cap);
+ }
+ 
+ extern "C" __global__ void __launch_bounds__(256) tf_ink2_q8_tc_top1_cap(
+     const uint16_t* __restrict__ x, const int8_t* __restrict__ W, const float* __restrict__ scale,
+     float* __restrict__ part_vals, uint32_t* __restrict__ part_ids, int rows, int J, int C, int real, uint32_t base,
+     float cap) {
++    __shared__ __align__(16) Q8TcSmem<1> sh;
+     tf_pdl::enter();
+-    q8TcCore<false, true, true>(x, W, scale, part_vals, rows, J, C, static_cast<int>(blockIdx.x) * 16, cap, real, base,
+-                                part_ids, static_cast<int>(gridDim.x));
++    q8TcCore<false, true, true, 1>(x, W, scale, part_vals, rows, J, C, static_cast<int>(blockIdx.x) * 16, sh, cap, real,
++                                   base, part_ids, static_cast<int>(gridDim.x));
++}
++
++extern "C" __global__ void __launch_bounds__(256) tf_ink2_q8_tc_top1_cap_m2(
++    const uint16_t* __restrict__ x, const int8_t* __restrict__ W, const float* __restrict__ scale,
++    float* __restrict__ part_vals, uint32_t* __restrict__ part_ids, int rows, int J, int C, int real, uint32_t base,
++    float cap) {
++    __shared__ __align__(16) Q8TcSmem<2> sh;
++    tf_pdl::enter();
++    q8TcCore<false, true, true, 2>(x, W, scale, part_vals, rows, J, C, static_cast<int>(blockIdx.x) * 16, sh, cap, real,
++                                   base, part_ids, static_cast<int>(gridDim.x));
+ }
+ 
+ extern "C" __global__ void __launch_bounds__(1024) tf_ink2_top1_parts(
+@@ -1689,6 +1764,21 @@ extern "C" __global__ void __launch_bounds__(1024) tf_ink2_top1_parts(
+ }
+ 
+ extern "C" __global__ void __launch_bounds__(256) tf_ink2_q8_tc_set(const Q8Set a) {
++    __shared__ __align__(16) Q8TcSmem<1> sh;
++    tf_pdl::enter();
++    const int b = static_cast<int>(blockIdx.x);
++    int m = 0;
++#pragma unroll
++    for (int i = 1; i < kQ8Set; ++i) if (i < a.n && b >= a.start[i]) m = i;
++    const int c0 = (b - a.start[m]) * 16;
++    if (a.out_bf16[m])
++        q8TcCore<true, false, false, 1>(a.x[m], a.W[m], a.scale[m], a.out[m], a.rows, a.J[m], a.C, c0, sh);
++    else
++        q8TcCore<false, false, false, 1>(a.x[m], a.W[m], a.scale[m], a.out[m], a.rows, a.J[m], a.C, c0, sh);
++}
++
++extern "C" __global__ void __launch_bounds__(256) tf_ink2_q8_tc_set_m2(const Q8Set a) {
++    __shared__ __align__(16) Q8TcSmem<2> sh;
+     tf_pdl::enter();
+     const int b = static_cast<int>(blockIdx.x);
+     int m = 0;
+@@ -1696,9 +1786,9 @@ extern "C" __global__ void __launch_bounds__(256) tf_ink2_q8_tc_set(const Q8Set
+     for (int i = 1; i < kQ8Set; ++i) if (i < a.n && b >= a.start[i]) m = i;
+     const int c0 = (b - a.start[m]) * 16;
+     if (a.out_bf16[m])
+-        q8TcCore<true>(a.x[m], a.W[m], a.scale[m], a.out[m], a.rows, a.J[m], a.C, c0);
++        q8TcCore<true, false, false, 2>(a.x[m], a.W[m], a.scale[m], a.out[m], a.rows, a.J[m], a.C, c0, sh);
+     else
+-        q8TcCore<false>(a.x[m], a.W[m], a.scale[m], a.out[m], a.rows, a.J[m], a.C, c0);
++        q8TcCore<false, false, false, 2>(a.x[m], a.W[m], a.scale[m], a.out[m], a.rows, a.J[m], a.C, c0, sh);
+ }
+ 
+ // Router picks per row from raw pre-sigmoid fp32 logits (after cuBLASLt BF16->F32 router GEMM): applies sigmoid
+diff --git a/zig/src/cuda/exl3_experts.zig b/zig/src/cuda/exl3_experts.zig
+index 835e9ef..a9c1f55 100644
+--- a/zig/src/cuda/exl3_experts.zig
++++ b/zig/src/cuda/exl3_experts.zig
+@@ -232,7 +232,7 @@ pub const Experts = struct {
+         const wide = tile == 32; // 32-pair items take the wide kernel, built for mul1
+         if (items and (it.?.plan.members == 0 or it.?.plan.items == 0 or it.?.plan.counts == 0)) return error.TileNotBuilt;
+         if ((tile != 16 and !wide) or (wide and l.codebook != .mul1)) return error.TileNotBuilt;
+-        const nx: usize = if (items) grouped.maxItems(p, l.experts + 1, tile) else maxu; // grid x and nexp_max
++        const nx: usize = if (items) @min(grouped.maxItems(p, l.experts + 1, tile), @min(p, l.experts + 1) + p / tile) else maxu; // grid x and nexp_max
+         const mtu: usize = if (items) 1 else mt; // member tiles a program (one item, or ceil(rows/16))
+         const uids = if (items) it.?.plan.items else sc.ids;
+         const ucount = if (items) it.?.plan.counts else sc.count;
+diff --git a/zig/src/families/inkling2/engine.zig b/zig/src/families/inkling2/engine.zig
+index 8d01ab0..561f0f1 100644
+--- a/zig/src/families/inkling2/engine.zig
++++ b/zig/src/families/inkling2/engine.zig
+@@ -471,7 +471,7 @@ pub const Engine = struct {
+             for (parts) |p| if (e.seqs[p.slot].sampling != null) break :blk false;
+             break :blk true;
+         };
+-        const fused_top1 = all_greedy and e.m.ops.q8_tc and e.m.ops.q8_top1 and rows <= ops.fp8_rows_max and e.w.head == .q8;
++        const fused_top1 = all_greedy and e.m.ops.q8_tc and e.m.ops.q8_top1 and rows <= ops.q8_tc_rows_max and e.w.head == .q8;
+         var f = e.forward(&e.bd, e.shape_d);
+         f.decode = true;
+         f.greedy_head = fused_top1;
+diff --git a/zig/src/families/inkling2/forward.zig b/zig/src/families/inkling2/forward.zig
+index 9683e55..b6189d9 100644
+--- a/zig/src/families/inkling2/forward.zig
++++ b/zig/src/families/inkling2/forward.zig
+@@ -1113,11 +1113,12 @@ pub const Forward = struct {
+                 if (dt == .f16) return error.Inkling2Fp8Rows;
+                 // prompt rows on cuBLASLt (the main stream): the layer's bf16 expansion, made a layer ahead
+                 if (ex != 0 and rows >= 16 and !f.decode) if (f.m.bf16_gemm) |*g| return g.run(s, .{ .ptr = ex, .n = q.n, .k = q.k }, x, rows, y, dt == .f32);
+-                // decode rows and short calls: 8-bit rows in launches of at most 16 (a row's bits at any count)
++                // decode rows and short calls: 8-bit rows in launches of at most 32 (q8_tc) or 16 (scalar)
+                 const ob: usize = if (dt == .bf16) 2 else 4;
++                const chunk_max: usize = if (f.m.ops.q8_tc) ops.q8_tc_rows_max else ops.fp8_rows_max;
+                 var r0: usize = 0;
+-                while (r0 < rows) : (r0 += ops.fp8_rows_max) {
+-                    const m = @min(ops.fp8_rows_max, rows - r0);
++                while (r0 < rows) : (r0 += chunk_max) {
++                    const m = @min(chunk_max, rows - r0);
+                     try ops.q8dot(&f.m.ops, s, x + r0 * q.k * 2, q, y + r0 * q.n * ob, m, dt == .bf16, false);
+                 }
+             },
+@@ -1254,7 +1255,7 @@ pub const Forward = struct {
+             // prompt rows run the narrow projections on the main stream: one GEMM scratch, and they fill the GPU alone
+             const ss = if (!f.decode and ((f.m.prompt != null and n >= prompt_dense.min_rows) or (f.m.bf16_gemm != null and n >= 16))) s else sd.stream;
+             // TF_INKLING2_Q8_TC / TF_INKLING2_Q8_MERGE: decode rows' five 8-bit projections in one grid on main stream
+-            const merged_tc = f.decode and n >= 1 and n <= ops.fp8_rows_max and k.q8_tc and a.fp8 == null and
++            const merged_tc = f.decode and n >= 1 and n <= ops.q8_tc_rows_max and k.q8_tc and a.fp8 == null and
+                 a.q == .q8 and a.gate == .q8 and a.r == .q8 and a.k == .q8 and a.v == .q8;
+             const merged = merged_tc or (f.decode and n == 1 and k.q8_merge and a.fp8 == null and a.q == .q8 and a.gate == .q8 and
+                 a.r == .q8 and a.k == .q8 and a.v == .q8);
+@@ -1435,10 +1436,10 @@ pub const Forward = struct {
+         // the kept rows' logits from row 0 (a prompt chunk's last row at row 0: its buffer holds one row)
+         if ((n - hr) * nv * 4 > b.logits.len) return error.Inkling2Logits;
+         const n_head = n - hr;
+-        if (f.greedy_head and k.q8_tc and k.q8_top1 and n_head <= ops.fp8_rows_max and f.w.head == .q8) {
++        if (f.greedy_head and k.q8_tc and k.q8_top1 and n_head <= ops.q8_tc_rows_max and f.w.head == .q8) {
+             const real = @min(nv, @as(usize, c.real_vocab) -| f.w.share.vocab.lo);
+             try ops.q8dotTop1Cap(k, s, b.normed + hr * h * 2, f.w.head.q8, b.logits.ptr, n_head, real, f.w.share.vocab.lo, c.logit_softcap);
+-        } else if (k.q8_tc and n_head <= ops.fp8_rows_max and f.w.head == .q8) {
++        } else if (k.q8_tc and n_head <= ops.q8_tc_rows_max and f.w.head == .q8) {
+             try ops.q8dotCap(k, s, b.normed + hr * h * 2, f.w.head.q8, b.logits.ptr, n_head, c.logit_softcap);
+         } else {
+             try f.dense(f.w.head, b.normed + hr * h * 2, n_head, b.logits.ptr, .f32);
+diff --git a/zig/src/families/inkling2/ops.zig b/zig/src/families/inkling2/ops.zig
+index b07b22b..d7dfae3 100644
+--- a/zig/src/families/inkling2/ops.zig
++++ b/zig/src/families/inkling2/ops.zig
+@@ -96,11 +96,11 @@ pub const Kernels = struct {
+     q8dot_set: cuda.Function, // tf_ink2_q8dot_set: several 1-row q8dot calls in one grid
+     q8_tc: bool, // TF_INKLING2_Q8_TC (default on, sm_80+): single-pass Tensor Core int8 GEMM for 1..16 rows
+     q8_top1: bool, // TF_INKLING2_Q8_TOP1 (default on): fuse greedy post-softcap tile top-1 into lm_head epilogue
+-    q8_tc_bf16: cuda.Function,
+-    q8_tc_f32: cuda.Function,
+-    q8_tc_f32_cap: cuda.Function,
+-    q8_tc_top1_cap: cuda.Function,
+-    q8_tc_set: cuda.Function,
++    q8_tc_bf16: [2]cuda.Function,
++    q8_tc_f32: [2]cuda.Function,
++    q8_tc_f32_cap: [2]cuda.Function,
++    q8_tc_top1_cap: [2]cuda.Function,
++    q8_tc_set: [2]cuda.Function,
+     top1_parts: cuda.Function,
+     q8_fixed: ?[12]cuda.Function = null, // TF_INKLING2_Q8_FIXED: r8_c2 at 5..8 rows, r16_c2 at 9..16, rows fixed
+     q8_dense_x: ?cuda.Function = null, // TF_INKLING2_Q8_DENSE_X: r4_c2 with full block rows on the fixed-count body
+@@ -175,11 +175,11 @@ pub const Kernels = struct {
+             .q8dot_set = try mod.function("tf_ink2_q8dot_set"),
+             .q8_tc = try @import("sys").environment.read(bool, "TF_INKLING2_Q8_TC", true) and try d.currentCapability() >= 80,
+             .q8_top1 = try @import("sys").environment.read(bool, "TF_INKLING2_Q8_TOP1", true),
+-            .q8_tc_bf16 = try mod.function("tf_ink2_q8_tc_bf16"),
+-            .q8_tc_f32 = try mod.function("tf_ink2_q8_tc_f32"),
+-            .q8_tc_f32_cap = try mod.function("tf_ink2_q8_tc_f32_cap"),
+-            .q8_tc_top1_cap = try mod.function("tf_ink2_q8_tc_top1_cap"),
+-            .q8_tc_set = try mod.function("tf_ink2_q8_tc_set"),
++            .q8_tc_bf16 = .{ try mod.function("tf_ink2_q8_tc_bf16"), try mod.function("tf_ink2_q8_tc_bf16_m2") },
++            .q8_tc_f32 = .{ try mod.function("tf_ink2_q8_tc_f32"), try mod.function("tf_ink2_q8_tc_f32_m2") },
++            .q8_tc_f32_cap = .{ try mod.function("tf_ink2_q8_tc_f32_cap"), try mod.function("tf_ink2_q8_tc_f32_cap_m2") },
++            .q8_tc_top1_cap = .{ try mod.function("tf_ink2_q8_tc_top1_cap"), try mod.function("tf_ink2_q8_tc_top1_cap_m2") },
++            .q8_tc_set = .{ try mod.function("tf_ink2_q8_tc_set"), try mod.function("tf_ink2_q8_tc_set_m2") },
+             .top1_parts = try mod.function("tf_ink2_top1_parts"),
+             .q8_merge = try @import("sys").environment.read(bool, "TF_INKLING2_Q8_MERGE", true),
+             .route = try mod.function("tf_ink2_route"),
+@@ -302,6 +302,8 @@ pub const Fp8Linear = struct { codes: u64, scale: u64, n: u32, k: u32 };
+ 
+ /// Most rows rowdot8 takes a launch.
+ pub const fp8_rows_max = 16;
++/// Most rows q8_tc (MT=1 for 1..16, MT=2 for 17..32) takes a launch.
++pub const q8_tc_rows_max = 32;
+ 
+ /// out[row, j] = scale[j] * (x[row] . codes[j]) for 1..16 rows, bf16 or fp32 out, sigmoid when `sigmoid`; k % 128 == 0.
+ pub fn rowdot8(k: *const Kernels, s: cuda.Stream, x: u64, w: Fp8Linear, out: u64, rows: usize, out_bf16: bool, sigmoid: bool) !void {
+@@ -372,9 +374,9 @@ pub fn q8dotSet(k: *const Kernels, s: cuda.Stream, calls: []const Q8Call) !void
+     try goDep(k, k.q8dot_set, s, .{ .x = blocks, .y = 1 }, 256, &a);
+ }
+ 
+-/// 1..16 rows of up to 5 Q8 projections over the same C in one Tensor Core grid (TF_INKLING2_Q8_TC).
++/// 1..32 rows of up to 5 Q8 projections over the same C in one Tensor Core grid (TF_INKLING2_Q8_TC).
+ pub fn q8TcSet(k: *const Kernels, s: cuda.Stream, rows: usize, calls: []const Q8Call) !void {
+-    if (rows == 0 or rows > fp8_rows_max or calls.len == 0 or calls.len > 5) return error.Inkling2Fp8Rows;
++    if (rows == 0 or rows > q8_tc_rows_max or calls.len == 0 or calls.len > 5) return error.Inkling2Fp8Rows;
+     var m: Q8Set = .{ .n = @intCast(calls.len), .rows = @intCast(rows), .c = @intCast(calls[0].w.k) };
+     var blocks: u32 = 0;
+     for (calls, 0..) |c, i| {
+@@ -391,17 +393,17 @@ pub fn q8TcSet(k: *const Kernels, s: cuda.Stream, rows: usize, calls: []const Q8
+     m.start[calls.len] = @intCast(blocks);
+     var a: cuda.Args = .{};
+     a.add(m);
+-    try goDep(k, k.q8_tc_set, s, .{ .x = blocks, .y = 1 }, 256, &a);
++    try goDep(k, k.q8_tc_set[@intFromBool(rows > 16)], s, .{ .x = blocks, .y = 1 }, 256, &a);
+ }
+ 
+-/// Fused Q8 Tensor Core FP32 GEMM + logit softcap (tanh(x / cap) * cap) for 1..16 rows (eliminates tf_ink2_softcap).
++/// Fused Q8 Tensor Core FP32 GEMM + logit softcap (tanh(x / cap) * cap) for 1..32 rows (eliminates tf_ink2_softcap).
+ pub fn q8dotCap(k: *const Kernels, s: cuda.Stream, x: u64, w: Q8Linear, out: u64, rows: usize, cap: f32) !void {
+-    if (rows == 0 or rows > fp8_rows_max or w.k % q8_group != 0) return error.Inkling2Fp8Rows;
++    if (rows == 0 or rows > q8_tc_rows_max or w.k % q8_group != 0) return error.Inkling2Fp8Rows;
+     var a: cuda.Args = .{};
+     for ([_]u64{ x, w.codes, w.scale, out }) |v| a.add(v);
+     for ([_]i32{ int(rows), int(w.n), int(w.k) }) |v| a.add(v);
+     a.add(cap);
+-    try goDep(k, k.q8_tc_f32_cap, s, .{ .x = @intCast((w.n + 15) / 16), .y = 1 }, 256, &a);
++    try goDep(k, k.q8_tc_f32_cap[@intFromBool(rows > 16)], s, .{ .x = @intCast((w.n + 15) / 16), .y = 1 }, 256, &a);
+ }
+ 
+ pub fn top1PartsCount(n: usize) usize {
+@@ -414,14 +416,14 @@ pub fn top1PartIdsOff(rows: usize, n: usize) usize {
+ 
+ /// Fused Q8 TC lm_head + softcap + per-16-column-CTA greedy top-1 (writes partial vals/ids into `buf`).
+ pub fn q8dotTop1Cap(k: *const Kernels, s: cuda.Stream, x: u64, w: Q8Linear, buf: u64, rows: usize, real: usize, base: usize, cap: f32) !void {
+-    if (rows == 0 or rows > fp8_rows_max or w.k % q8_group != 0) return error.Inkling2Fp8Rows;
++    if (rows == 0 or rows > q8_tc_rows_max or w.k % q8_group != 0) return error.Inkling2Fp8Rows;
+     const part_ids = buf + top1PartIdsOff(rows, w.n);
+     var a: cuda.Args = .{};
+     for ([_]u64{ x, w.codes, w.scale, buf, part_ids }) |v| a.add(v);
+     for ([_]i32{ int(rows), int(w.n), int(w.k), int(real) }) |v| a.add(v);
+     a.add(@as(u32, @intCast(base)));
+     a.add(cap);
+-    try goDep(k, k.q8_tc_top1_cap, s, .{ .x = @intCast(top1PartsCount(w.n)), .y = 1 }, 256, &a);
++    try goDep(k, k.q8_tc_top1_cap[@intFromBool(rows > 16)], s, .{ .x = @intCast(top1PartsCount(w.n)), .y = 1 }, 256, &a);
+ }
+ 
+ /// Reduce per-CTA greedy top-1 partials (written by q8dotTop1Cap into `buf`) to final (val, id) per row.
+@@ -438,12 +440,14 @@ pub fn top1Parts(k: *const Kernels, s: cuda.Stream, buf: u64, rows: usize, n: us
+ }
+ 
+ pub fn q8dot(k: *const Kernels, s: cuda.Stream, x: u64, w: Q8Linear, out: u64, rows: usize, out_bf16: bool, sigmoid: bool) !void {
+-    if (rows == 0 or rows > fp8_rows_max or w.k % q8_group != 0) return error.Inkling2Fp8Rows;
++    const max_r: usize = if (k.q8_tc and !sigmoid) q8_tc_rows_max else fp8_rows_max;
++    if (rows == 0 or rows > max_r or w.k % q8_group != 0) return error.Inkling2Fp8Rows;
+     if (k.q8_tc and !sigmoid) {
+         var a: cuda.Args = .{};
+         for ([_]u64{ x, w.codes, w.scale, out }) |v| a.add(v);
+         for ([_]i32{ int(rows), int(w.n), int(w.k) }) |v| a.add(v);
+-        return goDep(k, if (out_bf16) k.q8_tc_bf16 else k.q8_tc_f32, s, .{ .x = @intCast((w.n + 15) / 16), .y = 1 }, 256, &a);
++        const f = if (out_bf16) k.q8_tc_bf16[@intFromBool(rows > 16)] else k.q8_tc_f32[@intFromBool(rows > 16)];
++        return goDep(k, f, s, .{ .x = @intCast((w.n + 15) / 16), .y = 1 }, 256, &a);
+     }
+     const i = q8Launch(w, rows);
+     const r: usize = q8_launches[i][0];
+-- 
+2.43.0
+

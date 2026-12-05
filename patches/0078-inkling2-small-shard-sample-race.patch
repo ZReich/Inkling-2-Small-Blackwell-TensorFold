@@ -1,0 +1,272 @@
+From 95244c3b80b4dfeb38100bec61f5bc537f2c2d51 Mon Sep 17 00:00:00 2001
+From: MiaAI-Lab <MiaAI-Lab@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 02:31:21 +0200
+Subject: [PATCH] 0078: TP-sharded unfiltered sampled winner reduction
+ (TF_INKLING2_SHARD_SAMPLE, 16 B/row vs 201 KB/row, 4.1x-6.1x kernel)
+
+---
+ zig/kernels/cuda/sample.cu            | 69 ++++++++++++++++++++++++
+ zig/src/families/inkling2/engine.zig  | 19 +++++--
+ zig/src/families/inkling2/sampler.zig | 78 ++++++++++++++++++++++++++-
+ zig/src/platform/environment.zig      |  1 +
+ 4 files changed, 163 insertions(+), 4 deletions(-)
+
+diff --git a/zig/kernels/cuda/sample.cu b/zig/kernels/cuda/sample.cu
+index 824ea76..c48cc3b 100644
+--- a/zig/kernels/cuda/sample.cu
++++ b/zig/kernels/cuda/sample.cu
+@@ -592,3 +592,72 @@ extern "C" __global__ void __launch_bounds__(256) tf_grammar_mask(__nv_bfloat16*
+ }
+ #include "sample_penalties.cuh"
+ #include "sample_slices.cuh"
++
++// TF_INKLING2_SHARD_SAMPLE (Wave 5 D3): TP-sharded unfiltered keyed Gumbel-max race directly over fp32 logits
++// (rounded to bf16 identically to tf_ink2_tobf), writing 16-byte ShardWinner{score, key, global_id, 0} per row.
++// Reduces RoCE gather payload from 201 KB/row to 16 B/row (6.43 MB -> 512 B at 32 rows), bit-exact vs tf_draw_rows.
++struct ShardWinner {
++    float score;
++    unsigned key;
++    unsigned id;
++    unsigned pad;
++};
++
++extern "C" __global__ void __launch_bounds__(1024) tf_draw_shard_race(
++    const float* __restrict__ L, unsigned stride, unsigned n_real, unsigned col_lo,
++    const tf_sample::Rule* __restrict__ rules, const int* __restrict__ metas, int own_rule,
++    ShardWinner* __restrict__ out) {
++    using namespace tf_sample;
++    __shared__ float fsh[NSG];
++    __shared__ unsigned ush[NSG], ush2[NSG];
++    const unsigned t = threadIdx.x, lane = t & 31u, sg = t >> 5;
++    const unsigned row = blockIdx.x;
++    const Rule rl = rules[own_rule ? row : 0u];
++    const unsigned position = static_cast<unsigned>(metas[own_rule ? row : 0u] + static_cast<int>(own_rule ? 0u : row) + 1);
++    const float* L_row = L + static_cast<size_t>(row) * stride;
++
++    float lm = -INFINITY;
++    for (unsigned i = t; i < n_real; i += TG) {
++        const float v = __bfloat162float(__float2bfloat16_rn(L_row[i])) * rl.inv_t;
++        lm = fmaxf(lm, v);
++    }
++    lm = warp_max(lm);
++    if (lane == 0) fsh[sg] = lm;
++    __syncthreads();
++    float m = -INFINITY;
++    for (unsigned g = 0; g < NSG; ++g) m = fmaxf(m, fsh[g]);
++    __syncthreads();
++
++    const float lo = m - NEVER;
++    float bs = -INFINITY;
++    unsigned bk = 0u, bi = 0xFFFFFFFFu;
++    for (unsigned i = t; i < n_real; i += TG) {
++        const float v = __bfloat162float(__float2bfloat16_rn(L_row[i])) * rl.inv_t;
++        if (!(v >= lo)) continue;
++        const unsigned k = key(v);
++        const unsigned gid = col_lo + i;
++        const float score = v - logf(-logf(race_uniform(rl.seed, position, gid)));
++        if (beats(score, k, gid, bs, bk, bi)) {
++            bs = score;
++            bk = k;
++            bi = gid;
++        }
++    }
++#pragma unroll
++    for (int off = 16; off > 0; off >>= 1) {
++        const float os = __shfl_xor_sync(FULL, bs, off);
++        const unsigned ok = __shfl_xor_sync(FULL, bk, off), oi = __shfl_xor_sync(FULL, bi, off);
++        if (beats(os, ok, oi, bs, bk, bi)) { bs = os; bk = ok; bi = oi; }
++    }
++    __syncthreads();
++    if (lane == 0) { fsh[sg] = bs; ush[sg] = bk; ush2[sg] = bi; }
++    __syncthreads();
++    if (t == 0) {
++        for (unsigned g = 0; g < NSG; ++g) {
++            if (beats(fsh[g], ush[g], ush2[g], bs, bk, bi)) {
++                bs = fsh[g]; bk = ush[g]; bi = ush2[g];
++            }
++        }
++        out[row] = ShardWinner{bs, bk, bi, 0u};
++    }
++}
+diff --git a/zig/src/families/inkling2/engine.zig b/zig/src/families/inkling2/engine.zig
+index d027019..6dca6b5 100644
+--- a/zig/src/families/inkling2/engine.zig
++++ b/zig/src/families/inkling2/engine.zig
+@@ -531,14 +531,15 @@ pub const Engine = struct {
+         const sh = e.w.share;
+         const n = sh.vocab.len();
+         const real = @min(n, @as(usize, e.c.real_vocab) -| sh.vocab.lo);
+-        try ops.tobf(&e.m.ops, e.stream, b.logits.ptr, rows, n, real, e.smp.full.ptr, e.smp.vocab, sh.vocab.lo, n);
+         var rules: [shared_rows]sampler.Rule = undefined;
+         var metas: [shared_rows]i32 = undefined;
+         var out_all: [shared_rows]u32 = undefined;
++        var all_unfiltered = e.smp.shard_sample;
+         var row: usize = 0;
+         for (parts) |p| {
+             const sm = e.seqs[p.slot].sampling.?;
+             const r_rule = sampler.rule(sm);
++            if (!sampler.isUnfiltered(r_rule)) all_unfiltered = false;
+             const first: u64 = st.pos[p.slot] - p.ids.len + 1;
+             for (0..p.ids.len) |k| {
+                 rules[row + k] = r_rule;
+@@ -546,7 +547,12 @@ pub const Engine = struct {
+             }
+             row += p.ids.len;
+         }
+-        try e.smp.drawBatch(e.stream, e.exchange, e.spans, sh.rank, rows, rules[0..rows], metas[0..rows], out_all[0..rows]);
++        if (all_unfiltered) {
++            try e.smp.drawShardRace(e.stream, e.exchange, sh.world, sh.rank, b.logits.ptr, n, real, sh.vocab.lo, rows, rules[0..rows], metas[0..rows], true, out_all[0..rows]);
++        } else {
++            try ops.tobf(&e.m.ops, e.stream, b.logits.ptr, rows, n, real, e.smp.full.ptr, e.smp.vocab, sh.vocab.lo, n);
++            try e.smp.drawBatch(e.stream, e.exchange, e.spans, sh.rank, rows, rules[0..rows], metas[0..rows], out_all[0..rows]);
++        }
+         try e.gathered();
+         row = 0;
+         for (parts) |p| {
+@@ -600,8 +606,15 @@ pub const Engine = struct {
+         const real = @min(n, @as(usize, e.c.real_vocab) -| sh.vocab.lo);
+         const logits = b.logits.ptr + row0 * n * 4;
+         if (sm) |s| {
++            const r_rule = sampler.rule(s);
++            if (e.smp.shard_sample and sampler.isUnfiltered(r_rule)) {
++                const rr = [1]sampler.Rule{r_rule};
++                const mm = [1]i32{@intCast(first - 1)};
++                try e.smp.drawShardRace(e.stream, e.exchange, sh.world, sh.rank, logits, n, real, sh.vocab.lo, rows, &rr, &mm, false, out);
++                return e.gathered();
++            }
+             try ops.tobf(&e.m.ops, e.stream, logits, rows, n, real, e.smp.full.ptr, e.smp.vocab, sh.vocab.lo, n);
+-            try e.smp.draw(e.stream, e.exchange, e.spans, sh.rank, rows, first, sampler.rule(s), out);
++            try e.smp.draw(e.stream, e.exchange, e.spans, sh.rank, rows, first, r_rule, out);
+             return e.gathered();
+         }
+         const stride = pickStride(rows);
+diff --git a/zig/src/families/inkling2/sampler.zig b/zig/src/families/inkling2/sampler.zig
+index 76d6c25..17b8bd9 100644
+--- a/zig/src/families/inkling2/sampler.zig
++++ b/zig/src/families/inkling2/sampler.zig
+@@ -19,11 +19,28 @@ pub fn rule(s: Sampling) Rule {
+     return cuda.sample.rule(s);
+ }
+ 
++pub fn isUnfiltered(r: Rule) bool {
++    return r.top_k == 0 and (r.top_p <= 0.0 or r.top_p >= 1.0) and r.min_log <= -1.0e20;
++}
++
++const ShardWinner = extern struct {
++    score: f32,
++    key: u32,
++    id: u32,
++    pad: u32,
++};
++
++fn winnerBeats(a: ShardWinner, b: ShardWinner) bool {
++    return a.score > b.score or (a.score == b.score and (a.key > b.key or (a.key == b.key and a.id < b.id)));
++}
++
+ pub const Sampler = struct {
+     d: *const cuda.Driver,
+     module: cuda.Module,
+     tf_draw: cuda.Function,
+     tf_draw_rows: cuda.Function,
++    tf_draw_shard_race: cuda.Function,
++    shard_sample: bool = true,
+     vocab: usize, // a whole row's columns: every rank's padded span
+     rows: usize,
+     full: cuda.DeviceBuffer, // bf16 [rows][vocab]: every rank's columns in place
+@@ -38,6 +55,8 @@ pub const Sampler = struct {
+         errdefer m.unload();
+         const f = try m.function("tf_draw");
+         const f_rows = try m.function("tf_draw_rows");
++        const f_shard = try m.function("tf_draw_shard_race");
++        const shard_sample = try @import("sys").environment.read(bool, "TF_INKLING2_SHARD_SAMPLE", true);
+         var full = try cuda.DeviceBuffer.alloc(d, rows * vocab * 2);
+         errdefer full.free();
+         var pack = try cuda.DeviceBuffer.alloc(d, rows * vocab * 2);
+@@ -49,7 +68,7 @@ pub const Sampler = struct {
+         var tok = try cuda.DeviceBuffer.alloc(d, rows * 4);
+         errdefer tok.free();
+         const prob = try cuda.DeviceBuffer.alloc(d, rows * 4);
+-        return .{ .d = d, .module = m, .tf_draw = f, .tf_draw_rows = f_rows, .vocab = vocab, .rows = rows, .full = full, .pack = pack, .rule = r, .meta = meta, .tok = tok, .prob = prob };
++        return .{ .d = d, .module = m, .tf_draw = f, .tf_draw_rows = f_rows, .tf_draw_shard_race = f_shard, .shard_sample = shard_sample, .vocab = vocab, .rows = rows, .full = full, .pack = pack, .rule = r, .meta = meta, .tok = tok, .prob = prob };
+     }
+ 
+     pub fn deinit(s: *Sampler) void {
+@@ -108,6 +127,63 @@ pub const Sampler = struct {
+         try s.tok.download(0, std.mem.sliceAsBytes(out[0..rows]));
+     }
+ 
++    /// TP-sharded unfiltered keyed Gumbel-max race directly on this rank's fp32 logits: gathers 16 B/row winners
++    /// instead of 201 KB/row bf16 logits (bit-exact vs tf_draw / tf_draw_rows for unfiltered rules).
++    pub fn drawShardRace(
++        s: *Sampler,
++        stream: cuda.Stream,
++        exchange: Exchange,
++        world: usize,
++        rank: usize,
++        logits: u64,
++        stride: usize,
++        n_real: usize,
++        col_lo: usize,
++        rows: usize,
++        rules: []const Rule,
++        metas: []const i32,
++        own_rule: bool,
++        out: []u32,
++    ) !void {
++        std.debug.assert(rows <= s.rows and out.len >= rows and world >= 1 and world <= 16);
++        const slab = rows * @sizeOf(ShardWinner); // 16-byte aligned
++        std.debug.assert(world * slab <= s.pack.len);
++        const mine = s.pack.ptr + rank * slab;
++        if (own_rule) {
++            try s.rule.uploadAsync(0, std.mem.sliceAsBytes(rules[0..rows]), stream.handle);
++            try s.meta.uploadAsync(0, std.mem.sliceAsBytes(metas[0..rows]), stream.handle);
++        } else {
++            try s.rule.uploadAsync(0, std.mem.asBytes(&rules[0]), stream.handle);
++            try s.meta.uploadAsync(0, std.mem.asBytes(&metas[0]), stream.handle);
++        }
++        var args: cuda.Args = .{};
++        args.add(logits);
++        args.add(@as(u32, @intCast(stride)));
++        args.add(@as(u32, @intCast(n_real)));
++        args.add(@as(u32, @intCast(col_lo)));
++        args.add(s.rule.ptr);
++        args.add(s.meta.ptr);
++        args.add(@as(i32, @intFromBool(own_rule)));
++        args.add(mine);
++        try cuda.launch.launch(s.tf_draw_shard_race, .{ .grid = .{ .x = @intCast(rows) }, .block = .{ .x = 1024 } }, stream, &args);
++        switch (exchange) {
++            .local => {},
++            .nccl => |x| if (x.group) |g| try g.allGather(stream, mine, s.pack.ptr, slab) else try x.lib.check(x.lib.api.ncclAllGather(mine, s.pack.ptr, slab, .u8, x.comm, stream.handle), "ncclAllGather"),
++        }
++        try stream.synchronize();
++        var host_buf: [16 * 128]ShardWinner = undefined;
++        const winners = host_buf[0 .. world * rows];
++        try s.pack.download(0, std.mem.sliceAsBytes(winners));
++        for (0..rows) |r| {
++            var best = winners[r];
++            for (1..world) |q| {
++                const cand = winners[q * rows + r];
++                if (winnerBeats(cand, best)) best = cand;
++            }
++            out[r] = best.id;
++        }
++    }
++
+     /// Equal spans: this rank's columns of every row packed, one all-gather, every other rank's columns put in place
+     /// (one collective, not rows * world broadcasts). False when the spans differ or the pack cannot hold them.
+     fn gatherCols(s: *Sampler, stream: cuda.Stream, x: Exchange.Nccl, spans: []const Span, rank: usize, rows: usize) !bool {
+diff --git a/zig/src/platform/environment.zig b/zig/src/platform/environment.zig
+index 81fe490..1cce030 100644
+--- a/zig/src/platform/environment.zig
++++ b/zig/src/platform/environment.zig
+@@ -197,6 +197,7 @@ pub const rules = [_]Rule{
+     .{ .name = "TF_INKLING2_DSPARK_WALK_GRAPH", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: capture DSpark walkBatch in a CUDA graph keyed by (B, deepest_n); unset or blank is 1)" },
+     .{ .name = "TF_INKLING2_DSPARK_ENCODE_GRAPH", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: capture DSpark encodeBatch in a CUDA graph keyed by (B, local_nc, global_nc_bucket) via EncodeMeta; unset or blank is 1)" },
+     .{ .name = "TF_INKLING2_BATCH_SAMPLE", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: batch all sampled streams in verifyShared into one gather, one tf_draw_rows launch and one sync; unset or blank is 1)" },
++    .{ .name = "TF_INKLING2_SHARD_SAMPLE", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: run unfiltered keyed Gumbel-max sampling locally per TP shard and all-gather 16 B/row winners instead of 201 KB/row logits; unset or blank is 1)" },
+     .{ .name = "TF_INKLING2_DSPARK_TP2", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1 at two ranks: the DSpark drafter splits its heads, key heads and intermediate rows over both ranks as the target does, scores draft logits on each rank's resident head rows and picks over the ranks' (value, id) pairs; 0: rank 0 drafts alone with its own whole-vocabulary head; unset or blank is 1 at two ranks, 0 otherwise)" },
+     .{ .name = "TF_INKLING2_LINK_TRACE", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: every rank logs each step rank 0 sends over the link or this rank receives: kind, ids, depth, a, slot; unset or blank is 0)" },
+     .{ .name = "TF_INKLING2_LINK_ENVELOPE", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: pack header + up to 80 ids into one 384-byte broadcast envelope instead of two broadcasts; unset or blank is 1)" },
+-- 
+2.43.0
+

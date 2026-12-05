@@ -1,0 +1,348 @@
+diff --git a/zig/kernels/cuda/inkling2/mtp.cu b/zig/kernels/cuda/inkling2/mtp.cu
+index 5c5c68c..68ed80c 100644
+--- a/zig/kernels/cuda/inkling2/mtp.cu
++++ b/zig/kernels/cuda/inkling2/mtp.cu
+@@ -1347,3 +1347,189 @@ tf_ink2s_vocab8_pick(const uint16_t* __restrict__ base, long long base_stride,
+         }
+     }
+ }
++
++// ---- TF_INKLING2_DSPARK_Q4: symmetric group-128 INT4 DSpark layers & draft head (sm_80+) --------------------------
++
++namespace ink2s_q4 {
++
++__device__ __forceinline__ uint32_t i4x2_to_bf16x2(uint32_t byte) {
++    const float f0 = static_cast<float>(static_cast<int>(byte & 0xfu) - 8);
++    const float f1 = static_cast<float>(static_cast<int>((byte >> 4) & 0xfu) - 8);
++    uint32_t r;
++    asm("cvt.rn.bf16x2.f32 %0, %2, %1;" : "=r"(r) : "f"(f0), "f"(f1));
++    return r;
++}
++
++__device__ __forceinline__ void mma_bf16(float (&d)[4], uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
++                                         uint32_t b0, uint32_t b1) {
++#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
++    asm volatile(
++        "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
++        : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
++        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
++#else
++    (void)d; (void)a0; (void)a1; (void)a2; (void)a3; (void)b0; (void)b1;
++    __trap();
++#endif
++}
++
++template <int MT>
++__device__ __forceinline__ void q4_tc_body(const uint16_t* __restrict__ x, int ldx, const uint8_t* __restrict__ W,
++                                           const float* __restrict__ scale, uint16_t* __restrict__ out, int ldo,
++                                           int rows, int N, int K) {
++    constexpr int WK = 8, NT = 2;
++    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3;
++    const int c0 = static_cast<int>(blockIdx.x) * 16;
++    const int ng = K >> 7;
++    __shared__ __align__(16) uint8_t wsh[WK][8][80];  // 64B payload + 16B pad (16B-aligned, zero bank conflicts)
++    __shared__ float red[WK][MT * 16][16];
++
++    const uint16_t* xr0[MT];
++    const uint16_t* xr1[MT];
++#pragma unroll
++    for (int m = 0; m < MT; ++m) {
++        xr0[m] = (m * 16 + g < rows) ? x + static_cast<size_t>(m * 16 + g) * ldx : nullptr;
++        xr1[m] = (m * 16 + 8 + g < rows) ? x + static_cast<size_t>(m * 16 + 8 + g) * ldx : nullptr;
++    }
++    float acc[MT][NT][4];
++#pragma unroll
++    for (int m = 0; m < MT; ++m)
++#pragma unroll
++        for (int i = 0; i < NT; ++i)
++#pragma unroll
++            for (int c = 0; c < 4; ++c) acc[m][i][c] = 0.0f;
++
++    for (int grp = warp; grp < ng; grp += WK) {
++        const int k0 = grp << 7;
++        uint32_t a[MT][8][4];
++#pragma unroll
++        for (int m = 0; m < MT; ++m) {
++            const uint32_t* p0 = xr0[m] ? reinterpret_cast<const uint32_t*>(xr0[m] + k0) : nullptr;
++            const uint32_t* p1 = xr1[m] ? reinterpret_cast<const uint32_t*>(xr1[m] + k0) : nullptr;
++#pragma unroll
++            for (int kt = 0; kt < 8; ++kt) {
++                a[m][kt][0] = p0 ? __ldg(p0 + kt * 8 + t) : 0u;
++                a[m][kt][1] = p1 ? __ldg(p1 + kt * 8 + t) : 0u;
++                a[m][kt][2] = p0 ? __ldg(p0 + kt * 8 + 4 + t) : 0u;
++                a[m][kt][3] = p1 ? __ldg(p1 + kt * 8 + 4 + t) : 0u;
++            }
++        }
++#pragma unroll
++        for (int i = 0; i < NT; ++i) {
++            const int col = c0 + i * 8 + g;
++            const bool ok = col < N;
++            const uint8_t* wp = W + static_cast<size_t>(ok ? col : 0) * (K >> 1) + (grp << 6);
++            const float s = ok ? __ldg(scale + static_cast<size_t>(col) * ng + grp) : 0.0f;
++            const uint4 u0 = ok ? __ldg(reinterpret_cast<const uint4*>(wp + t * 16)) : make_uint4(0u, 0u, 0u, 0u);
++            *reinterpret_cast<uint4*>(wsh[warp][g] + t * 16) = u0;
++            __syncwarp();
++            const uint8_t* row8 = wsh[warp][g];
++            const float s0 = __shfl_sync(0xffffffffu, s, (2 * t) << 2);
++            const float s1 = __shfl_sync(0xffffffffu, s, (2 * t + 1) << 2);
++#pragma unroll
++            for (int m = 0; m < MT; ++m) {
++                float f[4] = {0.0f, 0.0f, 0.0f, 0.0f};
++#pragma unroll
++                for (int kt = 0; kt < 8; ++kt) {
++                    const uint32_t p0 = row8[kt * 8 + t];
++                    const uint32_t p1 = row8[kt * 8 + 4 + t];
++                    mma_bf16(f, a[m][kt][0], a[m][kt][1], a[m][kt][2], a[m][kt][3], i4x2_to_bf16x2(p0),
++                             i4x2_to_bf16x2(p1));
++                }
++                acc[m][i][0] += f[0] * s0;
++                acc[m][i][1] += f[1] * s1;
++                acc[m][i][2] += f[2] * s0;
++                acc[m][i][3] += f[3] * s1;
++            }
++        }
++    }
++#pragma unroll
++    for (int m = 0; m < MT; ++m)
++#pragma unroll
++        for (int i = 0; i < NT; ++i) {
++            red[warp][m * 16 + g][i * 8 + 2 * t] = acc[m][i][0];
++            red[warp][m * 16 + g][i * 8 + 2 * t + 1] = acc[m][i][1];
++            red[warp][m * 16 + 8 + g][i * 8 + 2 * t] = acc[m][i][2];
++            red[warp][m * 16 + 8 + g][i * 8 + 2 * t + 1] = acc[m][i][3];
++        }
++    __syncthreads();
++    for (int idx = threadIdx.x; idx < MT * 16 * 16; idx += 256) {
++        const int r = idx >> 4, cl = idx & 15, col = c0 + cl;
++        if (r < rows && col < N) {
++            float sum = red[0][r][cl];
++#pragma unroll
++            for (int w = 1; w < WK; ++w) sum += red[w][r][cl];
++            out[static_cast<size_t>(r) * ldo + col] = ink2s::tobf(sum);
++        }
++    }
++}
++
++}  // namespace ink2s_q4
++
++extern "C" __global__ void __launch_bounds__(256) tf_ink2s_q4_quant_bf16(
++    const uint16_t* __restrict__ W, uint8_t* __restrict__ codes, float* __restrict__ scale, int N, int K) {
++    const int ng = K >> 7;
++    const int gid = static_cast<int>(blockIdx.x) * (blockDim.x >> 5) + (threadIdx.x >> 5);
++    const int lane = threadIdx.x & 31;
++    if (gid >= N * ng) return;
++    const int r = gid / ng, grp = gid % ng;
++    const uint16_t* src = W + static_cast<size_t>(r) * K + (grp << 7) + lane * 4;
++    float v[4];
++    float amax = 0.0f;
++#pragma unroll
++    for (int i = 0; i < 4; ++i) {
++        v[i] = ink2s::bf(src[i]);
++        amax = fmaxf(amax, fabsf(v[i]));
++    }
++#pragma unroll
++    for (int m = 16; m >= 1; m >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, m));
++    const float sc = amax * (1.0f / 7.0f);
++    const float inv = sc > 0.0f ? 1.0f / sc : 0.0f;
++    uint32_t q[4];
++#pragma unroll
++    for (int i = 0; i < 4; ++i) q[i] = static_cast<uint32_t>(__float2int_rn(fminf(7.0f, fmaxf(-7.0f, v[i] * inv))) + 8);
++    const uint16_t packed = static_cast<uint16_t>(q[0] | (q[1] << 4) | (q[2] << 8) | (q[3] << 12));
++    *reinterpret_cast<uint16_t*>(codes + static_cast<size_t>(r) * (K >> 1) + (grp << 6) + lane * 2) = packed;
++    if (lane == 0) scale[static_cast<size_t>(r) * ng + grp] = sc;
++}
++
++extern "C" __global__ void __launch_bounds__(256) tf_ink2s_q4_quant_q8(
++    const int8_t* __restrict__ W, const float* __restrict__ w_scale, uint8_t* __restrict__ codes,
++    float* __restrict__ scale, int N, int K) {
++    const int ng = K >> 7;
++    const int gid = static_cast<int>(blockIdx.x) * (blockDim.x >> 5) + (threadIdx.x >> 5);
++    const int lane = threadIdx.x & 31;
++    if (gid >= N * ng) return;
++    const int r = gid / ng, grp = gid % ng;
++    const int8_t* src = W + static_cast<size_t>(r) * K + (grp << 7) + lane * 4;
++    const float ws = w_scale[static_cast<size_t>(r) * ng + grp];
++    float v[4];
++    float amax = 0.0f;
++#pragma unroll
++    for (int i = 0; i < 4; ++i) {
++        v[i] = static_cast<float>(src[i]);
++        amax = fmaxf(amax, fabsf(v[i]));
++    }
++#pragma unroll
++    for (int m = 16; m >= 1; m >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, m));
++    const float qsc = amax * (1.0f / 7.0f);
++    const float inv = qsc > 0.0f ? 1.0f / qsc : 0.0f;
++    uint32_t q[4];
++#pragma unroll
++    for (int i = 0; i < 4; ++i) q[i] = static_cast<uint32_t>(__float2int_rn(fminf(7.0f, fmaxf(-7.0f, v[i] * inv))) + 8);
++    const uint16_t packed = static_cast<uint16_t>(q[0] | (q[1] << 4) | (q[2] << 8) | (q[3] << 12));
++    *reinterpret_cast<uint16_t*>(codes + static_cast<size_t>(r) * (K >> 1) + (grp << 6) + lane * 2) = packed;
++    if (lane == 0) scale[static_cast<size_t>(r) * ng + grp] = qsc * ws;
++}
++
++extern "C" __global__ void __launch_bounds__(256) tf_ink2s_q4_tc_m1(
++    const uint16_t* __restrict__ x, int ldx, const uint8_t* __restrict__ W, const float* __restrict__ scale,
++    uint16_t* __restrict__ out, int ldo, int rows, int N, int K) {
++    ink2s_q4::q4_tc_body<1>(x, ldx, W, scale, out, ldo, rows, N, K);
++}
++
++extern "C" __global__ void __launch_bounds__(256) tf_ink2s_q4_tc_m2(
++    const uint16_t* __restrict__ x, int ldx, const uint8_t* __restrict__ W, const float* __restrict__ scale,
++    uint16_t* __restrict__ out, int ldo, int rows, int N, int K) {
++    ink2s_q4::q4_tc_body<2>(x, ldx, W, scale, out, ldo, rows, N, K);
++}
+diff --git a/zig/src/families/inkling2/dspark.zig b/zig/src/families/inkling2/dspark.zig
+index 1146e7a..34360d3 100644
+--- a/zig/src/families/inkling2/dspark.zig
++++ b/zig/src/families/inkling2/dspark.zig
+@@ -123,8 +123,8 @@ const pair_bytes = max_batch * 16;
+ const pair_stride = pair_bytes / 8; // float2 units between two ranks' pairs (tf_ink2s_pick_join's stride)
+ 
+ /// A row-major [n, k] weight on the device: bf16 at `ptr` (0: none), and/or e4m3 `codes` [n, k] with an fp32 scale
+-/// a row (0: none).
+-const Linear = struct { ptr: u64, n: usize, k: usize, codes: u64 = 0, scale: u64 = 0 };
++/// a row (0: none), or group-128 symmetric int4 `codes` [n, k/2] with fp32 scale [n, k/128] when `q4` is true.
++const Linear = struct { ptr: u64, n: usize, k: usize, codes: u64 = 0, scale: u64 = 0, q4: bool = false };
+ 
+ const Layer = struct {
+     qkv: Linear, // [q | k | v][H]
+@@ -161,6 +161,9 @@ const Kernels = struct {
+     fold: cuda.Function,
+     mm8: [2]cuda.Function, // tf_ink2s_mm8_m1 (<= 16 rows), _m2 (<= 32)
+     mm8f: [2]cuda.Function, // the same, fp32 out: a split rank's partial
++    q4_quant_bf16: cuda.Function,
++    q4_quant_q8: cuda.Function,
++    q4_tc: [2]cuda.Function, // tf_ink2s_q4_tc_m1 (<= 16 rows), _m2 (<= 32)
+     phi8: cuda.Function,
+     vocab8: cuda.Function,
+     vocab8_pick: cuda.Function, // fused vocab8 + pick_part + lse_part (no x.logits DRAM traffic)
+@@ -183,6 +186,9 @@ const Kernels = struct {
+         }
+         k.mm8 = .{ try mod.function("tf_ink2s_mm8_m1"), try mod.function("tf_ink2s_mm8_m2") };
+         k.mm8f = .{ try mod.function("tf_ink2s_mm8f_m1"), try mod.function("tf_ink2s_mm8f_m2") };
++        k.q4_quant_bf16 = try mod.function("tf_ink2s_q4_quant_bf16");
++        k.q4_quant_q8 = try mod.function("tf_ink2s_q4_quant_q8");
++        k.q4_tc = .{ try mod.function("tf_ink2s_q4_tc_m1"), try mod.function("tf_ink2s_q4_tc_m2") };
+         k.phi8 = try mod.function("tf_ink2s_phi8");
+         // k starts undefined: every optional kernel is set either way
+         k.attn_f = if (try @import("sys").environment.read(bool, "TF_INKLING2_DSPARK_ATTN_FIXED", true)) try mod.function("tf_ink2s_attn_f") else null;
+@@ -257,11 +263,13 @@ pub const Drafter = struct {
+     nv: usize = 0,
+     nvalid: usize = 0,
+     head: ?weights.Linear = null, // split: the rank's resident head rows (the target's own)
++    head_q4: ?Linear = null, // TF_INKLING2_DSPARK_Q4: group-128 int4 copy of split resident head rows (paid by layer Q4 savings)
+     gath: u64 = 0, // split: fp32 [world][max_rows][H], every rank's partial of o or down
+     pairs: u64 = 0, // split: float2 [world][max_batch], every rank's (value, id) of a walk step
+     layers: [n_layers]Layer = undefined,
+     unembed: Linear = undefined, // alone: the whole head [vocab][H], e4m3 rows (fp8), else bf16
+     fp8: bool = true, // TF_INKLING2_DSPARK_FP8: e4m3 layers, head and phi
++    q4: bool = false, // TF_INKLING2_DSPARK_Q4: group-128 symmetric int4 layers + draft head on sm_80+
+     fuse: u64 = 0,
+     mask: u64 = 0,
+     norm: u64 = 0,
+@@ -361,6 +369,17 @@ pub const Drafter = struct {
+         const k = t.dim(1);
+         const w = hi - lo;
+         if (k % 64 != 0 or w % 64 != 0 or hi > k) return error.DSparkTensorShape;
++        if (x.q4 and w % 128 == 0) {
++            var tmp = try DeviceBuffer.alloc(x.d, n * k * 2 + n * w * 2);
++            defer tmp.free();
++            try cuda.copy_source.enqueue(x.d, tmp.ptr, t.bytes[0 .. n * k * 2], x.s);
++            const sub = tmp.ptr + n * k * 2;
++            const p: cuda.abi.Memcpy2D = .{ .src = tmp.ptr + lo * 2, .src_pitch = k * 2, .dst = sub, .dst_pitch = w * 2, .width = w * 2, .height = n };
++            try x.d.check(x.d.api.cuMemcpy2DAsync_v2(&p, x.s.handle), "cuMemcpy2DAsync");
++            const res = try x.quantizeQ4(sub, n, w);
++            try x.s.synchronize();
++            return res;
++        }
+         var tmp = try DeviceBuffer.alloc(x.d, n * k * 2 + n * k);
+         defer tmp.free();
+         try cuda.copy_source.enqueue(x.d, tmp.ptr, t.bytes[0 .. n * k * 2], x.s);
+@@ -375,8 +394,23 @@ pub const Drafter = struct {
+         return .{ .ptr = 0, .n = n, .k = w, .codes = codes, .scale = scale };
+     }
+ 
+-    /// A bf16 [n, k] device weight's e4m3 row copy (amax / 448 a row): codes and scales.
++    /// A bf16 [n, k] device weight's group-128 symmetric int4 copy: codes [n, k/2] and fp32 scales [n, k/128].
++    fn quantizeQ4(x: *Drafter, w: u64, n: usize, k: usize) !Linear {
++        const ng = k / 128;
++        const codes = try x.alloc(n * (k / 2));
++        const scale = try x.alloc(n * ng * 4);
++        x.weight_bytes += n * (k / 2) + n * ng * 4;
++        var a: cuda.Args = .{};
++        for ([_]u64{ w, codes, scale }) |v| a.add(v);
++        a.add(@as(i32, @intCast(n)));
++        a.add(@as(i32, @intCast(k)));
++        try go(x.k.q4_quant_bf16, x.s, .{ .x = @intCast((n * ng + 7) / 8) }, 256, &a);
++        return .{ .ptr = 0, .n = n, .k = k, .codes = codes, .scale = scale, .q4 = true };
++    }
++
++    /// A bf16 [n, k] device weight's e4m3 (or group-128 int4 when x.q4) copy: codes and scales.
+     fn quantize(x: *Drafter, w: u64, n: usize, k: usize) !Linear {
++        if (x.q4 and k % 128 == 0) return x.quantizeQ4(w, n, k);
+         const codes = try x.alloc(n * k);
+         const scale = try x.alloc(n * 4);
+         x.weight_bytes += n * k + n * 4;
+@@ -454,6 +488,7 @@ pub const Drafter = struct {
+             x.grant = false;
+         }
+         x.fp8 = try @import("sys").environment.read(bool, "TF_INKLING2_DSPARK_FP8", true);
++        x.q4 = x.fp8 and try @import("sys").environment.read(bool, "TF_INKLING2_DSPARK_Q4", true) and try e.d.currentCapability() >= 80;
+         if (split) |sp| {
+             if (!x.fp8) return error.DSparkSplitFp8; // native.splitFor refuses this first
+             x.part = try Part.of(sp.rank, sp.world);
+@@ -500,6 +535,23 @@ pub const Drafter = struct {
+                 try x.foldHead(&ck);
+                 x.unembed = .{ .ptr = 0, .n = x.nv, .k = hidden };
+                 try x.fp8Phi();
++                if (x.q4 and hidden % 128 == 0) {
++                    if (x.head) |h| switch (h) {
++                        .q8 => |q| {
++                            const ng = hidden / 128;
++                            const codes = try x.alloc(q.n * (hidden / 2));
++                            const scale = try x.alloc(q.n * ng * 4);
++                            x.weight_bytes += q.n * (hidden / 2) + q.n * ng * 4;
++                            var qa: cuda.Args = .{};
++                            for ([_]u64{ q.codes, q.scale, codes, scale }) |v| qa.add(v);
++                            qa.add(@as(i32, @intCast(q.n)));
++                            qa.add(@as(i32, @intCast(hidden)));
++                            try go(x.k.q4_quant_q8, x.s, .{ .x = @intCast((q.n * ng + 7) / 8) }, 256, &qa);
++                            x.head_q4 = .{ .ptr = 0, .n = q.n, .k = hidden, .codes = codes, .scale = scale, .q4 = true };
++                        },
++                        else => {},
++                    };
++                }
+                 try x.s.synchronize();
+             } else if (x.fp8) {
+                 // the bf16 head only while the Markov head folds through it, then its e4m3 rows alone
+@@ -863,6 +915,7 @@ pub const Drafter = struct {
+             a.add(@as(i32, @intCast(w.k)));
+             for ([_]u64{ w.codes, w.scale, out }) |v| a.add(v);
+             for ([_]usize{ w.n, rows, w.n, w.k }) |v| a.add(@as(i32, @intCast(v)));
++            if (w.q4) return go(x.k.q4_tc[@intFromBool(rows > 16)], x.s, .{ .x = @intCast((w.n + 15) / 16) }, 256, &a);
+             return go(x.k.mm8[@intFromBool(rows > 16)], x.s, .{ .x = @intCast((w.n + 31) / 32) }, 256, &a);
+         }
+         if (w.ptr == 0) return error.DSparkNoBf16Weight;
+@@ -1048,6 +1101,9 @@ pub const Drafter = struct {
+     /// Split: out bf16 [rows][nv] = in [rows][H] . this rank's resident head rows (the target's 8-bit or bf16
+     /// rows; no copy), up to 16 rows a launch.
+     fn headRows(x: *Drafter, in: u64, rows: usize, out: u64) !void {
++        if (x.head_q4) |hq| if (rows <= max_rows) {
++            return x.matmul(in, rows, hq, out, true);
++        };
+         const h = x.head orelse return error.DSparkSplitHead;
+         var r0: usize = 0;
+         while (r0 < rows) : (r0 += ops.fp8_rows_max) {
+diff --git a/zig/src/platform/environment.zig b/zig/src/platform/environment.zig
+index 6611867..97e4645 100644
+--- a/zig/src/platform/environment.zig
++++ b/zig/src/platform/environment.zig
+@@ -193,6 +193,7 @@ pub const rules = [_]Rule{
+     .{ .name = "TF_INKLING2_PREFILL_TC", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1, lossy: prompt experts quantize activations to NVFP4 and run sm_121a block-scaled FP4 mma; unset or blank is 0)" },
+     .{ .name = "TF_INKLING2_EXL3_PROMPT_MXFP8", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1 on sm_120+, lossy: EXL3 mcg prompt K4/K6 gate/up quantize shared rotated inputs to per-row UE8M0 E4M3 and run Blackwell m16n8k32 MXFP8 MMA; unset or blank is 0)" },
+     .{ .name = "TF_INKLING2_DSPARK_FP8", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: DSpark's layers, draft head and folded Markov head read e4m3 row-scaled copies, drafts alone; unset or blank is 1)" },
++    .{ .name = "TF_INKLING2_DSPARK_Q4", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1 on sm_80+ with DSpark FP8: compress DSpark's 5 layers and split draft head to group-128 symmetric INT4 with coalesced Tensor Core GEMM; drafts alone, target verifies every token; unset or blank is 1)" },
+     .{ .name = "TF_INKLING2_DSPARK_TP2", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1 at two ranks: the DSpark drafter splits its heads, key heads and intermediate rows over both ranks as the target does, scores draft logits on each rank's resident head rows and picks over the ranks' (value, id) pairs; 0: rank 0 drafts alone with its own whole-vocabulary head; unset or blank is 1 at two ranks, 0 otherwise)" },
+     .{ .name = "TF_INKLING2_LINK_TRACE", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: every rank logs each step rank 0 sends over the link or this rank receives: kind, ids, depth, a, slot; unset or blank is 0)" },
+     .{ .name = "TF_INKLING2_LINK_ENVELOPE", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: pack header + up to 80 ids into one 384-byte broadcast envelope instead of two broadcasts; unset or blank is 1)" },

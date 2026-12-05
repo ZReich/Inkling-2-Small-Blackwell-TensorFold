@@ -1,0 +1,132 @@
+diff --git a/zig/kernels/cuda/inkling2/prompt_attention.cu b/zig/kernels/cuda/inkling2/prompt_attention.cu
+index e36743c..2b2bef5 100644
+--- a/zig/kernels/cuda/inkling2/prompt_attention.cu
++++ b/zig/kernels/cuda/inkling2/prompt_attention.cu
+@@ -68,6 +68,65 @@ __device__ __forceinline__ uint4 deq8(uint2 c, float sc) {
+ // The half offset of a tile's 16-byte piece `c` (dims 8c..8c+7) of key `key`: pieces XOR-swizzled by key & 7.
+ __device__ __forceinline__ int piece(int key, int c) { return key * kDim + ((c ^ (key & 7)) << 3); }
+ 
++// Packed int4 tile (64 keys): 4096 B K codes + 4096 B V codes + 512 B K scales + 512 B V scales = 9216 B.
++constexpr int kPack4Codes = kKeys * (kDim / 2);
++constexpr int kPack4Scales = kKeys * (kDim / kv4::kGroup) * 2;
++constexpr int kPack4Bytes = 2 * kPack4Codes + 2 * kPack4Scales;  // 9216 B, 16-byte aligned
++
++__device__ __forceinline__ void loadPacked4(uint8_t* dst, const uint16_t* __restrict__ kc,
++                                            const uint16_t* __restrict__ vc, const __half* __restrict__ ksc4,
++                                            const __half* __restrict__ vsc4, size_t head_base, int ring, int kt,
++                                            int k_lo, int k_hi) {
++    const size_t slot0 = static_cast<size_t>(kt % ring);
++    uint8_t* kc_d = dst;
++    uint8_t* vc_d = dst + kPack4Codes;
++    uint8_t* ks_d = dst + 2 * kPack4Codes;
++    uint8_t* vs_d = ks_d + kPack4Scales;
++    const uint8_t* kc_g = reinterpret_cast<const uint8_t*>(kc);
++    const uint8_t* vc_g = reinterpret_cast<const uint8_t*>(vc);
++    // 256 threads x 16 B = 4096 B (each thread copies 16 B = 32 codes for 1 key, 1 scale group)
++    const int key = threadIdx.x >> 2;
++    const int grp = threadIdx.x & 3;
++    const int kp = kt + key;
++    const bool in = kp >= k_lo && kp <= k_hi;
++    const size_t base = (head_base + (slot0 + key) * kDim) / 2 + grp * 16;
++    tf_common::cp16z(kc_d + key * 64 + grp * 16, kc_g + base, in);
++    tf_common::cp16z(vc_d + key * 64 + grp * 16, vc_g + base, in);
++    // 32 threads x 16 B = 512 B (2 keys x 4 half scales per thread; slot0 is a multiple of 64 inside ring)
++    if (threadIdx.x < 32) {
++        const int k0 = threadIdx.x * 2;
++        const bool in_s = (kt + k0) <= k_hi && (kt + k0 + 1) >= k_lo;
++        const size_t sb = (head_base + (slot0 + k0) * kDim) / kv4::kGroup;
++        tf_common::cp16z(ks_d + threadIdx.x * 16, ksc4 + sb, in_s);
++        tf_common::cp16z(vs_d + threadIdx.x * 16, vsc4 + sb, in_s);
++    }
++    tf_common::cp_commit();
++}
++
++__device__ __forceinline__ void expandPacked4(uint16_t* ks, uint16_t* vs, const uint8_t* src, int kt, int k_lo,
++                                              int k_hi) {
++    const uint8_t* kc_s = src;
++    const uint8_t* vc_s = src + kPack4Codes;
++    const __half* ks_s = reinterpret_cast<const __half*>(src + 2 * kPack4Codes);
++    const __half* vs_s = reinterpret_cast<const __half*>(src + 2 * kPack4Codes + kPack4Scales);
++    for (int e = threadIdx.x; e < kKeys * (kDim / 8); e += kThreads) {
++        const int key = e >> 4, c = e & 15;
++        const int kp = kt + key;
++        const bool in = kp >= k_lo && kp <= k_hi;
++        uint4 kv = make_uint4(0, 0, 0, 0), vv = make_uint4(0, 0, 0, 0);
++        if (in) {
++            const uint32_t kw = *reinterpret_cast<const uint32_t*>(kc_s + key * 64 + c * 4);
++            const uint32_t vw = *reinterpret_cast<const uint32_t*>(vc_s + key * 64 + c * 4);
++            const __half ksh = ks_s[key * 4 + (c >> 2)];
++            const __half vsh = vs_s[key * 4 + (c >> 2)];
++            kv = kv4::deqWord(kw, ksh);
++            vv = kv4::deqWord(vw, vsh);
++        }
++        *reinterpret_cast<uint4*>(ks + piece(key, c)) = kv;
++        *reinterpret_cast<uint4*>(vs + piece(key, c)) = vv;
++    }
++}
++
+ // The K/V tile load: keys kt..kt+63 of a key head into the stage's bf16 tiles, zeros outside [k_lo, k_hi] (async;
+ // KV8: fp8 codes dequantized and stored in place, the group committed empty so the stage count stays the same;
+ // KV4: int4 codes the same way, still in the rotated basis that prep gave q).
+@@ -163,10 +222,15 @@ __device__ __forceinline__ void promptTile(const uint16_t* __restrict__ q, const
+     const int v_row = lane & 15, v_pc = lane >> 4;
+     const uint16_t* k16 = kc;
+     const uint16_t* v16 = vc;
+-    for (int st = 0; st < kStages - 1; ++st) {
+-        if (st < n_tiles) loadTile<KV8, KV4>(smem + st * kStage, smem + st * kStage + kTile, k16, v16, head_base,
+-                                             ring, b_lo + st * kKeys, b_lo, k_hi, ksc, vsc, ksc4, vsc4);
+-        else tf_common::cp_commit();
++    uint8_t* pack_base = reinterpret_cast<uint8_t*>(smem + kStage);
++    if constexpr (KV4) {
++        if (n_tiles > 0) loadPacked4(pack_base, k16, v16, ksc4, vsc4, head_base, ring, b_lo, b_lo, k_hi);
++    } else {
++        for (int st = 0; st < kStages - 1; ++st) {
++            if (st < n_tiles) loadTile<KV8, KV4>(smem + st * kStage, smem + st * kStage + kTile, k16, v16, head_base,
++                                                 ring, b_lo + st * kKeys, b_lo, k_hi, ksc, vsc, ksc4, vsc4);
++            else tf_common::cp_commit();
++        }
+     }
+     for (int it = 0; it < n_tiles; ++it) {
+         const int kt = b_lo + it * kKeys;
+@@ -176,17 +240,32 @@ __device__ __forceinline__ void promptTile(const uint16_t* __restrict__ q, const
+             m[0] = m[1] = -INFINITY;
+             l[0] = l[1] = 0.0f;
+         }
+-        tf_common::cp_wait<kStages - 2>();
+-        __syncthreads();  // tile `it` is in; every warp is past tile it-1, whose stage the next load takes
+-        if (it + kStages - 1 < n_tiles) {
+-            uint16_t* nx = smem + ((it + kStages - 1) % kStages) * kStage;
+-            loadTile<KV8, KV4>(nx, nx + kTile, k16, v16, head_base, ring, kt + (kStages - 1) * kKeys, b_lo, k_hi, ksc,
+-                               vsc, ksc4, vsc4);
++        const uint16_t* ks;
++        const uint16_t* vs;
++        if constexpr (KV4) {
++            tf_common::cp_wait<0>();
++            __syncthreads();  // packed tile `it` is in; every warp is past tile it-1 (ks/vs free)
++            expandPacked4(smem, smem + kTile, pack_base + (it & 1) * kPack4Bytes, kt, b_lo, k_hi);
++            if (it + 1 < n_tiles) {
++                loadPacked4(pack_base + ((it + 1) & 1) * kPack4Bytes, k16, v16, ksc4, vsc4, head_base, ring,
++                            kt + kKeys, b_lo, k_hi);
++            }
++            __syncthreads();  // expanded BF16 ks/vs ready while packed tile it+1 streams in asynchronously
++            ks = smem;
++            vs = smem + kTile;
+         } else {
+-            tf_common::cp_commit();
++            tf_common::cp_wait<kStages - 2>();
++            __syncthreads();  // tile `it` is in; every warp is past tile it-1, whose stage the next load takes
++            if (it + kStages - 1 < n_tiles) {
++                uint16_t* nx = smem + ((it + kStages - 1) % kStages) * kStage;
++                loadTile<KV8, KV4>(nx, nx + kTile, k16, v16, head_base, ring, kt + (kStages - 1) * kKeys, b_lo, k_hi, ksc,
++                                   vsc, ksc4, vsc4);
++            } else {
++                tf_common::cp_commit();
++            }
++            ks = smem + (it % kStages) * kStage;
++            vs = ks + kTile;
+         }
+-        const uint16_t* ks = smem + (it % kStages) * kStage;
+-        const uint16_t* vs = ks + kTile;
+         if (busy && kt <= w_last) {  // a tile past all of a warp's rows is an exact no-op
+             float sc[8][4];
+             for (int j = 0; j < 8; ++j) {

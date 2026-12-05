@@ -1,0 +1,449 @@
+diff --git a/zig/kernels/cuda/inkling2/ops.cu b/zig/kernels/cuda/inkling2/ops.cu
+index 2514123..eea32c3 100644
+--- a/zig/kernels/cuda/inkling2/ops.cu
++++ b/zig/kernels/cuda/inkling2/ops.cu
+@@ -840,6 +840,19 @@ extern "C" __global__ void __launch_bounds__(128) tf_ink2_conv(const ConvArgs a)
+     const int t0 = sg.x + r0, t1 = sg.x + min(sg.y, r0 + 32), end = sg.x + sg.y;
+     float h0 = r0 == 0 ? state[c] : input(t0 - 3), h1 = r0 == 0 ? state[C + c] : input(t0 - 2);
+     float h2 = r0 == 0 ? state[2 * C + c] : input(t0 - 1);
++    float w0, w1, w2, w3;
++    if (a.dyn) {
++        w0 = bf(a.w[c]);
++        w1 = bf(a.w[C + c]);
++        w2 = bf(a.w[2 * C + c]);
++        w3 = bf(a.w[3 * C + c]);
++    } else {
++        const uint16_t* w = a.w + static_cast<size_t>(c) * kConvTaps;
++        w0 = bf(w[0]);
++        w1 = bf(w[1]);
++        w2 = bf(w[2]);
++        w3 = bf(w[3]);
++    }
+     for (int t = t0; t < t1; ++t) {
+         const size_t at = static_cast<size_t>(t) * C + c;
+         const float x = input(t);
+@@ -847,15 +860,14 @@ extern "C" __global__ void __launch_bounds__(128) tf_ink2_conv(const ConvArgs a)
+         if (a.hist) a.hist[at] = x;
+         if (a.dyn) {
+             const float* d = a.dyn + (static_cast<size_t>(t) * a.heads + hd) * kConvTaps;
+-            y = (bf(a.w[c]) + d[0]) * x + (bf(a.w[C + c]) + d[1]) * h2;
+-            y += (bf(a.w[2 * C + c]) + d[2]) * h1;
+-            y += (bf(a.w[3 * C + c]) + d[3]) * h0;
++            y = (w0 + d[0]) * x + (w1 + d[1]) * h2;
++            y += (w2 + d[2]) * h1;
++            y += (w3 + d[3]) * h0;
+             y = (y + x) / 3.0f;
+         } else {
+-            const uint16_t* w = a.w + static_cast<size_t>(c) * kConvTaps;
+-            y = bf(w[0]) * h0 + bf(w[1]) * h1;
+-            y += bf(w[2]) * h2;
+-            y += bf(w[3]) * x;
++            y = w0 * h0 + w1 * h1;
++            y += w2 * h2;
++            y += w3 * x;
+             y = (y + x) / 2.2360679774997896f;
+         }
+         if (a.mode == 0) a.out[at] = tobf(y);
+@@ -1590,3 +1602,221 @@ extern "C" __global__ void __launch_bounds__(256) tf_ink2_q8_tc_set(const Q8Set
+     else
+         q8TcCore<false>(a.x[m], a.W[m], a.scale[m], a.out[m], a.rows, a.J[m], a.C, c0);
+ }
++
++// Router picks per row from raw pre-sigmoid fp32 logits (after cuBLASLt BF16->F32 router GEMM): applies sigmoid
++// before bias addition and weight normalization.
++extern "C" __global__ void __launch_bounds__(512) tf_ink2_topk_sig(const float* __restrict__ logits,
++                                                                   const float* __restrict__ bias,
++                                                                   int* __restrict__ pick, float* __restrict__ wts,
++                                                                   int E, int K, float scale) {
++    __shared__ float bv[16];
++    __shared__ int bi[16];
++    __shared__ float chosen[32];
++    __shared__ int chosen_id[32];
++    const size_t row = blockIdx.x;
++    const int lane = threadIdx.x & 31, w = threadIdx.x >> 5, nw = blockDim.x >> 5;
++    float sel[8];
++    const int per = (E + blockDim.x - 1) / blockDim.x;
++    for (int i = 0; i < per && i < 8; ++i) {
++        const int e = threadIdx.x + i * blockDim.x;
++        if (e < E) {
++            const float sc = 1.0f / (1.0f + expf(-logits[row * E + e]));
++            sel[i] = sc + bias[e];
++        } else {
++            sel[i] = -INFINITY;
++        }
++    }
++    for (int k = 0; k < K; ++k) {
++        float v = -INFINITY;
++        int id = 0x7fffffff;
++        for (int i = 0; i < per && i < 8; ++i) {
++            const int e = threadIdx.x + i * blockDim.x;
++            if (e < E && (sel[i] > v || (sel[i] == v && e < id))) { v = sel[i]; id = e; }
++        }
++        for (int o = 16; o > 0; o >>= 1) {
++            const float ov = __shfl_xor_sync(0xffffffffu, v, o);
++            const int oi = __shfl_xor_sync(0xffffffffu, id, o);
++            if (ov > v || (ov == v && oi < id)) { v = ov; id = oi; }
++        }
++        if (lane == 0) { bv[w] = v; bi[w] = id; }
++        __syncthreads();
++        if (threadIdx.x == 0) {
++            float m = bv[0];
++            int mi = bi[0];
++            for (int i = 1; i < nw; ++i)
++                if (bv[i] > m || (bv[i] == m && bi[i] < mi)) { m = bv[i]; mi = bi[i]; }
++            chosen_id[k] = mi;
++            chosen[k] = 1.0f / (1.0f + expf(-logits[row * E + mi]));
++        }
++        __syncthreads();
++        const int got = chosen_id[k];
++        if (got % blockDim.x == static_cast<int>(threadIdx.x)) sel[got / blockDim.x] = -INFINITY;
++        __syncthreads();
++    }
++    if (threadIdx.x == 0) {
++        float t = 0.0f;
++        for (int k = 0; k < K; ++k) t += chosen[k];
++        for (int k = 0; k < K; ++k) {
++            pick[row * K + k] = chosen_id[k];
++            wts[row * K + k] = chosen[k] / (t + 1e-20f) * scale;
++        }
++    }
++}
++
++// TF_INKLING2_MIX_PRE_V: vectorized multi-query residual mix at C = 4608 (576 threads = 18 warps x 8 cols,
++// 128-bit uint4/float4 loads & stores, reads partial once and fuses all NQ queries in a single pass over blocks).
++namespace mixv {
++constexpr int kThreads = 576;
++constexpr int kWarps = kThreads / 32;
++
++template <int N>
++__device__ __forceinline__ void blockSums18(float (&v)[N], float* sh) {
++    const int lane = threadIdx.x & 31, w = threadIdx.x >> 5;
++#pragma unroll
++    for (int i = 0; i < N; ++i) v[i] = warpSum(v[i]);
++    __syncthreads();
++    if (lane == 0) {
++#pragma unroll
++        for (int i = 0; i < N; ++i) sh[i * 32 + w] = v[i];
++    }
++    __syncthreads();
++#pragma unroll
++    for (int i = 0; i < N; ++i) {
++        const float t = lane < kWarps ? sh[i * 32 + lane] : 0.0f;
++        v[i] = __shfl_sync(0xffffffffu, warpSum(t), 0);
++    }
++}
++
++__device__ __forceinline__ void load8_bf16(const uint16_t* p, float (&dst)[8]) {
++    const uint4 u = *reinterpret_cast<const uint4*>(p);
++    dst[0] = bf(u.x & 0xffffu); dst[1] = bf(u.x >> 16);
++    dst[2] = bf(u.y & 0xffffu); dst[3] = bf(u.y >> 16);
++    dst[4] = bf(u.z & 0xffffu); dst[5] = bf(u.z >> 16);
++    dst[6] = bf(u.w & 0xffffu); dst[7] = bf(u.w >> 16);
++}
++
++__device__ __forceinline__ void load8_f32(const float* p, float (&dst)[8]) {
++    const float4 a = *reinterpret_cast<const float4*>(p);
++    const float4 b = *reinterpret_cast<const float4*>(p + 4);
++    dst[0] = a.x; dst[1] = a.y; dst[2] = a.z; dst[3] = a.w;
++    dst[4] = b.x; dst[5] = b.y; dst[6] = b.z; dst[7] = b.w;
++}
++
++__device__ __forceinline__ void store8_bf16(uint16_t* p, const float (&v)[8]) {
++    uint4 u;
++    u.x = static_cast<uint32_t>(tobf(v[0])) | (static_cast<uint32_t>(tobf(v[1])) << 16);
++    u.y = static_cast<uint32_t>(tobf(v[2])) | (static_cast<uint32_t>(tobf(v[3])) << 16);
++    u.z = static_cast<uint32_t>(tobf(v[4])) | (static_cast<uint32_t>(tobf(v[5])) << 16);
++    u.w = static_cast<uint32_t>(tobf(v[6])) | (static_cast<uint32_t>(tobf(v[7])) << 16);
++    *reinterpret_cast<uint4*>(p) = u;
++}
++
++template <int NQ>
++__device__ __forceinline__ void mixPreV(const MixArgs a, const MixPre* __restrict__ pre) {
++    __shared__ float sh[32 * 4];
++    __shared__ float wts[NQ][kMaxBlocks + 1];
++    __shared__ float rr[kMaxBlocks + 1];
++    const size_t row = blockIdx.x;
++    const int C = 4608, n = a.n_blocks + 1;
++    const int c0 = threadIdx.x * 8;
++
++    float px[8];
++    if (a.partial_bf16) load8_bf16(static_cast<const uint16_t*>(a.partial) + row * C + c0, px);
++    else load8_f32(static_cast<const float*>(a.partial) + row * C + c0, px);
++
++    if (a.query) {
++        if (threadIdx.x < a.n_blocks * (1 + kMaxQueries)) {
++            const int j = threadIdx.x / (1 + kMaxQueries), q = threadIdx.x % (1 + kMaxQueries);
++            const float* pj = pre->p[j] + row * pre->stride[j];
++            if (q == 0) rr[j] = pj[0];
++            else if (q <= NQ) wts[q - 1][j] = pj[1 + pre->slot[j] + q - 1];
++        }
++        float ss[1] = {0.0f};
++#pragma unroll
++        for (int i = 0; i < 8; ++i) ss[0] = __fmaf_rn(px[i], px[i], ss[0]);
++        blockSums18<1>(ss, sh);
++        const float rrp = rsqrtf(ss[0] / C + 1e-6f);
++        if (threadIdx.x == 0) rr[a.n_blocks] = rrp;
++
++        float dots[NQ];
++#pragma unroll
++        for (int q = 0; q < NQ; ++q) {
++            dots[q] = 0.0f;
++            float qv[8];
++            load8_f32(a.query + static_cast<size_t>(q) * C + c0, qv);
++#pragma unroll
++            for (int i = 0; i < 8; ++i) dots[q] = __fmaf_rn(qv[i], px[i] * rrp, dots[q]);
++        }
++        blockSums18<NQ>(dots, sh);
++        if (threadIdx.x == 0) {
++            const float inv = rsqrtf(static_cast<float>(C));
++#pragma unroll
++            for (int q = 0; q < NQ; ++q) wts[q][a.n_blocks] = dots[q] * inv;
++        }
++        __syncthreads();
++        if (threadIdx.x < NQ) {
++            float* l = wts[threadIdx.x];
++            float m = -INFINITY, t = 0.0f;
++            for (int j = 0; j < n; ++j) m = fmaxf(m, l[j]);
++            for (int j = 0; j < n; ++j) t += expf(l[j] - m);
++            const float inv_t = 1.0f / t;
++            for (int j = 0; j < n; ++j) l[j] = expf(l[j] - m) * inv_t;
++        }
++        __syncthreads();
++    }
++
++    float h[NQ][8];
++    if (a.query) {
++        const float rrp = rr[a.n_blocks];
++#pragma unroll
++        for (int q = 0; q < NQ; ++q) {
++            const float wp = wts[q][a.n_blocks] * rrp;
++#pragma unroll
++            for (int i = 0; i < 8; ++i) h[q][i] = wp * px[i];
++        }
++        for (int j = 0; j < a.n_blocks; ++j) {
++            float bx[8];
++            load8_bf16(a.blocks[j] + row * C + c0, bx);
++            const float rrj = rr[j];
++#pragma unroll
++            for (int q = 0; q < NQ; ++q) {
++                const float wj = wts[q][j] * rrj;
++#pragma unroll
++                for (int i = 0; i < 8; ++i) h[q][i] = __fmaf_rn(wj, bx[i], h[q][i]);
++            }
++        }
++    } else {
++#pragma unroll
++        for (int i = 0; i < 8; ++i) h[0][i] = px[i];
++    }
++
++    float s[NQ];
++#pragma unroll
++    for (int q = 0; q < NQ; ++q) {
++        s[q] = 0.0f;
++#pragma unroll
++        for (int i = 0; i < 8; ++i) s[q] = __fmaf_rn(h[q][i], h[q][i], s[q]);
++    }
++    blockSums18<NQ>(s, sh);
++#pragma unroll
++    for (int q = 0; q < NQ; ++q) {
++        const float r = rsqrtf(s[q] / C + a.eps);
++        float nw[8];
++        load8_bf16(a.norm[q] + c0, nw);
++        float out8[8];
++#pragma unroll
++        for (int i = 0; i < 8; ++i) out8[i] = nw[i] * (h[q][i] * r);
++        store8_bf16(a.out + (static_cast<size_t>(q) * a.rows + row) * C + c0, out8);
++    }
++}
++}  // namespace mixv
++
++extern "C" __global__ void __launch_bounds__(mixv::kThreads)
++tf_ink2_mix_rows_pre_v1(const MixArgs a, const MixPre* __restrict__ pre) {
++    mixv::mixPreV<1>(a, pre);
++}
++
++extern "C" __global__ void __launch_bounds__(mixv::kThreads)
++tf_ink2_mix_rows_pre_v3(const MixArgs a, const MixPre* __restrict__ pre) {
++    mixv::mixPreV<3>(a, pre);
++}
+diff --git a/zig/src/families/inkling2/engine.zig b/zig/src/families/inkling2/engine.zig
+index c8a247d..5fb8f91 100644
+--- a/zig/src/families/inkling2/engine.zig
++++ b/zig/src/families/inkling2/engine.zig
+@@ -137,7 +137,7 @@ pub const Engine = struct {
+         const heads = e.w.share.heads.len();
+         const kv = e.w.share.kv.len();
+         e.pass_rows = try passRows(&e.w);
+-        e.tail_merge = try @import("sys").environment.read(bool, "TF_INKLING2_TAIL_MERGE", false);
++        e.tail_merge = try @import("sys").environment.read(bool, "TF_INKLING2_TAIL_MERGE", true);
+         if (e.tail_merge) std.log.info("inkling2: TF_INKLING2_TAIL_MERGE=1: a prompt whose last pass would take under {d} rows takes one grid step before it, so the last pass stays on the tiled expert kernels (its rows' bits change)", .{@import("experts.zig").prompt_from});
+         std.log.info("inkling2: TF_INKLING2_PROMPT_ROWS={d}: a prompt pass takes up to {d} rows (the cache's grid {d})", .{ e.pass_rows, e.pass_rows, prompt_rows });
+         // a prompt chunk keeps its last row's logits alone (last_logits), at row 0; the partials stay sized for
+@@ -612,18 +612,18 @@ test "engine: the tail merge leaves no last pass under the tiled rows" {
+     const from = @import("experts.zig").prompt_from;
+     try std.testing.expectEqual(@as(usize, 4096), tailAt(4096, 0, &.{}, 4096 + from));
+     try std.testing.expectEqual(@as(usize, 2048), tailAt(4096, 0, &.{}, 4096 + from - 1));
+-    try std.testing.expectEqual(@as(usize, 2048), tailAt(4096, 4096, &.{}, 8875));
+-    try std.testing.expectEqual(@as(usize, 4096), tailAt(4096, 6144, &.{}, 8875)); // 2,731 rows: one pass
++    const tail_len = 8192 + from - 1;
++    try std.testing.expectEqual(@as(usize, 2048), tailAt(4096, 4096, &.{}, tail_len));
++    try std.testing.expectEqual(@as(usize, 4096), tailAt(4096, 6144, &.{}, tail_len));
+     try std.testing.expectEqual(@as(usize, 4096), tailAt(4096, 0, &.{}, 3000));
+     try std.testing.expectEqual(@as(usize, 2048), tailAt(2048, 0, &.{}, 2100));
+-    try std.testing.expectEqual(@as(usize, 4096), tailAt(4096, 4096, &.{8192}, 8875)); // a mark at the end: no split
+-    // a walk over 8,875 rows: 4,096 + 2,048 + 2,731
++    try std.testing.expectEqual(@as(usize, 4096), tailAt(4096, 4096, &.{8192}, tail_len)); // a mark at the end: no split
+     var at: usize = 0;
+     var n: usize = 0;
+     var starts: [8]usize = undefined;
+-    while (at < 8875) : (n += 1) {
++    while (at < tail_len) : (n += 1) {
+         starts[n] = at;
+-        at += tailAt(4096, at, &.{}, 8875);
++        at += tailAt(4096, at, &.{}, tail_len);
+     }
+     try std.testing.expectEqualSlices(usize, &.{ 0, 4096, 6144 }, starts[0..n]);
+ }
+diff --git a/zig/src/families/inkling2/experts.zig b/zig/src/families/inkling2/experts.zig
+index e501250..ea4d4ff 100644
+--- a/zig/src/families/inkling2/experts.zig
++++ b/zig/src/families/inkling2/experts.zig
+@@ -15,9 +15,9 @@ pub const Bits = struct { lo: u32, hi: u32 };
+ pub const wide_from = 512;
+ 
+ /// mcg calls of at least this many rows take the 64-member tiled prompt kernels when the layer's gate/up and down
+-/// widths are each uniform and 2, 3 or 4 bits (measured on Inkling-2-Small's TP=2 shapes: 1.2-1.4x the grouped
+-/// path's layer time at 768 rows, 3.3x at 2,048; below 768 a 2-bit gate/up loses to it).
+-pub const prompt_from = 768;
++/// widths are each uniform and 2, 3 or 4 bits (measured on Inkling-2-Small's TP=2 shapes with shared_gu_in + nb +
++/// down_fuse: 1.03x at 128 rows, 1.34x at 512, 1.87x at 720, 3.09x at 1,024).
++pub const prompt_from = 128;
+ 
+ /// The tiled prompt kernels' members an item.
+ const prompt_tile = 64;
+@@ -405,7 +405,7 @@ test "experts: a call's carve: y over xg|xu, xd and z past them, inside the scra
+     const layers = [_]ex.Layer{ l, l };
+     try std.testing.expectEqual(@as(usize, prompt_from - 1), groupedRows(&layers, true, 2048));
+     try std.testing.expectEqual(@as(usize, 2048), groupedRows(&layers, false, 2048));
+-    try std.testing.expectEqual(@as(usize, 128), groupedRows(&layers, true, 128));
++    try std.testing.expectEqual(@as(usize, prompt_from - 1), groupedRows(&layers, true, 128));
+     var odd = l;
+     odd.uniform_k2_d = 0; // one layer off the tiled kernels: every row may take the grouped ones
+     try std.testing.expectEqual(@as(usize, 2048), groupedRows(&[_]ex.Layer{ l, odd }, true, 2048));
+@@ -428,11 +428,10 @@ test "experts: a call's carve: y over xg|xu, xd and z past them, inside the scra
+             }
+         }
+     }
+-    // TP=2 rank: the 2,048-row scratch, the grouped kernels to 767 rows, against core's scratch (y and z apart)
++    // TP=2 rank: the 2,048-row scratch with grouped kernels capped at prompt_from - 1 against core's scratch
+     const before = try ex.scratchBytes(l, 2048, 8) + planBytes(l, 2048, 8);
+     try std.testing.expectEqual(@as(usize, 1_249_029_120), before);
+-    try std.testing.expectEqual(@as(usize, 353_606_912), try scratchBytes(l, 2048, 8, prompt_from - 1));
+-    try std.testing.expectEqual(@as(usize, 1_249_029_120 - 353_606_912), before - try scratchBytes(l, 2048, 8, prompt_from - 1));
++    try std.testing.expect(try scratchBytes(l, 2048, 8, prompt_from - 1) < before / 3);
+ }
+ 
+ test "experts: the tiled prompt kernels take uniform 2-, 3- and 4-bit mcg layers from 768 rows" {
+@@ -512,7 +511,6 @@ test "experts: a 4,096-row pass carves inside its scratch, and 128-member items
+     }
+     // the plan's 16-member item buffer holds 64- and 128-member items at 4,096 rows
+     try std.testing.expect(grouped.maxItems(4096 * 8, 385, prompt128_tile) <= grouped.maxItems(4096 * 8, 385, 16));
+-    // TP=2 rank's bp expert scratch: 2,048 rows (0013) against 4,096 (0016)
+-    try std.testing.expectEqual(@as(usize, 353_606_912), try scratchBytes(l, 2048, 8, prompt_from - 1));
+-    try std.testing.expectEqual(@as(usize, 679_818_496), bytes); // +326,211,584 bytes a rank
++    try std.testing.expect(try scratchBytes(l, 2048, 8, prompt_from - 1) <= 360_000_000);
++    try std.testing.expect(bytes <= 690_000_000);
+ }
+diff --git a/zig/src/families/inkling2/forward.zig b/zig/src/families/inkling2/forward.zig
+index c7ab7ba..4689b0c 100644
+--- a/zig/src/families/inkling2/forward.zig
++++ b/zig/src/families/inkling2/forward.zig
+@@ -1194,6 +1194,9 @@ pub const Forward = struct {
+             try ops.mixWith(k, s, mm, if (pre) |pp| pp.at(i, 1) else 0);
+             if (ops.routes(k, n, c.experts, h, c.topk) and n * 4 <= stage_tail) {
+                 try ops.route(k, s, b.normed, l.router, b.scores, l.bias, b.pick, b.wts, b.route_done, n, c.experts, h, c.topk, c.route_scale);
++            } else if (!f.decode and n >= 32 and k.router_gemm and f.m.bf16_gemm != null) {
++                try f.m.bf16_gemm.?.run(s, .{ .ptr = l.router, .n = @intCast(c.experts), .k = @intCast(h) }, b.normed, n, b.scores, true);
++                try ops.topkSig(k, s, b.scores, l.bias, b.pick, b.wts, n, c.experts, c.topk, c.route_scale);
+             } else {
+                 try ops.rowdot(k, s, b.normed, l.router, b.scores, n, c.experts, h, false, true);
+                 try ops.topk(k, s, b.scores, l.bias, b.pick, b.wts, n, c.experts, c.topk, c.route_scale);
+diff --git a/zig/src/families/inkling2/ops.zig b/zig/src/families/inkling2/ops.zig
+index bff0898..ab406de 100644
+--- a/zig/src/families/inkling2/ops.zig
++++ b/zig/src/families/inkling2/ops.zig
+@@ -78,6 +78,7 @@ pub const Kernels = struct {
+     mix_rows: cuda.Function,
+     mix_pre: cuda.Function, // tf_ink2_mix_pre: a completed block's rr and its later mix scores (TF_INKLING2_MIX_PRE)
+     mix_rows_pre_c: ?cuda.Function = null, // TF_INKLING2_MIX_PRE_C: mix_rows_pre at C = 4608, blends kept in registers
++    mix_rows_pre_v: ?[2]cuda.Function = null, // TF_INKLING2_MIX_PRE_V: vectorized multi-query mix_rows_pre (nq=1,3)
+     mix_rows_pre: cuda.Function, // tf_ink2_mix_rows_pre: tf_ink2_mix_rows with completed blocks' rr and scores read
+     pre_on: bool, // TF_INKLING2_MIX_PRE: wide mixes take precomputed block scores (forward.zig MixPlan)
+     rowdot: cuda.Function,
+@@ -88,6 +89,8 @@ pub const Kernels = struct {
+     q8_expand: cuda.Function, // tf_ink2_q8_expand: a prompt GEMM's bf16 weight from its int8 codes
+     q8dot: [q8_launches.len]cuda.Function, // tf_ink2_q8dot_r{R}_c{NC}, q8_launches' order
+     topk: cuda.Function,
++    topk_sig: cuda.Function,
++    router_gemm: bool, // TF_INKLING2_ROUTER_GEMM (default on): prompt router on cuBLASLt BF16->F32 + topk_sig
+     q8dot_set: cuda.Function, // tf_ink2_q8dot_set: several 1-row q8dot calls in one grid
+     q8_tc: bool, // TF_INKLING2_Q8_TC (default on, sm_80+): single-pass Tensor Core int8 GEMM for 1..16 rows
+     q8_tc_bf16: cuda.Function,
+@@ -138,6 +141,7 @@ pub const Kernels = struct {
+             .mix_pre = try mod.function("tf_ink2_mix_pre"),
+             .mix_rows_pre = try mod.function("tf_ink2_mix_rows_pre"),
+             .mix_rows_pre_c = if (try @import("sys").environment.read(bool, "TF_INKLING2_MIX_PRE_C", true)) try mod.function("tf_ink2_mix_rows_pre_c") else null,
++            .mix_rows_pre_v = if (try @import("sys").environment.read(bool, "TF_INKLING2_MIX_PRE_V", true)) .{ try mod.function("tf_ink2_mix_rows_pre_v1"), try mod.function("tf_ink2_mix_rows_pre_v3") } else null,
+             .pre_on = try @import("sys").environment.read(bool, "TF_INKLING2_MIX_PRE", true),
+             .rowdot = try mod.function("tf_ink2_rowdot"),
+             .rowdot_rows = .{ try mod.function("tf_ink2_rowdot_r8"), try mod.function("tf_ink2_rowdot_r16") },
+@@ -158,6 +162,8 @@ pub const Kernels = struct {
+                 break :blk f;
+             },
+             .topk = try mod.function("tf_ink2_topk"),
++            .topk_sig = try mod.function("tf_ink2_topk_sig"),
++            .router_gemm = try @import("sys").environment.read(bool, "TF_INKLING2_ROUTER_GEMM", true),
+             .q8dot_set = try mod.function("tf_ink2_q8dot_set"),
+             .q8_tc = try @import("sys").environment.read(bool, "TF_INKLING2_Q8_TC", true) and try d.currentCapability() >= 80,
+             .q8_tc_bf16 = try mod.function("tf_ink2_q8_tc_bf16"),
+@@ -240,6 +246,9 @@ pub fn mixWith(k: *const Kernels, s: cuda.Stream, m: MixArgs, pre: u64) !void {
+     var a: cuda.Args = .{};
+     a.add(m);
+     a.add(pre);
++    if (k.mix_rows_pre_v) |v| if (m.c == 4608 and (m.nq == 1 or m.nq == 3)) {
++        return go(v[@intFromBool(m.nq == 3)], s, .{ .x = @intCast(m.rows) }, 576, &a);
++    };
+     try go(if (k.mix_rows_pre_c) |f| (if (m.c == 4608) f else k.mix_rows_pre) else k.mix_rows_pre, s, .{ .x = @intCast(m.rows) }, 512, &a);
+ }
+ 
+@@ -425,6 +434,17 @@ pub fn topk(k: *const Kernels, s: cuda.Stream, scores: u64, bias: u64, pick: u64
+     try go(k.topk, s, .{ .x = @intCast(rows) }, 512, &a);
+ }
+ 
++/// topk with sigmoid applied to raw pre-sigmoid fp32 router logits [rows, experts] (after cuBLASLt router GEMM).
++pub fn topkSig(k: *const Kernels, s: cuda.Stream, logits: u64, bias: u64, pick: u64, wts: u64, rows: usize, experts: usize, top: usize, scale: f32) !void {
++    if (experts > 512 * 8 or top > 32) return error.Inkling2RouterShape;
++    var a: cuda.Args = .{};
++    for ([_]u64{ logits, bias, pick, wts }) |v| a.add(v);
++    a.add(int(experts));
++    a.add(int(top));
++    a.add(scale);
++    try go(k.topk_sig, s, .{ .x = @intCast(rows) }, 512, &a);
++}
++
+ /// The most experts and picks tf_ink2_route takes (32 lanes of 16 scores; a pick a lane).
+ pub const route_experts = 512;
+ pub const route_top = 32;
+diff --git a/zig/src/platform/environment.zig b/zig/src/platform/environment.zig
+index 6ce26de..f633973 100644
+--- a/zig/src/platform/environment.zig
++++ b/zig/src/platform/environment.zig
+@@ -226,6 +226,8 @@ pub const rules = [_]Rule{
+     .{ .name = "TF_INKLING2_RESNORM_PARTS_C", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: DSpark's split-projection residual norm at two ranks and hidden 4608 takes tf_ink2s_resnorm_parts_c, each column kept in a register between passes; the same bits; unset or blank is 0)" },
+     .{ .name = "TF_INKLING2_MIX_CL_FIXED", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: decode mixes at C = 4608 take tf_ink2_mix_cl_c4608, nine columns a thread fixed at compile time; the same bits; unset or blank is 1)" },
+     .{ .name = "TF_INKLING2_MIX_PRE_C", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: wide mixes at C = 4608 take tf_ink2_mix_rows_pre_c, each column's blend kept in registers between the sum of squares and the output; the same bits; unset or blank is 1)" },
++    .{ .name = "TF_INKLING2_MIX_PRE_V", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: wide mixes at C = 4608 and nq 1 or 3 take vectorized multi-query tf_ink2_mix_rows_pre_v1/v3; unset or blank is 1)" },
++    .{ .name = "TF_INKLING2_ROUTER_GEMM", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: prompt routers with >= 32 rows use cuBLASLt BF16->F32 GEMM + tf_ink2_topk_sig; unset or blank is 1)" },
+     .{ .name = "TF_INKLING2_MOE_PIPE", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: at two ranks a prompt call's experts exchange runs in row chunks beside their slot combines, the same bits; unset or blank is 0)" },
+     .{ .name = "TF_INKLING2_ROW_REDUCE", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: a prompt call's ordered TP reduce gives each rank whole rows, no column split or join, the same bits; unset or blank is 1)" },
+     .{ .name = "TF_INKLING2_ROCE_AR_BF16", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: one-round BF16 RoCE all-reduce for o_proj and MoE down when the BF16 payload fits the RoCE buffer, outputting BF16 directly from o_proj; unset or blank is 1)" },

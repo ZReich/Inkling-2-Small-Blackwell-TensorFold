@@ -1,0 +1,1073 @@
+From 76730ac4cb3888775a308bbc125bf5bd73103a34 Mon Sep 17 00:00:00 2001
+From: MiaAI-Lab <MiaAI-Lab@users.noreply.github.com>
+Date: Tue, 1 Dec 2026 14:00:25 +0200
+Subject: [PATCH] inkling2: paged/pooled global int4 KV cache and DSpark paged
+ global KV (TF_INKLING2_GLOBAL_POOL_TOKENS)
+
+---
+ zig/kernels/cuda/inkling2/attention.cu        |  63 +++++---
+ zig/kernels/cuda/inkling2/mtp.cu              |  25 ++-
+ zig/kernels/cuda/inkling2/prompt_attention.cu |  26 +--
+ zig/src/families/inkling2/dspark.zig          | 151 ++++++++++++++++--
+ zig/src/families/inkling2/engine.zig          |  15 ++
+ zig/src/families/inkling2/follow.zig          |   3 +-
+ zig/src/families/inkling2/forward.zig         | 146 +++++++++++++++--
+ zig/src/families/inkling2/kernels.zig         |  30 +++-
+ zig/src/platform/environment.zig              |   1 +
+ 9 files changed, 395 insertions(+), 65 deletions(-)
+
+diff --git a/zig/kernels/cuda/inkling2/attention.cu b/zig/kernels/cuda/inkling2/attention.cu
+index 21a65c4..1b222de 100644
+--- a/zig/kernels/cuda/inkling2/attention.cu
++++ b/zig/kernels/cuda/inkling2/attention.cu
+@@ -76,7 +76,8 @@ template <bool KV8, bool KV4>
+ __device__ __forceinline__ void kvRow(float* x, int lane, bool key, int h, int pos, const Seg& s,
+                                       uint16_t* __restrict__ kc, uint16_t* __restrict__ vc, int ring, float qk_clip,
+                                       float eps, float* __restrict__ ksc, float* __restrict__ vsc,
+-                                      __half* __restrict__ ksc4, __half* __restrict__ vsc4) {
++                                      __half* __restrict__ ksc4, __half* __restrict__ vsc4,
++                                      int kv_heads = 0, const int* __restrict__ pt = nullptr, int max_pages = 0) {
+     if (key) {
+         clip(x, qk_clip);
+     } else {
+@@ -87,7 +88,9 @@ __device__ __forceinline__ void kvRow(float* x, int lane, bool key, int h, int p
+     if constexpr (KV4) {
+         for (int i = 0; i < 4; ++i) x[i] = bf(tobf(x[i]));
+         kv4::hadamard(x, lane);
+-        const size_t e = static_cast<size_t>(s.off) + slot * kDim + lane * 4;
++        const size_t e = pt ? (((static_cast<size_t>(pt[s.pad * max_pages + (pos >> 10)]) * kv_heads + h) << 10) +
++                               (pos & 1023)) * kDim + lane * 4
++                            : static_cast<size_t>(s.off) + slot * kDim + lane * 4;
+         kv4::store(x, lane, reinterpret_cast<uint8_t*>(key ? kc : vc) + e / 2, (key ? ksc4 : vsc4) + e / 32);
+     } else if constexpr (KV8) {
+         float amax = 0.0f;
+@@ -125,7 +128,8 @@ __device__ __forceinline__ void prepRow(const uint16_t* q_raw, const uint16_t* k
+                                         uint16_t* __restrict__ vc, int heads, int kv_heads, int ring, int global,
+                                         float qk_clip, float rel_clip, float floor_pos, float alpha, float eps,
+                                         float* __restrict__ ksc, float* __restrict__ vsc,
+-                                        __half* __restrict__ ksc4 = nullptr, __half* __restrict__ vsc4 = nullptr) {
++                                        __half* __restrict__ ksc4 = nullptr, __half* __restrict__ vsc4 = nullptr,
++                                        const int* __restrict__ pt = nullptr, int max_pages = 0) {
+ 
+     const int row = blockIdx.x, y = blockIdx.y, lane = threadIdx.x;
+     const int pos = rpos[row];
+@@ -158,7 +162,8 @@ __device__ __forceinline__ void prepRow(const uint16_t* q_raw, const uint16_t* k
+     const int h = key ? y - heads : y - heads - kv_heads;
+     const uint16_t* src = (key ? k_raw : v_raw) + (static_cast<size_t>(row) * kv_heads + h) * kDim;
+     for (int i = 0; i < 4; ++i) x[i] = bf(src[lane * 4 + i]);
+-    kvRow<KV8, KV4>(x, lane, key, h, pos, segs[rseg[row]], kc, vc, ring, qk_clip, eps, ksc, vsc, ksc4, vsc4);
++    kvRow<KV8, KV4>(x, lane, key, h, pos, segs[rseg[row]], kc, vc, ring, qk_clip, eps, ksc, vsc, ksc4, vsc4, kv_heads,
++                    pt, max_pages);
+ }
+ 
+ // A decode call's K and V short convs (ops.cu's tf_ink2_conv at mode 0 on fp32 rows, one part, no input rounding)
+@@ -192,12 +197,13 @@ __device__ __forceinline__ void prepConvRow(const uint16_t* q_raw, const uint16_
+                                             int kv_heads, int ring, int global, float qk_clip, float rel_clip,
+                                             float floor_pos, float alpha, float eps, float* __restrict__ ksc,
+                                             float* __restrict__ vsc, __half* __restrict__ ksc4,
+-                                            __half* __restrict__ vsc4, const ConvPrep& cp) {
++                                            __half* __restrict__ vsc4, const ConvPrep& cp,
++                                            const int* __restrict__ pt = nullptr, int max_pages = 0) {
+     const int y = blockIdx.y, lane = threadIdx.x;
+     if (y < heads) {
+         prepRow<KV8, KV4>(q_raw, k_raw, v_raw, rel_raw, q_scale, rel_scale, rpos, rseg, segs, q_out, rel_out, kc, vc,
+                           heads, kv_heads, ring, global, qk_clip, rel_clip, floor_pos, alpha, eps, ksc, vsc, ksc4,
+-                          vsc4);
++                          vsc4, pt, max_pages);
+         return;
+     }
+     if (static_cast<int>(blockIdx.x) >= cp.n_streams) return;
+@@ -244,7 +250,8 @@ __device__ __forceinline__ void prepConvRow(const uint16_t* q_raw, const uint16_
+             h1[i] = h2[i];
+             h2[i] = xin;
+         }
+-        kvRow<KV8, KV4>(x, lane, key, h, rpos[t], segs[rseg[t]], kc, vc, ring, qk_clip, eps, ksc, vsc, ksc4, vsc4);
++        kvRow<KV8, KV4>(x, lane, key, h, rpos[t], segs[rseg[t]], kc, vc, ring, qk_clip, eps, ksc, vsc, ksc4, vsc4,
++                        kv_heads, pt, max_pages);
+     }
+     for (int i = 0; i < 4; ++i) {
+         st[c0 + i] = h0[i];
+@@ -279,8 +286,9 @@ extern "C" __global__ void tf_ink2_prep8(TF_INK2_PREP_ARGS, float* __restrict__
+ }
+ 
+ // tf_ink2_prep into int4 caches with their fp16 group scales, q rotated by H (--kv-cache int4).
+-extern "C" __global__ void tf_ink2_prep4(TF_INK2_PREP_ARGS, __half* __restrict__ ksc, __half* __restrict__ vsc) {
+-    ink2::prepRow<false, true>(TF_INK2_PREP_PASS, nullptr, nullptr, ksc, vsc);
++extern "C" __global__ void tf_ink2_prep4(TF_INK2_PREP_ARGS, __half* __restrict__ ksc, __half* __restrict__ vsc,
++                                         const int* __restrict__ pt, int max_pages) {
++    ink2::prepRow<false, true>(TF_INK2_PREP_PASS, nullptr, nullptr, ksc, vsc, pt, max_pages);
+ }
+ 
+ // tf_ink2_prep{,8,4} with the decode call's K and V convs fused in (prepConvRow): grid x max(rows, n_streams).
+@@ -297,9 +305,9 @@ extern "C" __global__ void tf_ink2_prep_conv8(TF_INK2_PREP_ARGS, float* __restri
+ }
+ 
+ extern "C" __global__ void tf_ink2_prep_conv4(TF_INK2_PREP_ARGS, __half* __restrict__ ksc, __half* __restrict__ vsc,
+-                                              const ink2::ConvPrep cp) {
++                                              const ink2::ConvPrep cp, const int* __restrict__ pt, int max_pages) {
+     tf_pdl::enter();
+-    ink2::prepConvRow<false, true>(TF_INK2_PREP_PASS, nullptr, nullptr, ksc, vsc, cp);
++    ink2::prepConvRow<false, true>(TF_INK2_PREP_PASS, nullptr, nullptr, ksc, vsc, cp, pt, max_pages);
+ }
+ 
+ // tab[row, head, d] = bf16(rel[row, head, :] . proj[:, d]) for d < 1024, fp32 sums in tap order (rel_logits_proj).
+@@ -356,7 +364,8 @@ __device__ __forceinline__ void attnTile(const uint16_t* q, const uint16_t* kc,
+                                          const __half* vsc4 = nullptr,
+                                          const uint16_t* rel = nullptr, const uint16_t* proj = nullptr,
+                                          uint16_t (*rs)[kRel + 2] = nullptr, uint16_t (*ps)[kRelSpan] = nullptr,
+-                                         uint16_t (*bs)[kKeys + 2] = nullptr) {
++                                         uint16_t (*bs)[kKeys + 2] = nullptr, const int* __restrict__ pt = nullptr,
++                                         int max_pages = 0) {
+     const int2 tile = tiles[blockIdx.x];
+     const Seg s = segs[tile.x];
+     const int group = heads / kv_heads;
+@@ -515,14 +524,17 @@ __device__ __forceinline__ void attnTile(const uint16_t* q, const uint16_t* kc,
+             Code kr[kPer], vr[kPer];
+             Scale kq[kPer], vq[kPer];
+             auto fetch = [&](int kt) {
+-                const size_t slot0 = static_cast<size_t>(kt % ring);
++                const size_t tile_base =
++                    (KV4 && pt) ? (((static_cast<size_t>(pt[s.pad * max_pages + (kt >> 10)]) * kv_heads + kvh) << 10) +
++                                   (kt & 1023)) * kDim
++                                : head_base + static_cast<size_t>(kt % ring) * kDim;
+ #pragma unroll
+                 for (int j = 0; j < kPer; ++j) {
+                     const int e = threadIdx.x + j * 128;
+                     const int key = e >> 4, col = (e & 15) * 8;
+                     const int kp = kt + key;
+                     if (kp >= k_lo && kp <= k_hi) {
+-                        const size_t at = head_base + (slot0 + key) * kDim + col;
++                        const size_t at = tile_base + static_cast<size_t>(key) * kDim + col;
+                         if constexpr (KV4) {
+                             kr[j] = *reinterpret_cast<const uint32_t*>(reinterpret_cast<const uint8_t*>(kc) + at / 2);
+                             vr[j] = *reinterpret_cast<const uint32_t*>(reinterpret_cast<const uint8_t*>(vc) + at / 2);
+@@ -603,13 +615,16 @@ __device__ __forceinline__ void attnTile(const uint16_t* q, const uint16_t* kc,
+         } else {
+             for (int kt = kt0; kt <= k_hi; kt += kKeys) {
+                 __syncthreads();
+-                const size_t slot0 = static_cast<size_t>(kt % ring);
++                const size_t tile_base =
++                    (KV4 && pt) ? (((static_cast<size_t>(pt[s.pad * max_pages + (kt >> 10)]) * kv_heads + kvh) << 10) +
++                                   (kt & 1023)) * kDim
++                                : head_base + static_cast<size_t>(kt % ring) * kDim;
+                 for (int e = threadIdx.x; e < kKeys * (kDim / 8); e += 128) {
+                     const int key = e >> 4, col = (e & 15) * 8;
+                     const int kp = kt + key;
+                     uint4 kv = make_uint4(0, 0, 0, 0), vv = make_uint4(0, 0, 0, 0);
+                     if (kp >= k_lo && kp <= k_hi) {
+-                        const size_t at = head_base + (slot0 + key) * kDim + col;
++                        const size_t at = tile_base + static_cast<size_t>(key) * kDim + col;
+                         if constexpr (KV4) {
+                             kv = kv4::deq8(reinterpret_cast<const uint8_t*>(kc), ksc4, at);
+                             vv = kv4::deq8(reinterpret_cast<const uint8_t*>(vc), vsc4, at);
+@@ -700,13 +715,14 @@ extern "C" __global__ void __launch_bounds__(128)
+                   const uint16_t* tab, const Seg* segs, const int2* tiles,
+                   float* __restrict__ part_o, float2* __restrict__ part_ml, int heads, int kv_heads, int ring,
+                   int window, int chunk, int c0, int chunks, float scale, int split, const __half* ksc,
+-                  const __half* vsc) {
++                  const __half* vsc, const int* pt, int max_pages) {
+     using namespace ink2;
+     tf_pdl::enter();
+     __shared__ __align__(16) uint16_t ks[kKeys * kPad];
+     __shared__ __align__(16) uint16_t vs[kKeys * kPad];
+     attnTile<false, false, true>(q, kc, vc, tab, segs, tiles, part_o, part_ml, heads, kv_heads, ring, window, chunk,
+-                                 c0, chunks, scale, split, ks, vs, nullptr, nullptr, ksc, vsc);
++                                 c0, chunks, scale, split, ks, vs, nullptr, nullptr, ksc, vsc, nullptr, nullptr,
++                                 nullptr, nullptr, nullptr, pt, max_pages);
+ }
+ 
+ // tf_ink2_attn{,8,4} with each next K/V tile's loads in flight while the current one is summed (TF_INKLING2_ATTN_DB):
+@@ -744,13 +760,14 @@ extern "C" __global__ void __launch_bounds__(128)
+                      const uint16_t* tab, const Seg* segs, const int2* tiles,
+                      float* __restrict__ part_o, float2* __restrict__ part_ml, int heads, int kv_heads, int ring,
+                      int window, int chunk, int c0, int chunks, float scale, int split,
+-                     const __half* ksc, const __half* vsc) {
++                     const __half* ksc, const __half* vsc, const int* pt, int max_pages) {
+     using namespace ink2;
+     tf_pdl::enter();
+     __shared__ __align__(16) uint16_t ks[kKeys * kPad];
+     __shared__ __align__(16) uint16_t vs[kKeys * kPad];
+     attnTile<false, false, true, true>(q, kc, vc, tab, segs, tiles, part_o, part_ml, heads, kv_heads, ring, window,
+-                                       chunk, c0, chunks, scale, split, ks, vs, nullptr, nullptr, ksc, vsc);
++                                       chunk, c0, chunks, scale, split, ks, vs, nullptr, nullptr, ksc, vsc, nullptr,
++                                       nullptr, nullptr, nullptr, nullptr, pt, max_pages);
+ }
+ 
+ // tf_ink2_attn_db4 for sliding prompt calls without a bias table (TF_INKLING2_REL_FUSED): rel [rows x heads][16] and
+@@ -806,12 +823,14 @@ extern "C" __global__ void __launch_bounds__(128)
+                        const uint16_t* __restrict__ vc, const uint16_t* __restrict__ tab, const Seg* __restrict__ segs,
+                        const int2* __restrict__ tiles, float* __restrict__ part_o, float2* __restrict__ part_ml,
+                        int heads, int kv_heads, int ring, int chunk, int c0, int chunks, float scale,
+-                       const __half* __restrict__ ksc, const __half* __restrict__ vsc) {
++                       const __half* __restrict__ ksc, const __half* __restrict__ vsc,
++                       const int* __restrict__ pt, int max_pages) {
+     using namespace ink2;
+     __shared__ __align__(16) uint16_t ks[kKeys * kPad];
+     __shared__ __align__(16) uint16_t vs[kKeys * kPad];
+     attnTile<true, false, true>(q, kc, vc, tab, segs, tiles, part_o, part_ml, heads, kv_heads, ring, 0, chunk, c0,
+-                                chunks, scale, 0, ks, vs, nullptr, nullptr, ksc, vsc);
++                                chunks, scale, 0, ks, vs, nullptr, nullptr, ksc, vsc, nullptr, nullptr, nullptr,
++                                nullptr, nullptr, pt, max_pages);
+ }
+ 
+ namespace ink2 {
+diff --git a/zig/kernels/cuda/inkling2/mtp.cu b/zig/kernels/cuda/inkling2/mtp.cu
+index 68ed80c..45bd1da 100644
+--- a/zig/kernels/cuda/inkling2/mtp.cu
++++ b/zig/kernels/cuda/inkling2/mtp.cu
+@@ -122,7 +122,7 @@ extern "C" __global__ void __launch_bounds__(256) tf_ink2s_fuse(const uint16_t*
+ extern "C" __global__ void __launch_bounds__(128) tf_ink2s_ctx_kv(const uint16_t* __restrict__ k, const uint16_t* __restrict__ v,
+                                                                   int ld, const uint16_t* __restrict__ w, uint16_t* __restrict__ kc,
+                                                                   uint16_t* __restrict__ vc, int kvw, int base, int ring, float eps,
+-                                                                  float theta) {
++                                                                  float theta, const int* __restrict__ pt, int max_pages, int slot) {
+     using namespace ink2s;
+     __shared__ float sh[32];
+     __shared__ float y[kD];
+@@ -135,7 +135,8 @@ extern "C" __global__ void __launch_bounds__(128) tf_ink2s_ctx_kv(const uint16_t
+     const int pos = base + row;
+     const float a = angle(d, pos, theta), cs = cosf(a), sn = sinf(a);
+     const float o = d < 64 ? y[d] * cs - y[d + 64] * sn : y[d - 64] * sn + y[d] * cs;
+-    const size_t at = static_cast<size_t>(pos % ring) * kvw + h * kD + d;
++    const int ppos = pt ? pt[slot * max_pages + (pos >> 10)] * kChunk + (pos & (kChunk - 1)) : (pos % ring);
++    const size_t at = static_cast<size_t>(ppos) * kvw + h * kD + d;
+     kc[at] = tobf(o);
+     vc[at] = v[src];
+ }
+@@ -180,7 +181,8 @@ extern "C" __global__ void __launch_bounds__(256) tf_ink2s_resnorm(const uint16_
+ extern "C" __global__ void __launch_bounds__(128) tf_ink2s_block_qkv(const uint16_t* __restrict__ qkv, int ld, const uint16_t* __restrict__ qw,
+                                                                      const uint16_t* __restrict__ kw, uint16_t* __restrict__ qo,
+                                                                      uint16_t* __restrict__ kc, uint16_t* __restrict__ vc, int hq, int hk,
+-                                                                     int anchor, int ring, float eps, float theta) {
++                                                                     int anchor, int ring, float eps, float theta,
++                                                                     const int* __restrict__ pt, int max_pages, int slot) {
+     using namespace ink2s;
+     __shared__ float sh[32];
+     __shared__ float y[kD];
+@@ -199,7 +201,8 @@ extern "C" __global__ void __launch_bounds__(128) tf_ink2s_block_qkv(const uint1
+         qo[(static_cast<size_t>(row) * hq + j) * kD + d] = tobf(o);
+         return;
+     }
+-    const size_t at = (static_cast<size_t>(pos % ring) * hk + j) * kD + d;
++    const int ppos = pt ? pt[slot * max_pages + (pos >> 10)] * kChunk + (pos & (kChunk - 1)) : (pos % ring);
++    const size_t at = (static_cast<size_t>(ppos) * hk + j) * kD + d;
+     kc[at] = tobf(o);
+     vc[at] = x[(hq + hk + j) * kD + d];
+ }
+@@ -212,6 +215,9 @@ struct AttnArgs {
+     float* pml;  // fp32 [chunks][T * hq][2]: max, total
+     int T, hq, hk, ring, lo, hi, c0;
+     float scale;
++    const int* pt;
++    int max_pages;
++    int slot;
+ };
+ 
+ // A block's rows against keys [lo, hi], unmasked (the block sees itself whole); a 1,024-key chunk and a key head a
+@@ -226,6 +232,7 @@ extern "C" __global__ void __launch_bounds__(256) tf_ink2s_attn(AttnArgs a) {
+     const int j = blockIdx.y, c = a.c0 + blockIdx.x, tid = threadIdx.x;
+     const int g = a.hq / a.hk, nq = a.T * g, nqt = a.T * a.hq;
+     const int k0 = max(a.lo, c * kChunk), k1 = min(a.hi + 1, (c + 1) * kChunk);
++    const int pbase = a.pt ? a.pt[a.slot * a.max_pages + c] * kChunk : -1;
+     for (int idx = tid; idx < nq * kD; idx += blockDim.x) {
+         const int qi = idx / kD, d = idx % kD;
+         sq[qi][d] = bf(a.q[(static_cast<size_t>(qi / g) * a.hq + j * g + qi % g) * kD + d]);
+@@ -243,7 +250,8 @@ extern "C" __global__ void __launch_bounds__(256) tf_ink2s_attn(AttnArgs a) {
+         const int nk = min(kKT, k1 - kt);
+         for (int idx = tid; idx < nk * kD; idx += blockDim.x) {
+             const int kk = idx / kD, dd = idx % kD;
+-            const size_t at = (static_cast<size_t>((kt + kk) % a.ring) * a.hk + j) * kD + dd;
++            const int rpos = pbase >= 0 ? pbase + ((kt + kk) & (kChunk - 1)) : ((kt + kk) % a.ring);
++            const size_t at = (static_cast<size_t>(rpos) * a.hk + j) * kD + dd;
+             sk[kk][dd] = a.kc[at];
+             sv[kk][dd] = a.vc[at];
+         }
+@@ -970,6 +978,7 @@ extern "C" __global__ void __launch_bounds__(256) tf_ink2s_attn_f(AttnArgs a) {
+     const int j = blockIdx.y, c = a.c0 + blockIdx.x, tid = threadIdx.x;
+     const int g = a.hq / a.hk, nq = a.T * g, nqt = a.T * a.hq;
+     const int k0 = max(a.lo, c * kChunk), k1 = min(a.hi + 1, (c + 1) * kChunk);
++    const int pbase = a.pt ? a.pt[a.slot * a.max_pages + c] * kChunk : -1;
+     for (int idx = tid; idx < nq * kD; idx += blockDim.x) {
+         const int qi = idx / kD, d = idx % kD;
+         sq[qi][d] = bf(a.q[(static_cast<size_t>(qi / g) * a.hq + j * g + qi % g) * kD + d]);
+@@ -987,7 +996,8 @@ extern "C" __global__ void __launch_bounds__(256) tf_ink2s_attn_f(AttnArgs a) {
+         const int nk = min(kKT, k1 - kt);
+         for (int idx = tid; idx < nk * kD; idx += blockDim.x) {
+             const int kk = idx / kD, dd = idx % kD;
+-            const size_t at = (static_cast<size_t>((kt + kk) % a.ring) * a.hk + j) * kD + dd;
++            const int rpos = pbase >= 0 ? pbase + ((kt + kk) & (kChunk - 1)) : ((kt + kk) % a.ring);
++            const size_t at = (static_cast<size_t>(rpos) * a.hk + j) * kD + dd;
+             sk[kk][dd] = a.kc[at];
+             sv[kk][dd] = a.vc[at];
+         }
+@@ -1089,6 +1099,7 @@ extern "C" __global__ void __launch_bounds__(96, 3) tf_ink2s_attn_tc(AttnArgs a)
+     const int j = blockIdx.y, c = a.c0 + blockIdx.x;
+     const int grp = a.hq / a.hk, nq = a.T * grp, nqt = a.T * a.hq;
+     const int k0 = max(a.lo, c * ink2s::kChunk), k1 = min(a.hi + 1, (c + 1) * ink2s::kChunk);
++    const int pbase = a.pt ? a.pt[a.slot * a.max_pages + c] * ink2s::kChunk : -1;
+ 
+     uint32_t qr[8][4];
+     const int q0 = warp * 16 + g;
+@@ -1114,7 +1125,7 @@ extern "C" __global__ void __launch_bounds__(96, 3) tf_ink2s_attn_tc(AttnArgs a)
+         for (int idx = tid; idx < KT * D8; idx += 96) {
+             const int kk = idx >> 4, c8 = idx & 15;
+             const bool ok = kk < nk;
+-            const int r = ok ? (kt + kk) % a.ring : 0;
++            const int r = ok ? (pbase >= 0 ? pbase + ((kt + kk) & (ink2s::kChunk - 1)) : (kt + kk) % a.ring) : 0;
+             const uint16_t* src = base + (static_cast<size_t>(r) * a.hk + j) * D + c8 * 8;
+             cp16z(&dst[kk][swz8(kk, c8)], src, ok);
+         }
+diff --git a/zig/kernels/cuda/inkling2/prompt_attention.cu b/zig/kernels/cuda/inkling2/prompt_attention.cu
+index 2b2bef5..d99d0e0 100644
+--- a/zig/kernels/cuda/inkling2/prompt_attention.cu
++++ b/zig/kernels/cuda/inkling2/prompt_attention.cu
+@@ -76,8 +76,11 @@ constexpr int kPack4Bytes = 2 * kPack4Codes + 2 * kPack4Scales;  // 9216 B, 16-b
+ __device__ __forceinline__ void loadPacked4(uint8_t* dst, const uint16_t* __restrict__ kc,
+                                             const uint16_t* __restrict__ vc, const __half* __restrict__ ksc4,
+                                             const __half* __restrict__ vsc4, size_t head_base, int ring, int kt,
+-                                            int k_lo, int k_hi) {
+-    const size_t slot0 = static_cast<size_t>(kt % ring);
++                                            int k_lo, int k_hi, int kv_heads, int kvh, int slot,
++                                            const int* __restrict__ pt, int max_pages) {
++    const size_t tile_base =
++        pt ? (((static_cast<size_t>(pt[slot * max_pages + (kt >> 10)]) * kv_heads + kvh) << 10) + (kt & 1023)) * kDim
++           : head_base + static_cast<size_t>(kt % ring) * kDim;
+     uint8_t* kc_d = dst;
+     uint8_t* vc_d = dst + kPack4Codes;
+     uint8_t* ks_d = dst + 2 * kPack4Codes;
+@@ -89,14 +92,14 @@ __device__ __forceinline__ void loadPacked4(uint8_t* dst, const uint16_t* __rest
+     const int grp = threadIdx.x & 3;
+     const int kp = kt + key;
+     const bool in = kp >= k_lo && kp <= k_hi;
+-    const size_t base = (head_base + (slot0 + key) * kDim) / 2 + grp * 16;
++    const size_t base = (tile_base + static_cast<size_t>(key) * kDim) / 2 + grp * 16;
+     tf_common::cp16z(kc_d + key * 64 + grp * 16, kc_g + base, in);
+     tf_common::cp16z(vc_d + key * 64 + grp * 16, vc_g + base, in);
+-    // 32 threads x 16 B = 512 B (2 keys x 4 half scales per thread; slot0 is a multiple of 64 inside ring)
++    // 32 threads x 16 B = 512 B (2 keys x 4 half scales per thread; kt is a multiple of 64 inside page/ring)
+     if (threadIdx.x < 32) {
+         const int k0 = threadIdx.x * 2;
+         const bool in_s = (kt + k0) <= k_hi && (kt + k0 + 1) >= k_lo;
+-        const size_t sb = (head_base + (slot0 + k0) * kDim) / kv4::kGroup;
++        const size_t sb = (tile_base + static_cast<size_t>(k0) * kDim) / kv4::kGroup;
+         tf_common::cp16z(ks_d + threadIdx.x * 16, ksc4 + sb, in_s);
+         tf_common::cp16z(vs_d + threadIdx.x * 16, vsc4 + sb, in_s);
+     }
+@@ -175,7 +178,8 @@ __device__ __forceinline__ void promptTile(const uint16_t* __restrict__ q, const
+                                            int chunk, int c0, int chunks, float scale, uint16_t* smem,
+                                            const float* __restrict__ ksc, const float* __restrict__ vsc,
+                                            const __half* __restrict__ ksc4 = nullptr,
+-                                           const __half* __restrict__ vsc4 = nullptr) {
++                                           const __half* __restrict__ vsc4 = nullptr,
++                                           const int* __restrict__ pt = nullptr, int max_pages = 0) {
+     const Seg s = segs[0];
+     const int group = heads / kv_heads;
+     const int total = s.n * group;
+@@ -224,7 +228,8 @@ __device__ __forceinline__ void promptTile(const uint16_t* __restrict__ q, const
+     const uint16_t* v16 = vc;
+     uint8_t* pack_base = reinterpret_cast<uint8_t*>(smem + kStage);
+     if constexpr (KV4) {
+-        if (n_tiles > 0) loadPacked4(pack_base, k16, v16, ksc4, vsc4, head_base, ring, b_lo, b_lo, k_hi);
++        if (n_tiles > 0) loadPacked4(pack_base, k16, v16, ksc4, vsc4, head_base, ring, b_lo, b_lo, k_hi, kv_heads, kvh,
++                                     s.pad, pt, max_pages);
+     } else {
+         for (int st = 0; st < kStages - 1; ++st) {
+             if (st < n_tiles) loadTile<KV8, KV4>(smem + st * kStage, smem + st * kStage + kTile, k16, v16, head_base,
+@@ -248,7 +253,7 @@ __device__ __forceinline__ void promptTile(const uint16_t* __restrict__ q, const
+             expandPacked4(smem, smem + kTile, pack_base + (it & 1) * kPack4Bytes, kt, b_lo, k_hi);
+             if (it + 1 < n_tiles) {
+                 loadPacked4(pack_base + ((it + 1) & 1) * kPack4Bytes, k16, v16, ksc4, vsc4, head_base, ring,
+-                            kt + kKeys, b_lo, k_hi);
++                            kt + kKeys, b_lo, k_hi, kv_heads, kvh, s.pad, pt, max_pages);
+             }
+             __syncthreads();  // expanded BF16 ks/vs ready while packed tile it+1 streams in asynchronously
+             ks = smem;
+@@ -386,8 +391,9 @@ extern "C" __global__ void __launch_bounds__(ink2p::kThreads, 1)
+ 
+ // tf_ink2_attn_prompt over int4 caches (q and the partials in the rotated basis; tf_ink2_merge4 rotates back).
+ extern "C" __global__ void __launch_bounds__(ink2p::kThreads, 1)
+-    tf_ink2_attn_prompt4(TF_INK2_PROMPT_ARGS, const __half* __restrict__ ksc, const __half* __restrict__ vsc) {
++    tf_ink2_attn_prompt4(TF_INK2_PROMPT_ARGS, const __half* __restrict__ ksc, const __half* __restrict__ vsc,
++                         const int* __restrict__ pt, int max_pages) {
+     extern __shared__ __align__(16) uint16_t smem[];
+     ink2p::promptTile<false, true>(q, kc, vc, tab, segs, part_o, part_ml, heads, kv_heads, ring, chunk, c0, chunks,
+-                                   scale, smem, nullptr, nullptr, ksc, vsc);
++                                   scale, smem, nullptr, nullptr, ksc, vsc, pt, max_pages);
+ }
+diff --git a/zig/src/families/inkling2/dspark.zig b/zig/src/families/inkling2/dspark.zig
+index 34360d3..228cc58 100644
+--- a/zig/src/families/inkling2/dspark.zig
++++ b/zig/src/families/inkling2/dspark.zig
+@@ -83,7 +83,7 @@ pub const Split = struct {
+ };
+ 
+ /// The drafter steps rank 0 sends the other rank (follow.Kind.draft, the header's depth).
+-pub const Op = enum(u32) { open = 1, reserve, absorb, hold };
++pub const Op = enum(u32) { open = 1, reserve, absorb, hold, release };
+ 
+ /// Words a step's item takes: absorb (slot, source, row, start, rows), hold (slot, anchor, drafts, pending, from).
+ pub const item_words = 5;
+@@ -221,6 +221,9 @@ const AttnArgs = extern struct {
+     hi: i32,
+     c0: i32,
+     scale: f32,
++    pt: u64 = 0,
++    max_pages: i32 = 0,
++    slot: i32 = 0,
+ };
+ 
+ /// One stream's draft state: its rings, the newest f row and the last walk.
+@@ -310,6 +313,16 @@ pub const Drafter = struct {
+     weight_bytes: usize = 0,
+     slots: std.ArrayList(Slot) = .empty,
+     slot_bufs: std.ArrayList(DeviceBuffer) = .empty,
++    pool_pages: usize = 0,
++    max_pages: usize = 0,
++    global_k_pool: u64 = 0,
++    global_v_pool: u64 = 0,
++    pt_slots: usize = 0,
++    page_table_host: []i32 = &.{},
++    page_table_dev: ?DeviceBuffer = null,
++    page_free: []bool = &.{},
++    free_pages: usize = 0,
++    page_table_dirty: bool = false,
+     lanes: std.AutoHashMapUnmanaged(*Stream, LaneState) = .empty,
+     debug: bool = false, // TF_INKLING2_DSPARK_DEBUG: each block's drafts and scales in the log
+     chances_on: bool = false, // TF_INKLING2_DSPARK_CHANCES: each draft's probability (logged with TF_INKLING2_VERIFY_TRACE)
+@@ -479,6 +492,11 @@ pub const Drafter = struct {
+         errdefer gpa.destroy(x);
+         x.* = .{ .gpa = gpa, .d = e.d, .s = e.stream, .target = &e.w, .ops_k = &e.m.ops, .gemm = if (e.m.bf16_gemm) |*g| g else null, .k = try Kernels.load(e.d), .eps = e.c.eps, .theta = mtp.rope_theta, .cap = e.c.logit_softcap, .context = e.capacity, .vocab = e.c.vocab, .valid = e.c.real_vocab, .eng = e, .split = split };
+         errdefer x.deinit();
++        const pool_toks = fw.globalPoolTokens();
++        if (pool_toks > 0) {
++            x.pool_pages = std.math.divCeil(usize, pool_toks, chunk) catch unreachable;
++            x.max_pages = std.math.divCeil(usize, globalRing(x.context), chunk) catch unreachable;
++        }
+         x.debug = try @import("sys").environment.read(bool, "TF_INKLING2_DSPARK_DEBUG", false);
+         x.chances_on = try @import("sys").environment.read(bool, "TF_INKLING2_DSPARK_CHANCES", true);
+         x.grant = x.chances_on and try @import("sys").environment.read(bool, "TF_INKLING2_DSPARK_GRANT", true);
+@@ -729,6 +747,9 @@ pub const Drafter = struct {
+ 
+     pub fn deinit(x: *Drafter) void {
+         x.lanes.deinit(x.gpa);
++        if (x.page_table_dev) |*b| b.free();
++        if (x.page_table_host.len > 0) x.gpa.free(x.page_table_host);
++        if (x.page_free.len > 0) x.gpa.free(x.page_free);
+         for (x.slot_bufs.items) |*b| b.free();
+         x.slot_bufs.deinit(x.gpa);
+         x.slots.deinit(x.gpa);
+@@ -763,20 +784,54 @@ pub const Drafter = struct {
+         return if (x.split) |sp| sp.rank else 0;
+     }
+ 
+-    /// A stream's cache bytes on this rank (split: its key heads' rings).
++    /// A stream's incremental cache bytes on this rank (when pooled, the 2 GiB global pool is already allocated in init).
+     pub fn streamBytes(x: *const Drafter) usize {
++        const kvw = x.part.kv.len() * head_dim;
++        if (x.pool_pages > 0) {
++            return (n_layers - 1) * 2 * local_ring * kvw * 2 + hidden * 2 + 256;
++        }
+         return laneBytesAt(x.context, x.part.kv.len());
+     }
+ 
+     fn reserveSlots(x: *Drafter, streams: u32) !void {
+         const kvw = x.part.kv.len() * head_dim;
++        if (x.pool_pages > 0) {
++            if (x.global_k_pool == 0) {
++                const pool_bytes = x.pool_pages * chunk * kvw * 2;
++                x.global_k_pool = try x.slotAlloc(pool_bytes);
++                x.global_v_pool = try x.slotAlloc(pool_bytes);
++                x.page_free = try x.gpa.alloc(bool, x.pool_pages);
++                @memset(x.page_free, true);
++                x.free_pages = x.pool_pages;
++                std.log.info("Inkling 2 Small DSpark: paged global BF16 KV pool: {d} tokens ({d} pages x {d}, {d:.2} GiB)", .{ x.pool_pages * chunk, x.pool_pages, chunk, @as(f64, @floatFromInt(2 * pool_bytes)) / (1 << 30) });
++            }
++            if (streams > x.pt_slots) {
++                const new_host = try x.gpa.alloc(i32, streams * x.max_pages);
++                @memset(new_host, -1);
++                if (x.page_table_host.len > 0) {
++                    @memcpy(new_host[0..x.page_table_host.len], x.page_table_host);
++                    x.gpa.free(x.page_table_host);
++                }
++                x.page_table_host = new_host;
++                if (x.page_table_dev) |*b| b.free();
++                x.page_table_dev = try DeviceBuffer.alloc(x.d, new_host.len * @sizeOf(i32));
++                x.pt_slots = streams;
++                x.page_table_dirty = true;
++            }
++        }
+         while (x.slots.items.len < streams) {
+             var sl: Slot = .{ .k = undefined, .v = undefined, .rings = undefined, .newest = 0, .walk = 0 };
+             for (0..n_layers) |i| {
+-                sl.rings[i] = if (i == global_layer) globalRing(x.context) else local_ring;
+-                const bytes = sl.rings[i] * kvw * 2;
+-                sl.k[i] = try x.slotAlloc(bytes);
+-                sl.v[i] = try x.slotAlloc(bytes);
++                if (i == global_layer and x.pool_pages > 0) {
++                    sl.rings[i] = globalRing(x.context);
++                    sl.k[i] = x.global_k_pool;
++                    sl.v[i] = x.global_v_pool;
++                } else {
++                    sl.rings[i] = if (i == global_layer) globalRing(x.context) else local_ring;
++                    const bytes = sl.rings[i] * kvw * 2;
++                    sl.k[i] = try x.slotAlloc(bytes);
++                    sl.v[i] = try x.slotAlloc(bytes);
++                }
+             }
+             sl.newest = try x.slotAlloc(hidden * 2);
+             sl.walk = try x.slotAlloc(block * 4);
+@@ -784,6 +839,48 @@ pub const Drafter = struct {
+         }
+     }
+ 
++    fn ensurePagesRange(x: *Drafter, slot: usize, from_tok: usize, end_tok: usize) !void {
++        if (x.pool_pages == 0 or end_tok <= from_tok) return;
++        const p0 = from_tok / chunk;
++        const p1 = @min(x.max_pages, std.math.divCeil(usize, end_tok, chunk) catch unreachable);
++        const row = x.page_table_host[slot * x.max_pages ..][0..x.max_pages];
++        for (p0..p1) |lp| {
++            if (row[lp] >= 0) continue;
++            var found: ?usize = null;
++            for (x.page_free, 0..) |free, pp| {
++                if (free) {
++                    found = pp;
++                    break;
++                }
++            }
++            const pp = found orelse return error.ContextFull;
++            x.page_free[pp] = false;
++            x.free_pages -= 1;
++            row[lp] = @intCast(pp);
++            x.page_table_dirty = true;
++        }
++    }
++
++    fn freeSlotPages(x: *Drafter, slot: usize) void {
++        if (x.pool_pages == 0 or slot >= x.pt_slots) return;
++        const row = x.page_table_host[slot * x.max_pages ..][0..x.max_pages];
++        for (row) |*p| {
++            if (p.* >= 0) {
++                x.page_free[@intCast(p.*)] = true;
++                x.free_pages += 1;
++                p.* = -1;
++                x.page_table_dirty = true;
++            }
++        }
++    }
++
++    fn syncPageTable(x: *Drafter) !void {
++        if (x.pool_pages == 0 or !x.page_table_dirty) return;
++        const dev = x.page_table_dev orelse return;
++        try cuda.copy_source.enqueue(x.d, dev.ptr, std.mem.sliceAsBytes(x.page_table_host), x.s);
++        x.page_table_dirty = false;
++    }
++
+     fn slotAlloc(x: *Drafter, bytes: usize) !u64 {
+         var b = try DeviceBuffer.alloc(x.d, bytes);
+         errdefer b.free();
+@@ -818,6 +915,7 @@ pub const Drafter = struct {
+         for (0..max_batch) |b| x.batch_ms[b] = try x.timed(io, items[0 .. b + 1], .both);
+         const enc = try x.timed(io, items[0..1], .encode);
+         const walk = try x.timed(io, items[0..1], .walk);
++        x.freeSlotPages(0);
+         x.step_ms = x.batch_ms[0] / depth;
+         std.log.info("Inkling 2 Small DSpark: a block takes {d:.2} ms ({d:.2} ms a draft for the depth rule; layers and head {d:.2} ms, walk {d:.2} ms); {d} blocks batched {d:.2} / {d:.2} / {d:.2} ms", .{ x.batch_ms[0], x.step_ms, enc, walk, max_batch, x.batch_ms[1], x.batch_ms[2], x.batch_ms[3] });
+     }
+@@ -857,7 +955,11 @@ pub const Drafter = struct {
+ 
+     fn releaseFn(ptr: *anyopaque, s: *Stream) void {
+         const x = self(ptr);
+-        if (x.lanes.fetchRemove(s)) |e| x.slots.items[e.value.slot].used = false;
++        if (x.lanes.fetchRemove(s)) |e| {
++            x.slots.items[e.value.slot].used = false;
++            x.freeSlotPages(e.value.slot);
++            x.tell(.release, e.value.slot, &.{}) catch {};
++        }
+     }
+ 
+     fn heldFn(ptr: *anyopaque, streams: []const *Stream, out: []const []u32) anyerror!void {
+@@ -924,7 +1026,7 @@ pub const Drafter = struct {
+     }
+ 
+     /// Rows [start, start + rows) of `features` (device bf16 [rows][8][H]) into the stream's five context caches.
+-    fn absorbRows(x: *Drafter, sl: *const Slot, features: u64, start: u64, rows: usize) !void {
++    fn absorbRows(x: *Drafter, sl: *const Slot, slot_idx: usize, features: u64, start: u64, rows: usize) !void {
+         const H = hidden;
+         var a: cuda.Args = .{};
+         for ([_]u64{ features, x.fuse, x.dflare, x.c, sl.newest }) |v| a.add(v);
+@@ -937,6 +1039,7 @@ pub const Drafter = struct {
+         const kvw = hk * head_dim;
+         for (x.layers, 0..) |l, i| {
+             try x.matmul(x.c + i * rows * H * 2, rows, l.ctx, x.kv, true);
++            const paged = i == global_layer and x.pool_pages > 0;
+             var b: cuda.Args = .{};
+             for ([_]u64{ x.kv, x.kv + kvw * 2 }) |v| b.add(v);
+             b.add(@as(i32, @intCast(2 * kvw)));
+@@ -946,16 +1049,23 @@ pub const Drafter = struct {
+             b.add(@as(i32, @intCast(sl.rings[i])));
+             b.add(x.eps);
+             b.add(x.theta);
++            b.add(if (paged) x.page_table_dev.?.ptr else @as(u64, 0));
++            b.add(@as(i32, if (paged) @intCast(x.max_pages) else 0));
++            b.add(@as(i32, if (paged) @intCast(slot_idx) else 0));
+             try go(x.k.ctx_kv, x.s, .{ .x = @intCast(rows), .y = @intCast(hk) }, head_dim, &b);
+         }
+     }
+ 
+     /// Committed rows [start, start + rows) at `features` into the slot's caches, absorb_rows a pass.
+-    fn absorbAll(x: *Drafter, sl: *const Slot, features: u64, start: u64, rows: usize) !void {
++    fn absorbAll(x: *Drafter, sl: *const Slot, slot_idx: usize, features: u64, start: u64, rows: usize) !void {
++        if (x.pool_pages > 0) {
++            try x.ensurePagesRange(slot_idx, @intCast(start), @intCast(start + rows));
++            try x.syncPageTable();
++        }
+         var done: usize = 0;
+         while (done < rows) {
+             const n = @min(absorb_rows, rows - done);
+-            try x.absorbRows(sl, features + done * row_bytes, start + done, n);
++            try x.absorbRows(sl, slot_idx, features + done * row_bytes, start + done, n);
+             done += n;
+         }
+     }
+@@ -1007,7 +1117,11 @@ pub const Drafter = struct {
+                     std.log.err("Inkling 2 Small DSpark: rank {d}: absorb item {d} (slot {d}, source {d}, row {d}, start {d}, rows {d}) past its buffer ({d} rows) or the context ({d})", .{ r, i, w[0], w[1], w[2], w[3], rows, buf.len / row_bytes, x.context });
+                     return error.BadStep;
+                 }
+-                try x.absorbAll(&x.slots.items[w[0]], buf.ptr + @as(u64, w[2]) * row_bytes, w[3], rows);
++                try x.absorbAll(&x.slots.items[w[0]], w[0], buf.ptr + @as(u64, w[2]) * row_bytes, w[3], rows);
++            },
++            .release => {
++                try x.haveSlot(@intCast(a), op);
++                x.freeSlotPages(@intCast(a));
+             },
+             .hold => {
+                 if (n == 0 or n > max_batch) {
+@@ -1057,7 +1171,7 @@ pub const Drafter = struct {
+                 words[nw..][0..item_words].* = .{ @intCast(l.slot), src[0], src[1], @intCast(item.start), @intCast(f.rows) };
+                 nw += item_words;
+             }
+-            try x.absorbAll(sl, f.buffer + f.offset, item.start, f.rows);
++            try x.absorbAll(sl, l.slot, f.buffer + f.offset, item.start, f.rows);
+             if (x.debug) try x.logFeatures(f.buffer + f.offset + (f.rows - 1) * row_bytes, item.start + f.rows - 1, item.follow);
+             if (x.chances_on and @import("lanes.zig").trace()) std.log.info("dspark absorb slot={d} rows={d}", .{ l.slot, f.rows });
+             l.end = item.start + f.rows; // rows past a rewound end are rewritten in place
+@@ -1153,11 +1267,19 @@ pub const Drafter = struct {
+         const qw = hq * head_dim;
+         const ni = x.part.inter.len();
+         const ld = qw + 2 * hk * head_dim;
++        if (x.pool_pages > 0) {
++            for (items) |it| try x.ensurePagesRange(it.l.slot, @intCast(it.l.from), @intCast(it.anchor + block));
++            try x.syncPageTable();
++        }
+         for (x.layers, 0..) |ly, i| {
+             try x.matmul(x.x, T, ly.qkv, x.qkv, true);
++            const paged = i == global_layer and x.pool_pages > 0;
+             for (items, 0..) |it, b| {
+                 const anchor = it.anchor;
+                 const hi: usize = @intCast(anchor + block - 1);
++                const pt_ptr: u64 = if (paged) x.page_table_dev.?.ptr else 0;
++                const mp: i32 = if (paged) @intCast(x.max_pages) else 0;
++                const sl_id: i32 = if (paged) @intCast(it.l.slot) else 0;
+                 var bq: cuda.Args = .{};
+                 bq.add(x.qkv + b * block * ld * 2);
+                 bq.add(@as(i32, @intCast(ld)));
+@@ -1168,6 +1290,9 @@ pub const Drafter = struct {
+                 bq.add(@as(i32, @intCast(it.sl.rings[i])));
+                 bq.add(x.eps);
+                 bq.add(x.theta);
++                bq.add(pt_ptr);
++                bq.add(mp);
++                bq.add(sl_id);
+                 try go(x.k.block_qkv, x.s, .{ .x = block, .y = @intCast(hq + hk) }, head_dim, &bq);
+                 // keys: the committed context (a sliding layer's last window of it) and the block itself
+                 const local = i != global_layer;
+@@ -1175,7 +1300,7 @@ pub const Drafter = struct {
+                 if (local and anchor > window) lo = @max(lo, @as(usize, @intCast(anchor)) - window);
+                 const c0 = lo / chunk;
+                 const nc = hi / chunk - c0 + 1;
+-                const aa: AttnArgs = .{ .q = x.q + b * block * qw * 2, .kc = it.sl.k[i], .vc = it.sl.v[i], .po = x.po, .pml = x.pml, .T = block, .hq = @intCast(hq), .hk = @intCast(hk), .ring = @intCast(it.sl.rings[i]), .lo = @intCast(lo), .hi = @intCast(hi), .c0 = @intCast(c0), .scale = 1.0 / @sqrt(@as(f32, head_dim)) };
++                const aa: AttnArgs = .{ .q = x.q + b * block * qw * 2, .kc = it.sl.k[i], .vc = it.sl.v[i], .po = x.po, .pml = x.pml, .T = block, .hq = @intCast(hq), .hk = @intCast(hk), .ring = @intCast(it.sl.rings[i]), .lo = @intCast(lo), .hi = @intCast(hi), .c0 = @intCast(c0), .scale = 1.0 / @sqrt(@as(f32, head_dim)), .pt = pt_ptr, .max_pages = mp, .slot = sl_id };
+                 var c: cuda.Args = .{};
+                 c.add(aa);
+                 // TF_INKLING2_DSPARK_ATTN_TC: Tensor Core hold attention for <= 48 query rows a key head (6x-13x faster)
+diff --git a/zig/src/families/inkling2/engine.zig b/zig/src/families/inkling2/engine.zig
+index a51d393..8d01ab0 100644
+--- a/zig/src/families/inkling2/engine.zig
++++ b/zig/src/families/inkling2/engine.zig
+@@ -415,6 +415,8 @@ pub const Engine = struct {
+         if (start == 0) try st.clearSlot(&e.c, e.d, e.slot, e.stream) else if (start != st.pos[e.slot]) return error.BadChunk;
+         e.states.overwrite(e.slot, start); // states on this slot past `start` lose their rows to this pass
+         const end = @min(ids.len, start + rows);
++        try st.ensurePages(e.slot, end + window_rows, &e.states);
++        try st.syncPageTable(e.stream);
+         var f = e.forward(&e.bp, e.shape_p);
+         f.last_logits = true;
+         // a deep call's global layers attend in query stripes; only past even that does a call take fewer rows
+@@ -463,6 +465,8 @@ pub const Engine = struct {
+             items[i] = .{ .slot = p.slot, .ids = ids[rows..][0..p.ids.len] };
+             rows += p.ids.len;
+         }
++        for (parts) |p| try st.ensurePages(p.slot, st.pos[p.slot] + p.ids.len + window_rows, &e.states);
++        try st.syncPageTable(e.stream);
+         const all_greedy = blk: {
+             for (parts) |p| if (e.seqs[p.slot].sampling != null) break :blk false;
+             break :blk true;
+@@ -606,6 +610,17 @@ pub const Engine = struct {
+     /// The bound slot restored to state `id` (it must be the state's slot, still holding its rows).
+     pub fn restoreState(e: *Engine, id: u64) !void {
+         try e.states.restore(e.d, e.stream, &e.c, &e.st.?, e.slot, id);
++        if (e.st.?.pool_pages > 0 and e.slot < e.st.?.slots) e.st.?.slot_active[e.slot] = true;
++    }
++
++    /// A stream left the rounds: mark its slot inactive and return its global pages if no kept state needs them.
++    pub fn releaseSlot(e: *Engine, slot: usize) void {
++        if (e.st) |*st| {
++            if (st.pool_pages > 0 and slot < st.slots) {
++                st.slot_active[slot] = false;
++                if (e.states.on(slot) == 0) st.freeSlotPages(slot);
++            }
++        }
+     }
+ 
+     pub fn dropState(e: *Engine, id: u64) void {
+diff --git a/zig/src/families/inkling2/follow.zig b/zig/src/families/inkling2/follow.zig
+index 9b789e8..3e31bac 100644
+--- a/zig/src/families/inkling2/follow.zig
++++ b/zig/src/families/inkling2/follow.zig
+@@ -212,6 +212,7 @@ pub const Leader = struct {
+     pub fn release(x: *Leader, slot: u32) !void {
+         try x.e.bind(slot);
+         try x.send(.{ .kind = @backingInt(Kind.release) }, &.{});
++        x.e.releaseSlot(slot);
+     }
+ 
+     pub fn begin(x: *Leader, s: ?sampler.Sampling) !void {
+@@ -378,7 +379,7 @@ pub fn follow(e: *Engine, link: *Link, ctx: *Ctx) !void {
+                 var i: usize = 0;
+                 while (i + 1 < step.ids.len) : (i += 2) try e.keepRows(step.ids[i], step.ids[i + 1]);
+             },
+-            .release => {},
++            .release => e.releaseSlot(h.slot),
+             .save => try e.keepAs(h.a, @intCast(h.seed)),
+             .drop => {
+                 var i: usize = 0;
+diff --git a/zig/src/families/inkling2/forward.zig b/zig/src/families/inkling2/forward.zig
+index a517b41..9683e55 100644
+--- a/zig/src/families/inkling2/forward.zig
++++ b/zig/src/families/inkling2/forward.zig
+@@ -356,12 +356,28 @@ pub fn stride(c: *const cfg.Config, last_pos: usize) u32 {
+     return @max(kernels.slotsFor(sl, 1), kernels.chunks(last_pos, kernels.global_chunk));
+ }
+ 
++pub const page_tokens: usize = 1024;
++
++/// Total pooled global KV tokens shared across all slots when KV_DTYPE=int4 (0: legacy contiguous per-slot global KV).
++pub fn globalPoolTokens() usize {
++    return @import("sys").environment.read(u32, "TF_INKLING2_GLOBAL_POOL_TOKENS", 0) catch 0;
++}
++
+ /// Bytes of one cache slot of a stream: K and V rings a layer plus four conv states (the per-stream cost).
+ pub fn slotBytes(c: *const cfg.Config, s: Shape) u64 {
++    const pool = if (s.kv4) globalPoolTokens() else 0;
+     var total: u64 = 0;
+     for (0..c.layers) |i| {
+         const l = s.layer(c, i);
+-        total += 2 * @as(u64, if (s.kv4) l.cacheBytes4(s.kv) else if (s.kv8) l.cacheBytes8(s.kv) else l.cacheBytes(s.kv));
++        if (pool > 0 and c.layer[i] == .global) {
++            // Amortize the fixed pooled global KV across 4 concurrent streams for admission accounting.
++            const pool_pages = (pool + page_tokens - 1) / page_tokens;
++            const pool_ring = pool_pages * page_tokens;
++            const per_rank_global = 2 * @as(u64, pool_ring) * s.kv * (kernels.code4_bytes + kernels.scale4_bytes);
++            total += per_rank_global / 4;
++        } else {
++            total += 2 * @as(u64, if (s.kv4) l.cacheBytes4(s.kv) else if (s.kv8) l.cacheBytes8(s.kv) else l.cacheBytes(s.kv));
++        }
+         total += 2 * 3 * @as(u64, s.kv) * c.head_dim * 4 + 2 * 3 * @as(u64, c.hidden) * 4;
+     }
+     return total;
+@@ -460,29 +476,59 @@ pub const State = struct {
+     kv: usize = 0,
+     kv8: bool = false,
+     kv4: bool = false,
++    // Paged global int4 KV pool (TF_INKLING2_GLOBAL_POOL_TOKENS > 0): 1024-token pages shared across all slots.
++    pool_pages: usize = 0,
++    max_pages: usize = 0,
++    slots: usize = 0,
++    page_table_host: []i32 = &.{},
++    page_table_dev: ?Buf = null,
++    page_free: []bool = &.{},
++    free_pages: usize = 0,
++    page_table_dirty: bool = false,
++    slot_active: []bool = &.{},
++    layer_global: []bool = &.{},
+ 
+     pub fn init(gpa: std.mem.Allocator, d: *const cuda.Driver, c: *const cfg.Config, s: Shape, slots: usize) !State {
+-        var st: State = .{ .gpa = gpa, .kv = s.kv, .kv8 = s.kv8 and !s.kv4, .kv4 = s.kv4 };
++        var st: State = .{ .gpa = gpa, .kv = s.kv, .kv8 = s.kv8 and !s.kv4, .kv4 = s.kv4, .slots = slots };
+         errdefer st.deinit();
+         st.kc = try gpa.alloc(u64, c.layers);
+         st.vc = try gpa.alloc(u64, c.layers);
+         st.ks = try gpa.alloc(u64, c.layers);
+         st.vs = try gpa.alloc(u64, c.layers);
++        st.layer_global = try gpa.alloc(bool, c.layers);
+         @memset(st.ks, 0);
+         @memset(st.vs, 0);
+         st.conv = try gpa.alloc([4]u64, c.layers);
+         st.pos = try gpa.alloc(usize, slots);
+         @memset(st.pos, 0);
+         st.ring = .{ s.sliding(c).ring, s.global().ring };
++        const pool_toks = if (s.kv4) globalPoolTokens() else 0;
++        if (pool_toks > 0) {
++            st.pool_pages = (pool_toks + page_tokens - 1) / page_tokens;
++            st.max_pages = (st.ring[1] + page_tokens - 1) / page_tokens;
++            st.page_table_host = try gpa.alloc(i32, slots * st.max_pages);
++            @memset(st.page_table_host, -1);
++            st.page_table_dev = try Buf.alloc(d, slots * st.max_pages * 4);
++            try st.page_table_dev.?.upload(0, std.mem.sliceAsBytes(st.page_table_host));
++            st.page_free = try gpa.alloc(bool, st.pool_pages);
++            @memset(st.page_free, true);
++            st.free_pages = st.pool_pages;
++            st.slot_active = try gpa.alloc(bool, slots);
++            @memset(st.slot_active, false);
++            std.log.info("inkling2: paged global int4 KV pool: {d} tokens ({d} pages x {d}) shared across {d} slots (max {d} pages/slot)", .{ st.pool_pages * page_tokens, st.pool_pages, page_tokens, slots, st.max_pages });
++        }
+         for (0..c.layers) |i| {
+             const l = s.layer(c, i);
++            const is_g = c.layer[i] == .global;
++            st.layer_global[i] = is_g;
+             if (s.kv4) {
+-                const cb = @as(usize, l.ring) * s.kv * kernels.code4_bytes;
+-                const sb = @as(usize, l.ring) * s.kv * kernels.scale4_bytes;
+-                st.kc[i] = try alloc(d, &st.bufs, gpa, slots * cb);
+-                st.vc[i] = try alloc(d, &st.bufs, gpa, slots * cb);
+-                st.ks[i] = try alloc(d, &st.bufs, gpa, slots * sb);
+-                st.vs[i] = try alloc(d, &st.bufs, gpa, slots * sb);
++                const tokens_total = if (is_g and st.pool_pages > 0) st.pool_pages * page_tokens else slots * @as(usize, l.ring);
++                const cb = tokens_total * s.kv * kernels.code4_bytes;
++                const sb = tokens_total * s.kv * kernels.scale4_bytes;
++                st.kc[i] = try alloc(d, &st.bufs, gpa, cb);
++                st.vc[i] = try alloc(d, &st.bufs, gpa, cb);
++                st.ks[i] = try alloc(d, &st.bufs, gpa, sb);
++                st.vs[i] = try alloc(d, &st.bufs, gpa, sb);
+             } else if (s.kv8) {
+                 const cb = @as(usize, l.ring) * s.kv * kernels.head_dim;
+                 const sb = @as(usize, l.ring) * s.kv * 4;
+@@ -500,14 +546,85 @@ pub const State = struct {
+         return st;
+     }
+ 
++    pub fn ensurePages(st: *State, slot: usize, needed_tokens: usize, kept_store: anytype) !void {
++        if (st.pool_pages == 0) return;
++        const want = @min(st.max_pages, (needed_tokens + page_tokens - 1) / page_tokens);
++        const row = st.page_table_host[slot * st.max_pages ..][0..st.max_pages];
++        var missing: usize = 0;
++        for (0..want) |p| if (row[p] < 0) {
++            missing += 1;
++        };
++        if (missing == 0) return;
++        if (missing > st.free_pages) {
++            // Reclaim pages from inactive slots (kept prompt snapshots) before refusing.
++            for (0..st.slots) |other| {
++                if (other == slot or st.slot_active[other]) continue;
++                kept_store.overwrite(other, 0);
++                st.freeSlotPages(other);
++                if (st.free_pages >= missing) break;
++            }
++        }
++        if (missing > st.free_pages) return error.ContextFull;
++        var next_free: usize = 0;
++        for (0..want) |p| {
++            if (row[p] >= 0) continue;
++            while (next_free < st.pool_pages and !st.page_free[next_free]) : (next_free += 1) {}
++            std.debug.assert(next_free < st.pool_pages);
++            st.page_free[next_free] = false;
++            st.free_pages -= 1;
++            row[p] = @intCast(next_free);
++            next_free += 1;
++        }
++        st.page_table_dirty = true;
++    }
++
++    pub fn freeSlotPages(st: *State, slot: usize) void {
++        if (st.pool_pages == 0) return;
++        const row = st.page_table_host[slot * st.max_pages ..][0..st.max_pages];
++        var freed = false;
++        for (row) |*entry| {
++            if (entry.* >= 0) {
++                const phys: usize = @intCast(entry.*);
++                st.page_free[phys] = true;
++                st.free_pages += 1;
++                entry.* = -1;
++                freed = true;
++            }
++        }
++        if (freed) st.page_table_dirty = true;
++    }
++
++    pub fn syncPageTable(st: *State, stream: cuda.Stream) !void {
++        if (st.pool_pages == 0 or !st.page_table_dirty) return;
++        try st.page_table_dev.?.uploadAsync(0, std.mem.sliceAsBytes(st.page_table_host), stream.handle);
++        st.page_table_dirty = false;
++    }
++
+     pub fn cache(st: *const State, i: usize) kernels.Cache {
+-        return .{ .k = st.kc[i], .v = st.vc[i], .ks = st.ks[i], .vs = st.vs[i], .int4 = st.kv4 };
++        const paged = st.pool_pages > 0 and st.layer_global[i];
++        return .{
++            .k = st.kc[i],
++            .v = st.vc[i],
++            .ks = st.ks[i],
++            .vs = st.vs[i],
++            .int4 = st.kv4,
++            .page_table = if (paged) st.page_table_dev.?.ptr else 0,
++            .max_pages = if (paged) @intCast(st.max_pages) else 0,
++        };
+     }
+ 
+     /// Back to empty streams: caches and conv states zeroed.
+     pub fn reset(st: *State) !void {
+         for (st.bufs.items) |b| try b.fill8(0, null);
+         @memset(st.pos, 0);
++        if (st.pool_pages > 0) {
++            @memset(st.page_table_host, -1);
++            @memset(st.page_free, true);
++            @memset(st.slot_active, false);
++            st.free_pages = st.pool_pages;
++            try st.page_table_dev.?.upload(0, std.mem.sliceAsBytes(st.page_table_host));
++            st.page_table_dirty = false;
++        }
+     }
+ 
+     /// One slot's conv states zeroed on `s` (a fresh pass; its rings are only read at positions it writes).
+@@ -518,9 +635,16 @@ pub const State = struct {
+             try view.fill8(0, s.handle);
+         };
+         st.pos[slot] = 0;
++        st.freeSlotPages(slot);
++        if (st.pool_pages > 0) st.slot_active[slot] = true;
+     }
+ 
+     pub fn deinit(st: *State) void {
++        if (st.page_table_dev) |*b| b.free();
++        if (st.page_table_host.len > 0) st.gpa.free(st.page_table_host);
++        if (st.page_free.len > 0) st.gpa.free(st.page_free);
++        if (st.slot_active.len > 0) st.gpa.free(st.slot_active);
++        if (st.layer_global.len > 0) st.gpa.free(st.layer_global);
+         for (st.bufs.items) |*b| b.free();
+         st.bufs.deinit(st.gpa);
+         st.gpa.free(st.kc);
+@@ -1047,7 +1171,7 @@ pub const Forward = struct {
+         const per = [2]usize{ f.shape.kv * st.ring[0] * c.head_dim, f.shape.kv * st.ring[1] * c.head_dim };
+         for (items, 0..) |it, j| {
+             const p0 = st.pos[it.slot];
+-            for (0..2) |r| segs[r][j] = .{ .row0 = @intCast(row0), .n = @intCast(it.ids.len), .p0 = @intCast(p0), .off = @intCast(it.slot * per[r]) };
++            for (0..2) |r| segs[r][j] = .{ .row0 = @intCast(row0), .n = @intCast(it.ids.len), .p0 = @intCast(p0), .pad = @intCast(it.slot), .off = @intCast(it.slot * per[r]) };
+             cs[j] = .{ @intCast(row0), @intCast(it.ids.len), @intCast(it.slot), 0 };
+             last = @max(last, p0 + it.ids.len - 1);
+             row0 += it.ids.len;
+@@ -1069,7 +1193,7 @@ pub const Forward = struct {
+         for (0..ns) |j| {
+             const r0 = j * stripe;
+             const g = segs[1][0];
+-            const one: kernels.Seg = .{ .row0 = 0, .n = @intCast(@min(stripe, n - r0)), .p0 = g.p0 + @as(i32, @intCast(r0)), .off = g.off };
++            const one: kernels.Seg = .{ .row0 = 0, .n = @intCast(@min(stripe, n - r0)), .p0 = g.p0 + @as(i32, @intCast(r0)), .pad = g.pad, .off = g.off };
+             try host.appendSlice(gpa, std.mem.asBytes(&one));
+         }
+         std.debug.assert(host.items.len == lay.end);
+diff --git a/zig/src/families/inkling2/kernels.zig b/zig/src/families/inkling2/kernels.zig
+index 4c83171..742f1c7 100644
+--- a/zig/src/families/inkling2/kernels.zig
++++ b/zig/src/families/inkling2/kernels.zig
+@@ -71,6 +71,8 @@ pub const Cache = struct {
+     ks: u64 = 0,
+     vs: u64 = 0,
+     int4: bool = false,
++    page_table: u64 = 0,
++    max_pages: u32 = 0,
+ 
+     pub fn fp8(c: Cache) bool {
+         return c.ks != 0 and !c.int4;
+@@ -258,6 +260,10 @@ pub fn prep(k: *const Kernels, s: cuda.Stream, r: Rows, l: Layer, c: Prep, raw:
+     a.add(int(@intFromBool(l.tau)));
+     for ([_]f32{ c.qk_clip, c.rel_clip, c.floor, c.alpha, c.eps }) |v| a.add(v);
+     addScales(&a, kv);
++    if (kv.int4) {
++        a.add(kv.page_table);
++        a.add(int(kv.max_pages));
++    }
+     try go(if (kv.int4) k.prep4 else if (kv.fp8()) k.prep8 else k.prep, s, .{ .x = r.rows, .y = r.heads + 2 * r.kv_heads }, 32, &a);
+ }
+ 
+@@ -300,6 +306,10 @@ pub fn prepConv(k: *const Kernels, s: cuda.Stream, r: Rows, l: Layer, c: Prep, r
+     for ([_]f32{ c.qk_clip, c.rel_clip, c.floor, c.alpha, c.eps }) |v| a.add(v);
+     addScales(&a, kv);
+     a.add(cp);
++    if (kv.int4) {
++        a.add(kv.page_table);
++        a.add(int(kv.max_pages));
++    }
+     const rows = @max(r.rows, @as(u32, @intCast(cp.n_streams)));
+     try goDep(k, k.prep_conv[kind(kv)], s, .{ .x = rows, .y = r.heads + 2 * r.kv_heads }, 32, 0, &a);
+ }
+@@ -382,7 +392,13 @@ pub fn attend(k: *const Kernels, s: cuda.Stream, r: Rows, l: Layer, stride: u32,
+             a.add(rp[0]);
+             a.add(rp[1]);
+             try goDep(k, k.attn_db4r, s, grid, 128, 0, &a);
+-        } else try attnGo(k, s, kv, false, grid, &a);
++        } else {
++            if (kv.int4) {
++                a.add(kv.page_table);
++                a.add(int(kv.max_pages));
++            }
++            try attnGo(k, s, kv, false, grid, &a);
++        }
+     } else if (split(r, stride, slots)) {
+         // every sub-chunk of `stride` chunks (past the rows return at once), so graphs replay by stride
+         per = subs;
+@@ -391,6 +407,10 @@ pub fn attend(k: *const Kernels, s: cuda.Stream, r: Rows, l: Layer, stride: u32,
+         a.add(scale);
+         a.add(int(1));
+         addScales(&a, kv);
++        if (kv.int4) {
++            a.add(kv.page_table);
++            a.add(int(kv.max_pages));
++        }
+         try attnGo(k, s, kv, true, .{ .x = r.n_tiles, .y = r.kv_heads, .z = slots_rh }, &a);
+     } else if (r.streams == 1) { // one stream's rows: 128 pairs a block share each K/V tile, the fold's bits
+         var p: cuda.Args = .{};
+@@ -398,12 +418,20 @@ pub fn attend(k: *const Kernels, s: cuda.Stream, r: Rows, l: Layer, stride: u32,
+         for ([_]u32{ r.heads, r.kv_heads, l.ring, l.chunk, 0, stride }) |v| p.add(int(v));
+         p.add(scale);
+         addScales(&p, kv);
++        if (kv.int4) {
++            p.add(kv.page_table);
++            p.add(int(kv.max_pages));
++        }
+         const blocks = std.math.divCeil(u32, r.rows * (r.heads / r.kv_heads), prompt_pairs) catch unreachable;
+         try goShared(if (kv.int4) k.attn_prompt4 else if (kv.fp8()) k.attn_prompt8 else k.attn_prompt, s, .{ .x = blocks, .y = r.kv_heads, .z = stride }, prompt_threads, prompt_shared, &p);
+     } else { // a block a chunk, its sub-chunks folded in order
+         for ([_]u32{ r.heads, r.kv_heads, l.ring, l.chunk, 0, stride }) |v| a.add(int(v));
+         a.add(scale);
+         addScales(&a, kv);
++        if (kv.int4) {
++            a.add(kv.page_table);
++            a.add(int(kv.max_pages));
++        }
+         try go(if (kv.int4) k.attn_fold4 else if (kv.fp8()) k.attn_fold8 else k.attn_fold, s, .{ .x = r.n_tiles, .y = r.kv_heads, .z = stride }, 128, &a);
+     }
+     var b: cuda.Args = .{};
+diff --git a/zig/src/platform/environment.zig b/zig/src/platform/environment.zig
+index 97e4645..bf3b4ec 100644
+--- a/zig/src/platform/environment.zig
++++ b/zig/src/platform/environment.zig
+@@ -242,6 +242,7 @@ pub const rules = [_]Rule{
+     .{ .name = "TF_INKLING2_Q8_MERGE", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: a decode row's 8-bit q, gate, r, k and v projections in one grid, the same bits; unset or blank is 1)" },
+     .{ .name = "TF_INKLING2_Q8_TC", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1 from sm_80: single-pass Tensor Core int8 GEMM for 1..16 decode rows and fused q/gate/r/k/v set; unset or blank is 1)" },
+     .{ .name = "TF_INKLING2_Q8_TOP1", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1 with Q8_TC on all-greedy verify batches: fuse post-softcap tile top-1 into lm_head epilogue and batch greedy gather; unset or blank is 1)" },
++    .{ .name = "TF_INKLING2_GLOBAL_POOL_TOKENS", .scope = .inkling2, .kind = .u32, .forms = "total pooled global KV tokens shared across all slots in 1024-token pages (int4 KV cache; 0 = legacy contiguous per-slot global KV)" },
+     .{ .name = "TF_INKLING2_L2_STAGE", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: decode calls stage each layer's 8-bit o and its router into L2 from the side stream in windows that move little memory; hints only, the same bits; unset or blank is 0)" },
+     .{ .name = "TF_INKLING2_L2_PREFETCH", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: decode calls prefetch the next layer's 8-bit q weight into L2 from the side stream after each layer's experts, at most half the L2; hints only, the same bits; unset or blank is 0)" },
+     .{ .name = "TF_MINIMAX_WORLD", .scope = .minimax_m3, .kind = .u32, .forms = "a whole world size from 1", .flag = "--tp", .retire = alias_retire },
+-- 
+2.43.0
+

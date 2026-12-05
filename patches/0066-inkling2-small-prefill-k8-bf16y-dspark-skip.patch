@@ -1,0 +1,298 @@
+From 511792eeeb695c09c48bd5d723c0c892fb7d3fc3 Mon Sep 17 00:00:00 2001
+From: MiaAI-Lab <MiaAI-Lab@users.noreply.github.com>
+Date: Tue, 1 Dec 2026 15:15:33 +0200
+Subject: [PATCH] 0066: EXL3 K8 MXFP8 down, BF16 y in down_fuse, DSpark
+ global-only prompt absorb
+
+---
+ zig/kernels/cuda/inkling2/exl3_mxfp8.cu | 62 ++++++++++++++++---------
+ zig/src/families/inkling2/dspark.zig    | 42 +++++++++++------
+ zig/src/families/inkling2/experts.zig   | 10 +++-
+ 3 files changed, 76 insertions(+), 38 deletions(-)
+
+diff --git a/zig/kernels/cuda/inkling2/exl3_mxfp8.cu b/zig/kernels/cuda/inkling2/exl3_mxfp8.cu
+index c2e0354..6637733 100644
+--- a/zig/kernels/cuda/inkling2/exl3_mxfp8.cu
++++ b/zig/kernels/cuda/inkling2/exl3_mxfp8.cu
+@@ -3,6 +3,7 @@
+ // decode_tile_p's K-stride) with a single per-row UE8M0 scale; MCG weights decode to FP16 in registers, pack via
+ // cvt.rn.satfinite.e4m3x2.f16x2 (sa=127, scale 1.0), and issue 1x m16n8k32 per 2x FP16 m16n8k16 MMAs.
+ #include <cstdint>
++#include <cuda_bf16.h>
+ #include <cuda_fp16.h>
+ #include <cuda_fp8.h>
+ 
+@@ -186,7 +187,8 @@ __device__ __forceinline__ void gu_body(const uint8_t* __restrict__ Xq, const ui
+     float* Eg = reinterpret_cast<float*>(smem);
+     const int col0 = ((warp * TMT) & 7) * 16;
+     const int n = cb * 128 + 4 * lane;
+-    for (int hf = 0; hf < 4 && hf * TPH < cnt; ++hf) {
++#pragma unroll
++    for (int hf = 0; hf < NBF; ++hf) {
+         if (hf) __syncthreads();
+         float* E = Eg + static_cast<size_t>(mat) * TPH * 132;
+ #pragma unroll
+@@ -303,8 +305,8 @@ struct DownFuse {
+ 
+ constexpr int FUSE_SLOTS = 8;
+ 
+-__device__ __forceinline__ void down_fuse_arrive(const DownFuse& f, const float* y, int D, const int* rows_sh, int cnt,
+-                                                 int cb, int warp, int lane) {
++__device__ __forceinline__ void down_fuse_arrive(const DownFuse& f, const __nv_bfloat16* y, int D, const int* rows_sh,
++                                                 int cnt, int cb, int warp, int lane) {
+     __threadfence();
+     __syncwarp();
+     const int j = warp + 8 * lane;
+@@ -327,7 +329,7 @@ __device__ __forceinline__ void down_fuse_arrive(const DownFuse& f, const float*
+         const int l = __ffs(todo) - 1;
+         todo &= todo - 1;
+         const int r = __shfl_sync(0xffffffffu, row, l);
+-        const float* yr = y + static_cast<size_t>(r) * FUSE_SLOTS * D;
++        const __nv_bfloat16* yr = y + static_cast<size_t>(r) * FUSE_SLOTS * D;
+         const float* w = f.wts + static_cast<size_t>(r) * FUSE_SLOTS;
+ #pragma unroll
+         for (int blk = 0; blk < 2; ++blk) {
+@@ -336,11 +338,13 @@ __device__ __forceinline__ void down_fuse_arrive(const DownFuse& f, const float*
+ #pragma unroll
+             for (int q = 0; q < FUSE_SLOTS; ++q) {
+                 const float wq = w[q];
+-                const float4 u = __ldcg(reinterpret_cast<const float4*>(yr + static_cast<size_t>(q) * D + n));
+-                a[0] = fmaf(wq, u.x, a[0]);
+-                a[1] = fmaf(wq, u.y, a[1]);
+-                a[2] = fmaf(wq, u.z, a[2]);
+-                a[3] = fmaf(wq, u.w, a[3]);
++                const uint2 u = __ldcg(reinterpret_cast<const uint2*>(yr + static_cast<size_t>(q) * D + n));
++                const float2 f0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&u.x));
++                const float2 f1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&u.y));
++                a[0] = fmaf(wq, f0.x, a[0]);
++                a[1] = fmaf(wq, f0.y, a[1]);
++                a[2] = fmaf(wq, f1.x, a[2]);
++                a[3] = fmaf(wq, f1.y, a[3]);
+             }
+             *reinterpret_cast<float4*>(f.out + static_cast<size_t>(r) * D + n) = make_float4(a[0], a[1], a[2], a[3]);
+         }
+@@ -351,7 +355,7 @@ template <int K2, int NBF>
+ __device__ __forceinline__ void dn_body(const uint8_t* __restrict__ Xq, const uint8_t* __restrict__ Xsc,
+                                         const uint64_t* __restrict__ Td, const int* __restrict__ rows_sh, int cnt,
+                                         int e, int K, int D, int cb, const half* __restrict__ svh_d,
+-                                        float* __restrict__ y, uint8_t* smem, const uint8_t (*sc_sh)[16]) {
++                                        __nv_bfloat16* __restrict__ y, uint8_t* smem, const uint8_t (*sc_sh)[16]) {
+     constexpr int TPM = 64, TNW = 8, TMT = 2, TNB = 8, TPH = 16, TBK = 32, TSTAGES = 3;
+     constexpr int TW = tile_words<K2>(), PIECES = TW / 4;
+     constexpr int TXS = TBK + 16;
+@@ -429,7 +433,8 @@ __device__ __forceinline__ void dn_body(const uint8_t* __restrict__ Xq, const ui
+     __syncthreads();
+     float* Ed = reinterpret_cast<float*>(smem);
+     const int col0 = warp * TMT * 16;
+-    for (int hf = 0; hf < 4 && hf * TPH < cnt; ++hf) {
++#pragma unroll
++    for (int hf = 0; hf < NBF; ++hf) {
+         if (hf) __syncthreads();
+ #pragma unroll
+         for (int i = 0; i < TMT; ++i)
+@@ -452,9 +457,16 @@ __device__ __forceinline__ void dn_body(const uint8_t* __restrict__ Xq, const ui
+ #pragma unroll
+                 for (int j = 0; j < 4; ++j) v[j] = Ed[static_cast<size_t>(i) * 260 + blk * 128 + 4 * lane + j];
+                 fwht128(v, lane);
+-                float* o = y + static_cast<size_t>(p) * D + n;
+-#pragma unroll
+-                for (int j = 0; j < 4; ++j) o[j] = v[j] * HAD_SCALE * __half2float(svh_d[static_cast<size_t>(e) * D + n + j]);
++                const __nv_bfloat162 b0 = __floats2bfloat162_rn(
++                    v[0] * HAD_SCALE * __half2float(svh_d[static_cast<size_t>(e) * D + n + 0]),
++                    v[1] * HAD_SCALE * __half2float(svh_d[static_cast<size_t>(e) * D + n + 1]));
++                const __nv_bfloat162 b1 = __floats2bfloat162_rn(
++                    v[2] * HAD_SCALE * __half2float(svh_d[static_cast<size_t>(e) * D + n + 2]),
++                    v[3] * HAD_SCALE * __half2float(svh_d[static_cast<size_t>(e) * D + n + 3]));
++                uint2 packed;
++                packed.x = *reinterpret_cast<const uint32_t*>(&b0);
++                packed.y = *reinterpret_cast<const uint32_t*>(&b1);
++                *reinterpret_cast<uint2*>(y + static_cast<size_t>(p) * D + n) = packed;
+             }
+         }
+     }
+@@ -464,8 +476,8 @@ template <int K2>
+ __device__ __forceinline__ void dn_fuse_dispatch(const uint8_t* __restrict__ Xq, const uint8_t* __restrict__ Xsc,
+                                                  const uint64_t* __restrict__ Td, const int* __restrict__ items,
+                                                  const int* __restrict__ counts, const int* __restrict__ members,
+-                                                 const half* __restrict__ svh_d, float* __restrict__ y, int K, int D,
+-                                                 int skip, const DownFuse f) {
++                                                 const half* __restrict__ svh_d, __nv_bfloat16* __restrict__ y, int K,
++                                                 int D, int skip, const DownFuse f) {
+     __shared__ __align__(16) uint8_t smem[down_smem_bytes<K2>()];
+     __shared__ int rows_sh[64];
+     __shared__ uint8_t sc_sh[64][16];
+@@ -538,6 +550,15 @@ extern "C" __global__ void __launch_bounds__(256) tf_exl3_quant_x_row_perm16(
+     }
+ }
+ 
++#define TF_EXL3_MXFP8_DN(K2_)                                                                                      \
++    extern "C" __global__ void __launch_bounds__(256, 2) tf_exl3_prompt_down_mxfp8_k##K2_##_fuse(                  \
++        const uint8_t* __restrict__ Xq, const uint8_t* __restrict__ Xsc, const uint64_t* __restrict__ Td,          \
++        const int* __restrict__ items, const int* __restrict__ counts, const int* __restrict__ members,            \
++        const half* __restrict__ svh_d, __nv_bfloat16* __restrict__ y, int K, int D, int skip,                     \
++        const tf_exl3_mxfp8::DownFuse f) {                                                                         \
++        tf_exl3_mxfp8::dn_fuse_dispatch<K2_>(Xq, Xsc, Td, items, counts, members, svh_d, y, K, D, skip, f);        \
++    }
++
+ #define TF_EXL3_MXFP8_GU(K2_)                                                                                      \
+     extern "C" __global__ void __launch_bounds__(256, 2) tf_exl3_prompt_gu_mxfp8_k##K2_(                           \
+         const uint8_t* __restrict__ Xq, const uint8_t* __restrict__ Xsc, const uint64_t* __restrict__ Tg,          \
+@@ -557,13 +578,8 @@ extern "C" __global__ void __launch_bounds__(256) tf_exl3_quant_x_row_perm16(
+         tf_exl3_mxfp8::gu_dispatch<K2_, true>(Xq, Xsc, Tg, Tu, items, counts, members, svh_g, svh_u, suh_d, xd_q,  \
+                                               xd_sc, K, N, xdiv, skip, gate_cap, up_cap);                          \
+     }                                                                                                              \
+-    extern "C" __global__ void __launch_bounds__(256, 2) tf_exl3_prompt_down_mxfp8_k##K2_##_fuse(                  \
+-        const uint8_t* __restrict__ Xq, const uint8_t* __restrict__ Xsc, const uint64_t* __restrict__ Td,          \
+-        const int* __restrict__ items, const int* __restrict__ counts, const int* __restrict__ members,            \
+-        const half* __restrict__ svh_d, float* __restrict__ y, int K, int D, int skip,                             \
+-        const tf_exl3_mxfp8::DownFuse f) {                                                                         \
+-        tf_exl3_mxfp8::dn_fuse_dispatch<K2_>(Xq, Xsc, Td, items, counts, members, svh_d, y, K, D, skip, f);        \
+-    }
++    TF_EXL3_MXFP8_DN(K2_)
+ 
+ TF_EXL3_MXFP8_GU(4)
+ TF_EXL3_MXFP8_GU(6)
++TF_EXL3_MXFP8_DN(8)
+diff --git a/zig/src/families/inkling2/dspark.zig b/zig/src/families/inkling2/dspark.zig
+index 228cc58..d0929a3 100644
+--- a/zig/src/families/inkling2/dspark.zig
++++ b/zig/src/families/inkling2/dspark.zig
+@@ -1026,18 +1026,30 @@ pub const Drafter = struct {
+     }
+ 
+     /// Rows [start, start + rows) of `features` (device bf16 [rows][8][H]) into the stream's five context caches.
+-    fn absorbRows(x: *Drafter, sl: *const Slot, slot_idx: usize, features: u64, start: u64, rows: usize) !void {
++    /// When `global_only` is true (prompt chunks strictly before the final 1,024-token sliding window), only
++    /// global_layer's fusion and KV cache are computed (skipping 4 sliding rings and `newest`).
++    fn absorbRows(x: *Drafter, sl: *const Slot, slot_idx: usize, features: u64, start: u64, rows: usize, global_only: bool) !void {
+         const H = hidden;
+         var a: cuda.Args = .{};
+-        for ([_]u64{ features, x.fuse, x.dflare, x.c, sl.newest }) |v| a.add(v);
+-        a.add(@as(i32, @intCast(rows)));
+-        a.add(@as(i32, H));
+-        a.add(@as(i32, fusions));
+-        a.add(x.eps);
+-        try go(x.k.fuse, x.s, .{ .x = @intCast(rows), .y = fusions }, 256, &a);
++        if (global_only) {
++            for ([_]u64{ features, x.fuse + global_layer * 8 * 2, x.dflare + global_layer * H * 2, x.c + global_layer * rows * H * 2, sl.newest }) |v| a.add(v);
++            a.add(@as(i32, @intCast(rows)));
++            a.add(@as(i32, H));
++            a.add(@as(i32, 0));
++            a.add(x.eps);
++            try go(x.k.fuse, x.s, .{ .x = @intCast(rows), .y = 1 }, 256, &a);
++        } else {
++            for ([_]u64{ features, x.fuse, x.dflare, x.c, sl.newest }) |v| a.add(v);
++            a.add(@as(i32, @intCast(rows)));
++            a.add(@as(i32, H));
++            a.add(@as(i32, fusions));
++            a.add(x.eps);
++            try go(x.k.fuse, x.s, .{ .x = @intCast(rows), .y = fusions }, 256, &a);
++        }
+         const hk = x.part.kv.len();
+         const kvw = hk * head_dim;
+         for (x.layers, 0..) |l, i| {
++            if (global_only and i != global_layer) continue;
+             try x.matmul(x.c + i * rows * H * 2, rows, l.ctx, x.kv, true);
+             const paged = i == global_layer and x.pool_pages > 0;
+             var b: cuda.Args = .{};
+@@ -1057,7 +1069,7 @@ pub const Drafter = struct {
+     }
+ 
+     /// Committed rows [start, start + rows) at `features` into the slot's caches, absorb_rows a pass.
+-    fn absorbAll(x: *Drafter, sl: *const Slot, slot_idx: usize, features: u64, start: u64, rows: usize) !void {
++    fn absorbAll(x: *Drafter, sl: *const Slot, slot_idx: usize, features: u64, start: u64, rows: usize, global_only: bool) !void {
+         if (x.pool_pages > 0) {
+             try x.ensurePagesRange(slot_idx, @intCast(start), @intCast(start + rows));
+             try x.syncPageTable();
+@@ -1065,7 +1077,7 @@ pub const Drafter = struct {
+         var done: usize = 0;
+         while (done < rows) {
+             const n = @min(absorb_rows, rows - done);
+-            try x.absorbRows(sl, slot_idx, features + done * row_bytes, start + done, n);
++            try x.absorbRows(sl, slot_idx, features + done * row_bytes, start + done, n, global_only);
+             done += n;
+         }
+     }
+@@ -1112,12 +1124,13 @@ pub const Drafter = struct {
+                 }
+                 try x.haveSlot(w[0], op);
+                 const buf = (if (w[1] == 0) x.eng.held else x.eng.taps_p) orelse return error.UnpreparedInkling2Taps;
+-                const rows: usize = w[4];
++                const global_only = (w[4] & 0x8000_0000) != 0;
++                const rows: usize = w[4] & 0x7fff_ffff;
+                 if ((@as(usize, w[2]) + rows) * row_bytes > buf.len or @as(usize, w[3]) + rows > x.context) {
+                     std.log.err("Inkling 2 Small DSpark: rank {d}: absorb item {d} (slot {d}, source {d}, row {d}, start {d}, rows {d}) past its buffer ({d} rows) or the context ({d})", .{ r, i, w[0], w[1], w[2], w[3], rows, buf.len / row_bytes, x.context });
+                     return error.BadStep;
+                 }
+-                try x.absorbAll(&x.slots.items[w[0]], w[0], buf.ptr + @as(u64, w[2]) * row_bytes, w[3], rows);
++                try x.absorbAll(&x.slots.items[w[0]], w[0], buf.ptr + @as(u64, w[2]) * row_bytes, w[3], rows, global_only);
+             },
+             .release => {
+                 try x.haveSlot(@intCast(a), op);
+@@ -1162,16 +1175,19 @@ pub const Drafter = struct {
+             if (item.start + f.rows > x.context) return error.DraftContextGap;
+             if (item.start > l.end or l.end == 0) l.from = item.start; // a gap (a resumed prompt): attend from here
+             const sl = &x.slots.items[l.slot];
++            const plen = item.stream.prompt().len;
++            const global_only = item.prompt and plen > 1025 and item.start + f.rows <= plen - 1 - 1024;
+             if (x.split != null) {
+                 if (nw + item_words > words.len) {
+                     try x.tell(.absorb, 0, words[0..nw]);
+                     nw = 0;
+                 }
+                 const src = try x.source(f.buffer + f.offset);
+-                words[nw..][0..item_words].* = .{ @intCast(l.slot), src[0], src[1], @intCast(item.start), @intCast(f.rows) };
++                const rows_word: u32 = @as(u32, @intCast(f.rows)) | (if (global_only) @as(u32, 0x8000_0000) else 0);
++                words[nw..][0..item_words].* = .{ @intCast(l.slot), src[0], src[1], @intCast(item.start), rows_word };
+                 nw += item_words;
+             }
+-            try x.absorbAll(sl, l.slot, f.buffer + f.offset, item.start, f.rows);
++            try x.absorbAll(sl, l.slot, f.buffer + f.offset, item.start, f.rows, global_only);
+             if (x.debug) try x.logFeatures(f.buffer + f.offset + (f.rows - 1) * row_bytes, item.start + f.rows - 1, item.follow);
+             if (x.chances_on and @import("lanes.zig").trace()) std.log.info("dspark absorb slot={d} rows={d}", .{ l.slot, f.rows });
+             l.end = item.start + f.rows; // rows past a rewound end are rewritten in place
+diff --git a/zig/src/families/inkling2/experts.zig b/zig/src/families/inkling2/experts.zig
+index ab2acbe..431a2a3 100644
+--- a/zig/src/families/inkling2/experts.zig
++++ b/zig/src/families/inkling2/experts.zig
+@@ -120,6 +120,7 @@ const Mxfp8 = struct {
+     gu_q_k6: cuda.Function,
+     dn_fuse_k4: cuda.Function,
+     dn_fuse_k6: cuda.Function,
++    dn_fuse_k8: cuda.Function,
+ };
+ 
+ /// Core's experts module and the plan kernels of the shared experts image.
+@@ -150,6 +151,7 @@ pub const Kernels = struct {
+                 .gu_q_k6 = try mm.function("tf_exl3_prompt_gu_mxfp8_q_k6"),
+                 .dn_fuse_k4 = try mm.function("tf_exl3_prompt_down_mxfp8_k4_fuse"),
+                 .dn_fuse_k6 = try mm.function("tf_exl3_prompt_down_mxfp8_k6_fuse"),
++                .dn_fuse_k8 = try mm.function("tf_exl3_prompt_down_mxfp8_k8_fuse"),
+             };
+         } else null;
+         return .{ .main = main, .mod = mod, .router = try grouped.Router.resolve(mod), .fast = fast, .mxfp8 = mxfp8 };
+@@ -389,7 +391,7 @@ fn runPromptWith(e: *const Kernels, f: Fast, s: cuda.Stream, l: ex.Layer, x: u64
+     const threads: u32 = if (wide != null) 512 else 256;
+     const can_dn_fuse = f.dn_fuse != null and combine and wide == null and slots == 8 and l.dims % 256 == 0;
+     const use_mx_gu = e.mxfp8 != null and shared and wide == null and (kg == 0 or kg == 1);
+-    const use_mx_dn = use_mx_gu and can_dn_fuse and (kd == 0 or kd == 1) and l.width / 128 <= 16;
++    const use_mx_dn = use_mx_gu and can_dn_fuse and (kd == 0 or kd == 1 or kd == 2) and l.width / 128 <= 16;
+     if (use_mx_gu) {
+         const mx = e.mxfp8.?;
+         const xq = sc.xu;
+@@ -404,7 +406,11 @@ fn runPromptWith(e: *const Kernels, f: Fast, s: cuda.Stream, l: ex.Layer, x: u64
+             const cnt = sc.xd + align256(pairs * l.width * 2);
+             try s.d.check(s.d.api.cuMemsetD32Async(cnt, 0, rows * cbs, s.handle), "cuMemsetD32Async");
+             const df: DownFuse = .{ .cnt = cnt, .wts = wts, .out = out, .band = @intCast(cbs), .items = @intCast(items) };
+-            const mx_dn = if (kd == 0) mx.dn_fuse_k4 else mx.dn_fuse_k6;
++            const mx_dn = switch (kd) {
++                0 => mx.dn_fuse_k4,
++                1 => mx.dn_fuse_k6,
++                else => mx.dn_fuse_k8,
++            };
+             try go(mx_dn, s, .{ cbs * items, 1, 1 }, 256, .{ xd_q, xd_sc, l.down, p.items, p.counts, p.members, l.svh_d, sc.y, int(l.width), int(l.dims), int(l.experts), df });
+             return;
+         }
+-- 
+2.43.0
+

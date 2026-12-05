@@ -1,0 +1,185 @@
+From 1ccc695e731e2135cb3c5881b8f066f86b8f9347 Mon Sep 17 00:00:00 2001
+From: MiaAI-Lab <MiaAI-Lab@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 15:00:26 +0200
+Subject: [PATCH] 0028: inkling2-small TF_INKLING2_ROW_REDUCE: ordered prompt
+ reduces own whole rows; tiles2 takes bf16 sinks
+
+The ordered TP reduce of a prompt call gave each rank h / world columns, so every
+partial was split into column slices before the swap and the bf16 sums joined back
+after the gather (split_cols + join_cols: ~2.6% of an 8.9K cold prefill). Each rank
+now owns n / world whole rows: the swap sends and the gather returns contiguous
+rows, and at TP=2 sum_round adds the own and received rows in place (a signed
+stride), with no copy. Each element is still the partials added in rank order and
+rounded once, so the bits are unchanged. Odd row counts keep the column path.
+
+tf_ink2_rowdot_tiles2 also writes bf16 outputs (tf_ink2_rowdot's store), so prompt
+rows' attention-sink scores leave the scalar tf_ink2_rowdot (byte-equal 14/14 in
+tools/router_tiles).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ zig/kernels/cuda/inkling2/rows.cu     | 14 ++++++++++----
+ zig/src/families/inkling2/engine.zig  |  1 +
+ zig/src/families/inkling2/forward.zig | 21 +++++++++++++++++++++
+ zig/src/families/inkling2/ops.zig     | 18 +++++++++++++++++-
+ zig/src/platform/environment.zig      |  1 +
+ 5 files changed, 50 insertions(+), 5 deletions(-)
+
+diff --git a/zig/kernels/cuda/inkling2/rows.cu b/zig/kernels/cuda/inkling2/rows.cu
+index eb6255f..1b9306e 100644
+--- a/zig/kernels/cuda/inkling2/rows.cu
++++ b/zig/kernels/cuda/inkling2/rows.cu
+@@ -1,5 +1,6 @@
+ // Inkling 2's prompt-row kernels: the router's row dots in tiles (tf_ink2_rowdot's bits), the dense GEMM's epilogue.
+ #include <cstdint>
++#include <cuda_bf16.h>
+ 
+ #include "exl3_candidate.cuh"
+ 
+@@ -19,7 +20,7 @@ __device__ __forceinline__ void wait1() { asm volatile("cp.async.wait_group 1;\n
+ 
+ template <int R, int J, int WR>
+ __device__ __forceinline__ void rowdot2(const uint16_t* __restrict__ x, const uint16_t* __restrict__ W, float* __restrict__ out,
+-                                       int rows, int nJ, int C, int act) {
++                                       int rows, int nJ, int C, int act, int out_bf16) {
+     constexpr int WJ = 8 / WR, BR = WR * R, BJ = WJ * J, T = BR + BJ;
+     __shared__ __align__(16) uint16_t sm[2][T][kCols2];
+     const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, rg = warp % WR, og = warp / WR;
+@@ -90,7 +91,11 @@ __device__ __forceinline__ void rowdot2(const uint16_t* __restrict__ x, const ui
+         const int row = r0 + rg * R + q / J, col = j0 + og * J + q % J;
+         if (row >= rows || col >= nJ) continue;
+         const float s = mine[k];
+-        out[static_cast<size_t>(row) * nJ + col] = act == 1 ? 1.0f / (1.0f + expf(-s)) : s;
++        const float v = act == 1 ? 1.0f / (1.0f + expf(-s)) : s;
++        if (out_bf16)  // tf_ink2_rowdot's bf16 store (attention sinks): round to nearest even
++            reinterpret_cast<uint16_t*>(out)[static_cast<size_t>(row) * nJ + col] = __bfloat16_as_ushort(__float2bfloat16_rn(v));
++        else
++            out[static_cast<size_t>(row) * nJ + col] = v;
+     }
+ }
+ }  // namespace ink2r
+@@ -167,10 +172,11 @@ extern "C" __global__ void __launch_bounds__(32) tf_ink2_prompt_tail(const float
+ }
+ 
+ // tf_ink2_rowdot_tiles's bits (TF_INKLING2_ROUTER_TILES2): 32 rows x 16 outputs a block, a warp 8 x 8; C % 128 == 0.
++// out_bf16 = 1: tf_ink2_rowdot's bf16 outputs (out holds uint16_t).
+ // GB10, 4096 rows x 384 x 4608: 4.5 -> 2.35 ms. Grid: x = (J + 15) / 16, y = (rows + 31) / 32.
+ extern "C" __global__ void __launch_bounds__(256, 2) tf_ink2_rowdot_tiles2(const uint16_t* __restrict__ x,
+                                                                           const uint16_t* __restrict__ W,
+                                                                           float* __restrict__ out, int rows, int J,
+-                                                                          int C, int act) {
+-    ink2r::rowdot2<8, 8, 4>(x, W, out, rows, J, C, act);
++                                                                          int C, int act, int out_bf16) {
++    ink2r::rowdot2<8, 8, 4>(x, W, out, rows, J, C, act, out_bf16);
+ }
+diff --git a/zig/src/families/inkling2/engine.zig b/zig/src/families/inkling2/engine.zig
+index 8c4bd41..88d9580 100644
+--- a/zig/src/families/inkling2/engine.zig
++++ b/zig/src/families/inkling2/engine.zig
+@@ -124,6 +124,7 @@ pub const Engine = struct {
+         const mib = 1 << 20;
+         std.log.info("inkling2: TF_INKLING2_PDL={d}: decode kernels {s}", .{ @intFromBool(lp.pdl), if (lp.pdl) "launch dependent (griddepcontrol, the same bits)" else "launch plain" });
+         if (lp.l2_stage) std.log.info("inkling2: TF_INKLING2_L2_STAGE=1: decode stages each layer's 8-bit o and its router into L2 from the side stream (hints, the same bits)", .{});
++        std.log.info("inkling2: TF_INKLING2_ROW_REDUCE={d}: {s}", .{ @intFromBool(e.m.ops.row_reduce), if (e.m.ops.row_reduce) "ordered prompt reduces own whole rows (no column split or join, the same bits)" else "ordered prompt reduces own column slices" });
+         std.log.info("inkling2: TF_INKLING2_ROUTER_TILES2={d}: {s}", .{ @intFromBool(e.m.ops.tiles2), if (e.m.ops.tiles2) "prompt rows' router row dots take tf_ink2_rowdot_tiles2 (the same bits)" else "prompt rows' router row dots take tf_ink2_rowdot_tiles" });
+         std.log.info("inkling2: TF_INKLING2_Q8_MERGE={d}: {s}", .{ @intFromBool(e.m.ops.q8_merge), if (e.m.ops.q8_merge) "a decode row's 8-bit q, gate, r, k and v run as one grid (the same bits)" else "a decode row's 8-bit projections run as separate launches" });
+         if (lp.l2_prefetch > 0) {
+diff --git a/zig/src/families/inkling2/forward.zig b/zig/src/families/inkling2/forward.zig
+index d35251d..4b7f0eb 100644
+--- a/zig/src/families/inkling2/forward.zig
++++ b/zig/src/families/inkling2/forward.zig
+@@ -688,6 +688,27 @@ pub const Forward = struct {
+         const next = f.b.gathered + ((rank + 1) % world) * part;
+         const sums = next; // bf16 [n][sc]: this rank's slice, summed
+         const all = next + n * h * 2; // bf16 [world][n][sc]
++        if (k.row_reduce and n % world == 0) {
++            // TF_INKLING2_ROW_REDUCE: each rank owns n / world whole rows instead of h / world columns. The partials
++            // leave and the sums return as contiguous rows, so no split or join; every element is still the fp32
++            // partials added in rank order and rounded to bf16 once, so the bits are the column path's.
++            const rr = n / world;
++            const rb = rr * h * 4; // one rank's rows of an fp32 partial
++            try x.lib.group(Swap{ .x = x, .s = s, .pack = mine, .recv = b, .bytes = rb, .rank = rank, .world = world }, Swap.post);
++            // peer p's partial of this rank's rows sits at b + p * rb, this rank's own at mine + rank * rb
++            var part0: u64 = b;
++            var step: i64 = @intCast(rr * h);
++            if (world == 2) {
++                const own = mine + rank * rb;
++                const other = b + (1 - rank) * rb;
++                part0 = if (rank == 0) own else other;
++                const part1 = if (rank == 0) other else own;
++                step = @divExact(@as(i64, @intCast(part1)) - @as(i64, @intCast(part0)), 4);
++            } else try copy(f.d, b + rank * rb, mine + rank * rb, rb, s);
++            try ops.sumRoundAt(k, s, part0, step, world, rr * h, a);
++            if (x.group) |g| try g.allGather(s, a, mine, rr * h * 2) else try x.lib.check(x.lib.api.ncclAllGather(a, mine, rr * h, .bf16, x.comm, s.handle), "ncclAllGather");
++            return .{ .x = mine, .parts = 1, .stride = 0, .bf16 = true };
++        }
+         try ops.splitCols(k, s, mine, a, n, h, world);
+         const bytes = n * sc * 4;
+         try x.lib.group(Swap{ .x = x, .s = s, .pack = a, .recv = b, .bytes = bytes, .rank = rank, .world = world }, Swap.post);
+diff --git a/zig/src/families/inkling2/ops.zig b/zig/src/families/inkling2/ops.zig
+index bb86062..0386f1a 100644
+--- a/zig/src/families/inkling2/ops.zig
++++ b/zig/src/families/inkling2/ops.zig
+@@ -65,6 +65,7 @@ pub const Kernels = struct {
+     rowdot_tiles: cuda.Function,
+     rowdot_tiles2: cuda.Function, // tf_ink2_rowdot_tiles2: rowdot_tiles's bits, 1.9x on GB10
+     tiles2: bool, // TF_INKLING2_ROUTER_TILES2 (default on): prompt rows take rowdot_tiles2
++    row_reduce: bool, // TF_INKLING2_ROW_REDUCE (default on): ordered prompt reduces own whole rows (forward.zig)
+     prompt_tail: cuda.Function,
+     embed: cuda.Function,
+     mix: cuda.Function,
+@@ -109,6 +110,7 @@ pub const Kernels = struct {
+             .rowdot_tiles = try rows_mod.function("tf_ink2_rowdot_tiles"),
+             .rowdot_tiles2 = try rows_mod.function("tf_ink2_rowdot_tiles2"),
+             .tiles2 = try @import("sys").environment.read(bool, "TF_INKLING2_ROUTER_TILES2", true),
++            .row_reduce = try @import("sys").environment.read(bool, "TF_INKLING2_ROW_REDUCE", true),
+             .prompt_tail = try rows_mod.function("tf_ink2_prompt_tail"),
+             .embed = try mod.function("tf_ink2_embed"),
+             .mix = try mod.function("tf_ink2_mix"),
+@@ -195,9 +197,12 @@ pub fn mix(k: *const Kernels, s: cuda.Stream, m: MixArgs) !void {
+ pub fn rowdot(k: *const Kernels, s: cuda.Stream, x: u64, w: u64, out: u64, rows: usize, j: usize, c: usize, out_bf16: bool, sigmoid: bool) !void {
+     var a: cuda.Args = .{};
+     for ([_]u64{ x, w, out }) |v| a.add(v);
++    if (rows >= 32 and c % 128 == 0 and k.tiles2) { // prompt rows, fp32 or bf16 out: rowdot_tiles2, the same bits
++        for ([_]i32{ int(rows), int(j), int(c), @intFromBool(sigmoid), @intFromBool(out_bf16) }) |v| a.add(v);
++        return go(k.rowdot_tiles2, s, .{ .x = @intCast((j + 15) / 16), .y = @intCast((rows + 31) / 32) }, 256, &a);
++    }
+     if (rows >= 32 and !out_bf16 and c % 128 == 0) { // prompt rows: 32 x 16 tiles, the same sums in the same order
+         for ([_]i32{ int(rows), int(j), int(c), @intFromBool(sigmoid) }) |v| a.add(v);
+-        if (k.tiles2) return go(k.rowdot_tiles2, s, .{ .x = @intCast((j + 15) / 16), .y = @intCast((rows + 31) / 32) }, 256, &a);
+         return go(k.rowdot_tiles, s, .{ .x = @intCast((rows + 31) / 32), .y = @intCast((j + 15) / 16) }, 256, &a);
+     }
+     if (rows > 4 and rows <= 16 and j >= 1024) { // wide outputs, 5..16 rows: each weight read once (GB10: 8 rows of wq 99 -> 75 us)
+@@ -438,6 +443,17 @@ fn spread(elems: usize) u32 {
+     return @intCast(@max(1, @min((elems + 255) / 256, 48 * 16)));
+ }
+ 
++/// sumRound with a signed `stride` (elements; part r at x + r * stride): TF_INKLING2_ROW_REDUCE's own and received rows.
++pub fn sumRoundAt(k: *const Kernels, s: cuda.Stream, x: u64, stride: i64, parts: usize, count: usize, out: u64) !void {
++    if (count % 4 != 0 or @mod(stride, 4) != 0) return error.Inkling2SplitWidth;
++    var a: cuda.Args = .{};
++    for ([_]u64{ x, out }) |v| a.add(v);
++    a.add(@as(i64, @divExact(stride, 4)));
++    a.add(int(parts));
++    a.add(@as(i64, @intCast(count / 4)));
++    try go(k.sum_round, s, .{ .x = spread(count / 4) }, 256, &a);
++}
++
+ /// fp32 [rows][c] at `x` into [world][rows][c / world] at `out` (column slice p of every row at slice p).
+ pub fn splitCols(k: *const Kernels, s: cuda.Stream, x: u64, out: u64, rows: usize, c: usize, world: usize) !void {
+     if (!splits(c, world)) return error.Inkling2SplitWidth;
+diff --git a/zig/src/platform/environment.zig b/zig/src/platform/environment.zig
+index 61d7fb2..4095d29 100644
+--- a/zig/src/platform/environment.zig
++++ b/zig/src/platform/environment.zig
+@@ -209,6 +209,7 @@ pub const rules = [_]Rule{
+     .{ .name = "TF_INKLING2_DSPARK_GRANT", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1, with TF_INKLING2_DSPARK_CHANCES=1: the depth rule prices verify rows by the drafts' chances; unset or blank is 1)" },
+     .{ .name = "TF_INKLING2_TAIL_MERGE", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: a prompt pass that would leave a last pass under the tiled expert kernels' rows takes one grid step instead; the tail rows' bits change; unset or blank is 0)" },
+     .{ .name = "TF_INKLING2_DSPARK_CALIB", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: verify grants price a draft by its p's measured landing rate, Phase 13C's table, not p; unset or blank is 0)" },
++    .{ .name = "TF_INKLING2_ROW_REDUCE", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: a prompt call's ordered TP reduce gives each rank whole rows, no column split or join, the same bits; unset or blank is 1)" },
+     .{ .name = "TF_INKLING2_ROUTER_TILES2", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: prompt rows' router and conv-tap row dots take tf_ink2_rowdot_tiles2, the same bits; unset or blank is 1)" },
+     .{ .name = "TF_INKLING2_Q8_MERGE", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: a decode row's 8-bit q, gate, r, k and v projections in one grid, the same bits; unset or blank is 1)" },
+     .{ .name = "TF_INKLING2_L2_STAGE", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: decode calls stage each layer's 8-bit o and its router into L2 from the side stream in windows that move little memory; hints only, the same bits; unset or blank is 0)" },
+-- 
+2.43.0
+

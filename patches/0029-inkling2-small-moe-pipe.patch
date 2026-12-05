@@ -1,0 +1,224 @@
+From e87347ac1ef056085320ae0fd2e8802f49e78174 Mon Sep 17 00:00:00 2001
+From: MiaAI-Lab <MiaAI-Lab@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 15:51:01 +0200
+Subject: [PATCH] 0029: inkling2-small TF_INKLING2_MOE_PIPE: the experts'
+ exchange in row chunks beside their slot combines
+
+At two ranks with the row-owned ordered reduce (0028), a prompt call's tiled
+experts leave their slot combine to the forward pass, which combines four row
+chunks on the main stream while the side stream swaps, sums and gathers each
+chunk before it. Every row's partial, sum and rounding are unchanged, so the bits
+are too. Opt-in (default 0) until measured.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ zig/src/families/inkling2/engine.zig  |  1 +
+ zig/src/families/inkling2/experts.zig | 38 +++++++++++++++-
+ zig/src/families/inkling2/forward.zig | 62 ++++++++++++++++++++++++++-
+ zig/src/families/inkling2/ops.zig     |  2 +
+ zig/src/platform/environment.zig      |  1 +
+ 5 files changed, 101 insertions(+), 3 deletions(-)
+
+diff --git a/zig/src/families/inkling2/engine.zig b/zig/src/families/inkling2/engine.zig
+index 88d9580..3e0f87c 100644
+--- a/zig/src/families/inkling2/engine.zig
++++ b/zig/src/families/inkling2/engine.zig
+@@ -124,6 +124,7 @@ pub const Engine = struct {
+         const mib = 1 << 20;
+         std.log.info("inkling2: TF_INKLING2_PDL={d}: decode kernels {s}", .{ @intFromBool(lp.pdl), if (lp.pdl) "launch dependent (griddepcontrol, the same bits)" else "launch plain" });
+         if (lp.l2_stage) std.log.info("inkling2: TF_INKLING2_L2_STAGE=1: decode stages each layer's 8-bit o and its router into L2 from the side stream (hints, the same bits)", .{});
++        std.log.info("inkling2: TF_INKLING2_MOE_PIPE={d}: {s}", .{ @intFromBool(e.m.ops.moe_pipe), if (e.m.ops.moe_pipe) "prompt experts exchanges run in row chunks beside their slot combines (the same bits)" else "prompt experts exchanges follow their slot combines" });
+         std.log.info("inkling2: TF_INKLING2_ROW_REDUCE={d}: {s}", .{ @intFromBool(e.m.ops.row_reduce), if (e.m.ops.row_reduce) "ordered prompt reduces own whole rows (no column split or join, the same bits)" else "ordered prompt reduces own column slices" });
+         std.log.info("inkling2: TF_INKLING2_ROUTER_TILES2={d}: {s}", .{ @intFromBool(e.m.ops.tiles2), if (e.m.ops.tiles2) "prompt rows' router row dots take tf_ink2_rowdot_tiles2 (the same bits)" else "prompt rows' router row dots take tf_ink2_rowdot_tiles" });
+         std.log.info("inkling2: TF_INKLING2_Q8_MERGE={d}: {s}", .{ @intFromBool(e.m.ops.q8_merge), if (e.m.ops.q8_merge) "a decode row's 8-bit q, gate, r, k and v run as one grid (the same bits)" else "a decode row's 8-bit projections run as separate launches" });
+diff --git a/zig/src/families/inkling2/experts.zig b/zig/src/families/inkling2/experts.zig
+index 8b98233..38bda29 100644
+--- a/zig/src/families/inkling2/experts.zig
++++ b/zig/src/families/inkling2/experts.zig
+@@ -212,6 +212,37 @@ fn carve(l: ex.Layer, sc: Scratch, rows: usize, with_z: bool) !ex.Scratch {
+     return .{ .xg = xg, .xu = xu, .xd = xd, .z = z, .y = xg, .ids = 0, .count = 0, .members = 0, .rows = sc.rows, .slots = sc.slots };
+ }
+ 
++/// A tiled prompt call's last step, left to the caller (runSplit): out[r] = the routing-weighted sum of row r's slot
++/// rows of y, in slot order (tf_exl3_slots_combine). Any row range gives those rows' bits.
++pub const Combine = struct {
++    f: cuda.Function,
++    y: u64, // fp32 [rows * slots][dims]
++    wts: u64, // fp32 [rows][slots]
++    dims: usize,
++    slots: usize,
++
++    /// Rows r0 .. r0 + n into out (fp32 [rows][dims], row r0 at out + r0 * dims * 4).
++    pub fn rows(c: Combine, s: cuda.Stream, out: u64, r0: usize, n: usize) !void {
++        try go(c.f, s, .{ n, c.dims / 128, 1 }, 32, .{ c.y + r0 * c.slots * c.dims * 4, c.wts + r0 * c.slots * 4, out + r0 * c.dims * 4, int(c.dims), int(c.slots) });
++    }
++};
++
++/// run, except that a call on the tiled prompt kernels returns its slot combine unlaunched (TF_INKLING2_MOE_PIPE: the
++/// caller combines row chunks while it exchanges the ones before); any other call runs whole and returns null.
++pub fn runSplit(e: *const Kernels, s: cuda.Stream, l: ex.Layer, caps: Caps, bits: Bits, x: u64, x_stride: usize, x_dtype: ex.DType, pick: u64, wts: u64, rows: usize, out: u64, sc: Scratch) !?Combine {
++    if (rows < 1 or rows > sc.rows or sc.slots < 1 or sc.slots > 32) return error.BadExperts;
++    if (e.fast) |f| if (promptable(l, rows) and x_dtype == .bf16 and wts != 0 and l.experts >= 1 and l.experts <= 512 and l.codebook == .mcg and l.gu_stride == 0 and bits.lo >= 2 and bits.hi <= 16 and bits.lo <= bits.hi) {
++        var c = l;
++        c.act_mode = 3;
++        c.caps = .{ caps.gate, caps.up };
++        const csc = try carve(l, sc, rows, false);
++        try runPromptWith(e, f, s, c, x, x_stride, pick, wts, rows, out, csc, planAt(l, sc), false);
++        return .{ .f = f.combine, .y = csc.y, .wts = wts, .dims = l.dims, .slots = sc.slots };
++    };
++    try run(e, s, l, caps, bits, x, x_stride, x_dtype, pick, wts, rows, out, sc);
++    return null;
++}
++
+ /// exl3_experts.Experts.runWith on core's item plan, with the softcaps as act_mode 3.
+ pub fn run(e: *const Kernels, s: cuda.Stream, l: ex.Layer, caps: Caps, bits: Bits, x: u64, x_stride: usize, x_dtype: ex.DType, pick: u64, wts: u64, rows: usize, out: u64, sc: Scratch) !void {
+     if (rows < 1 or rows > sc.rows or sc.slots < 1 or sc.slots > 32) return error.BadExperts;
+@@ -252,6 +283,11 @@ fn int(n: usize) i32 {
+ /// down into the slot rows (scratch y, over xg|xu: gate/up has read both), then the routing-weighted sum of each
+ /// row's slots (down_combine's order).
+ fn runPrompt(e: *const Kernels, f: Fast, s: cuda.Stream, l: ex.Layer, x: u64, x_stride: usize, pick: u64, wts: u64, rows: usize, out: u64, sc: ex.Scratch, p: grouped.Plan) !void {
++    try runPromptWith(e, f, s, l, x, x_stride, pick, wts, rows, out, sc, p, true);
++}
++
++/// runPrompt; `combine` false leaves the slot combine to the caller (runSplit).
++fn runPromptWith(e: *const Kernels, f: Fast, s: cuda.Stream, l: ex.Layer, x: u64, x_stride: usize, pick: u64, wts: u64, rows: usize, out: u64, sc: ex.Scratch, p: grouped.Plan, combine: bool) !void {
+     const slots = sc.slots;
+     const pairs = rows * slots;
+     const count = l.experts + 1; // standard mode's skip id, as core's runWith routes
+@@ -276,7 +312,7 @@ fn runPrompt(e: *const Kernels, f: Fast, s: cuda.Stream, l: ex.Layer, x: u64, x_
+     const threads: u32 = if (wide != null) 512 else 256;
+     try goShared(gu_f, s, .{ l.width / 128, items, 1 }, threads, if (wide) |w| w.smem[kg] else 0, .{ sc.xg, if (shared) sc.xg else sc.xu, l.gate, l.up, p.items, p.counts, p.members, l.svh_g, l.svh_u, l.suh_d, sc.xd, int(l.dims), int(l.width), @as(i32, if (shared) @intCast(slots) else 1), l.limit, l.act_mode, int(l.experts), l.caps[0], l.caps[1] });
+     try goShared(dn_f, s, .{ l.dims / 256, items, 1 }, threads, if (wide) |w| w.smem[kd] else 0, .{ sc.xd, l.down, p.items, p.counts, p.members, l.svh_d, sc.y, int(l.width), int(l.dims), int(l.experts) });
+-    try go(f.combine, s, .{ rows, l.dims / 128, 1 }, 32, .{ sc.y, wts, out, int(l.dims), int(slots) });
++    if (combine) try go(f.combine, s, .{ rows, l.dims / 128, 1 }, 32, .{ sc.y, wts, out, int(l.dims), int(slots) });
+ }
+ 
+ test "experts: Inkling's expert shapes have built tiles (gate/up 4608 -> 2304 whole and a rank's 1152, down back)" {
+diff --git a/zig/src/families/inkling2/forward.zig b/zig/src/families/inkling2/forward.zig
+index 4b7f0eb..fd9b4de 100644
+--- a/zig/src/families/inkling2/forward.zig
++++ b/zig/src/families/inkling2/forward.zig
+@@ -719,6 +719,59 @@ pub const Forward = struct {
+         return .{ .x = mine, .parts = 1, .stride = 0, .bf16 = true };
+     }
+ 
++    /// Row chunks of a piped experts exchange (TF_INKLING2_MOE_PIPE).
++    const pipe_chunks = 4;
++
++    /// Whether a call's experts exchange can be piped: the ordered, row-owned reduce at two ranks, whole chunks.
++    fn pipes(f: Forward, n: usize) bool {
++        const x = switch (f.exchange) {
++            .local => return false,
++            .nccl => |x| x,
++        };
++        const k = &f.m.ops;
++        return k.moe_pipe and k.row_reduce and x.ordered and !f.decode and f.w.share.world == 2 and
++            n >= ordered_rows and n % (pipe_chunks * 2) == 0 and ops.splits(f.w.config.hidden, 2);
++    }
++
++    /// reduceOrdered's row-owned exchange of the experts' partial, chunk by chunk: the main stream combines a chunk's
++    /// slot rows, then the side stream swaps, sums and gathers that chunk while the main stream combines the next.
++    /// Each row's partial, sum and rounding are the unpiped path's, so the bits are too. A chunk's bf16 rows land on
++    /// fp32 rows the side stream has already sent and summed (chunk c's at bytes c..c+1 of m * h * 2, inside chunk
++    /// c / 2's fp32 rows), never on a chunk the main stream may still be writing.
++    fn pipedReduce(f: Forward, cmb: experts.Combine, n: usize, a: u64, b: u64) !Parts {
++        const x = f.exchange.nccl;
++        const k = &f.m.ops;
++        const s = f.stream;
++        const sd = &f.m.side;
++        const h: usize = f.w.config.hidden;
++        const rank = f.w.share.rank;
++        const mine = f.slot(0, n);
++        const m = n / pipe_chunks;
++        const rr = m / 2;
++        const rb = rr * h * 4;
++        for (0..pipe_chunks) |ci| {
++            try cmb.rows(s, mine, ci * m, m);
++            try sd.fork.record(s);
++            try sd.stream.wait(sd.fork);
++            const ss = sd.stream;
++            const part = mine + ci * m * h * 4;
++            const recv = b + ci * m * h * 4;
++            try x.lib.group(Swap{ .x = x, .s = ss, .pack = part, .recv = recv, .bytes = rb, .rank = rank, .world = 2 }, Swap.post);
++            const own = part + rank * rb;
++            const other = recv + (1 - rank) * rb;
++            const part0 = if (rank == 0) own else other;
++            const part1 = if (rank == 0) other else own;
++            const step = @divExact(@as(i64, @intCast(part1)) - @as(i64, @intCast(part0)), 4);
++            const sums = a + ci * rr * h * 2;
++            try ops.sumRoundAt(k, ss, part0, step, 2, rr * h, sums);
++            const dst = mine + ci * m * h * 2;
++            if (x.group) |g| try g.allGather(ss, sums, dst, rr * h * 2) else try x.lib.check(x.lib.api.ncclAllGather(sums, dst, rr * h, .bf16, x.comm, ss.handle), "ncclAllGather");
++        }
++        try sd.join.record(sd.stream);
++        try s.wait(sd.join);
++        return .{ .x = mine, .parts = 1, .stride = 0, .bf16 = true };
++    }
++
+     fn dense(f: Forward, wt: weights.Linear, x: u64, rows: usize, y: u64, dt: cuda.exl3.DType) !void {
+         try f.proj(f.stream, &f.m.dense, wt, null, 0, x, rows, y, dt);
+     }
+@@ -996,13 +1049,18 @@ pub const Forward = struct {
+                 try ops.topk(k, s, b.scores, l.bias, b.pick, b.wts, n, c.experts, c.topk, c.route_scale);
+             }
+             const out = f.slot(b.moe, n);
++            // TF_INKLING2_MOE_PIPE: one tiled experts call leaves its slot combine to pipedReduce
++            var pending: ?experts.Combine = null;
++            const piped = f.pipes(n) and b.expert_rows >= n and l.experts == .exl3;
+             var r0: usize = 0;
+             while (r0 < n) : (r0 += b.expert_rows) {
+                 const w = @min(b.expert_rows, n - r0);
+                 const caps: experts.Caps = .{ .gate = c.gate_softcap, .up = c.up_softcap };
+                 const sel = r0 * c.topk * 4;
+                 switch (l.experts) {
+-                    .exl3 => |ex| try experts.run(&f.m.experts, s, ex.layer, caps, ex.bits, b.normed + r0 * h * 2, h, .bf16, b.pick + sel, b.wts + sel, w, out + r0 * h * 4, b.exs),
++                    .exl3 => |ex| if (piped) {
++                        pending = try experts.runSplit(&f.m.experts, s, ex.layer, caps, ex.bits, b.normed + r0 * h * 2, h, .bf16, b.pick + sel, b.wts + sel, w, out + r0 * h * 4, b.exs);
++                    } else try experts.run(&f.m.experts, s, ex.layer, caps, ex.bits, b.normed + r0 * h * 2, h, .bf16, b.pick + sel, b.wts + sel, w, out + r0 * h * 4, b.exs),
+                     .modelopt => |ml| if (f.decode)
+                         try modelopt.runF32Decode(&f.m.moe_modelopt.?, s, ml, caps, b.normed + r0 * h * 2, h, b.pick + sel, b.wts + sel, w, c.topk, out + r0 * h * 4, b.moe_modelopt_scratch)
+                     else
+@@ -1020,7 +1078,7 @@ pub const Forward = struct {
+                 },
+                 else => {},
+             };
+-            const mo = try f.summed(b.moe, n, b.ao);
++            const mo = if (pending) |cmb| try f.pipedReduce(cmb, n, b.moe, b.ao) else try f.summed(b.moe, n, b.ao);
+             try ops.conv(k, s, .{ .hist = histAt(hs, i, 3), .x = mo.x, .parts = mo.parts, .part_stride = mo.stride, .x_bf16 = @intFromBool(mo.bf16), .state = cv[3], .w = l.mlp_conv, .resid = b.resid, .out = b.x, .round_in = @intFromBool(!mo.bf16), .c = @intCast(h), .rows = @intCast(n), .mode = 2, .segs = conv_segs, .state_stride = @intCast(3 * h) }, streams);
+         }
+         if (f.taps) |t| if (t.prenorm48) try f.tap(t, b.x, n, tap_layers.len - 1);
+diff --git a/zig/src/families/inkling2/ops.zig b/zig/src/families/inkling2/ops.zig
+index 0386f1a..9c57fbf 100644
+--- a/zig/src/families/inkling2/ops.zig
++++ b/zig/src/families/inkling2/ops.zig
+@@ -66,6 +66,7 @@ pub const Kernels = struct {
+     rowdot_tiles2: cuda.Function, // tf_ink2_rowdot_tiles2: rowdot_tiles's bits, 1.9x on GB10
+     tiles2: bool, // TF_INKLING2_ROUTER_TILES2 (default on): prompt rows take rowdot_tiles2
+     row_reduce: bool, // TF_INKLING2_ROW_REDUCE (default on): ordered prompt reduces own whole rows (forward.zig)
++    moe_pipe: bool, // TF_INKLING2_MOE_PIPE: the experts' exchange in row chunks beside their slot combines (forward.zig)
+     prompt_tail: cuda.Function,
+     embed: cuda.Function,
+     mix: cuda.Function,
+@@ -111,6 +112,7 @@ pub const Kernels = struct {
+             .rowdot_tiles2 = try rows_mod.function("tf_ink2_rowdot_tiles2"),
+             .tiles2 = try @import("sys").environment.read(bool, "TF_INKLING2_ROUTER_TILES2", true),
+             .row_reduce = try @import("sys").environment.read(bool, "TF_INKLING2_ROW_REDUCE", true),
++            .moe_pipe = try @import("sys").environment.read(bool, "TF_INKLING2_MOE_PIPE", false),
+             .prompt_tail = try rows_mod.function("tf_ink2_prompt_tail"),
+             .embed = try mod.function("tf_ink2_embed"),
+             .mix = try mod.function("tf_ink2_mix"),
+diff --git a/zig/src/platform/environment.zig b/zig/src/platform/environment.zig
+index 4095d29..c805fb5 100644
+--- a/zig/src/platform/environment.zig
++++ b/zig/src/platform/environment.zig
+@@ -209,6 +209,7 @@ pub const rules = [_]Rule{
+     .{ .name = "TF_INKLING2_DSPARK_GRANT", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1, with TF_INKLING2_DSPARK_CHANCES=1: the depth rule prices verify rows by the drafts' chances; unset or blank is 1)" },
+     .{ .name = "TF_INKLING2_TAIL_MERGE", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: a prompt pass that would leave a last pass under the tiled expert kernels' rows takes one grid step instead; the tail rows' bits change; unset or blank is 0)" },
+     .{ .name = "TF_INKLING2_DSPARK_CALIB", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: verify grants price a draft by its p's measured landing rate, Phase 13C's table, not p; unset or blank is 0)" },
++    .{ .name = "TF_INKLING2_MOE_PIPE", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: at two ranks a prompt call's experts exchange runs in row chunks beside their slot combines, the same bits; unset or blank is 0)" },
+     .{ .name = "TF_INKLING2_ROW_REDUCE", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: a prompt call's ordered TP reduce gives each rank whole rows, no column split or join, the same bits; unset or blank is 1)" },
+     .{ .name = "TF_INKLING2_ROUTER_TILES2", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: prompt rows' router and conv-tap row dots take tf_ink2_rowdot_tiles2, the same bits; unset or blank is 1)" },
+     .{ .name = "TF_INKLING2_Q8_MERGE", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: a decode row's 8-bit q, gate, r, k and v projections in one grid, the same bits; unset or blank is 1)" },
+-- 
+2.43.0
+

@@ -1,0 +1,899 @@
+From 236e458c859e0f1f4a9c9e8ccaa68f5c7fee5029 Mon Sep 17 00:00:00 2001
+From: MiaAI-Lab <MiaAI-Lab@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 16:07:51 +0200
+Subject: [PATCH] 0014: inkling2-small decode graph PDL and flag-gated L2
+ weight prefetch
+
+Decode launches overlap the grid before them instead of waiting for its launch gap, and an optional side-stream L2
+prefetch of the next layer's 8-bit q weight. Bit-exact: no kernel's arithmetic changes.
+
+- TF_INKLING2_PDL (default 1 from sm_90; 0 restores plain launches): 27 decode kernels launch as programmatic
+  dependent launches (cuLaunchKernelEx, launch.zig .pdl): tf_ink2_mix, tf_ink2_rowdot{,_r8,_r16},
+  tf_ink2_q8dot_r{R}_c{NC} (all 8), tf_ink2_route, tf_ink2_conv (ops); tf_ink2_prep_conv{,8,4}, tf_ink2_rel_table,
+  tf_ink2_attn{,8,4}, tf_ink2_attn_db{,8,4}, tf_ink2_merge{,4} (attention); tf_exl3_grouped_dec_1 (core experts,
+  via a new exl3_experts.Proj.pdl, default false). Each opens with common/pdl.cuh's enter(): griddepcontrol.wait
+  then launch_dependents, so every read and write follows the grids before (a no-op in a plain launch). The RoCE
+  gathers, copies, cuBLASLt, NCCL and every other kernel (prep, the fold and prompt kernels, mix_rows,
+  rowdot_tiles, topk, embed, softcap, the router plan, rot_in, the epilogues) stay plain launches.
+- Restrict rule: inputs another grid writes are plain loads in those kernels, so ptxas cannot lift a read-only
+  LDG.E.CONSTANT above the wait: no const __restrict__ on the activations, caches, tables, segments, tiles,
+  positions, partials and scales, and q8dot/rowdot_rN read x without __ldg. Weights keep theirs, and so do outputs.
+- q8dot streams its warp's weight rows and group scales into L2 (prefetch.global.L2) before the wait: static memory
+  only, while the grid before finishes.
+- TF_INKLING2_L2_PREFETCH (default 0, separate flag for a live A/B against PDL alone): decode calls, after each
+  layer's experts, fork the side stream and bulk-prefetch the next layer's 8-bit q codes into L2
+  (tf_ink2_l2_prefetch: cp.async.bulk.prefetch.L2, 16 KiB a thread), at most half the L2; this runs beside the
+  experts' exchange, the conv and the next mix. The next layer's r/k/v follow it on the side stream, and their
+  join brings it back. Launches.read queries the L2 size and CU_DEVICE_ATTRIBUTE_MAX_PERSISTING_L2_CACHE_SIZE (abi
+  gains it; an unknown attribute reads 0) and logs both. Nothing is set aside as persisting. With q not 8-bit
+  (TF_INKLING2_DENSE_FP8=0) it logs that there is nothing to prefetch.
+- Checks (tools/pdl_exact in the recipe; GB10 sm_121, spark5):
+  - SASS audit (cuobjdump -sass, every one of the 27): before ACQBULK (griddepcontrol.wait) no global access.
+    q8dot's only pre-wait memory instructions are CCTL.E.PF2 weight prefetches, 30-64 of them. No EXIT, and no
+    branch lands past the wait. PREEXIT (launch_dependents) follows it. A control kernel with an __ldg before the
+    wait fails the audit.
+  - pdl_exact compares 7c9dc8c's kernel (plain) with the new one, plain, dependent after a producer that releases
+    its dependents at once and writes every input 300 us late, and both captured in a CUDA graph. It covers every
+    kernel and shape family (TP=2 q/o/k/v/tail q8dot at 1-16 rows, the three cache kinds, sliding and split
+    global, gate/up and down at 2/3/4 bits, 1-8 rows) and a q8dot -> rowdot dependent chain. 913 checks byte
+    identical, 0 differ. The control (an early read) saw garbage in 3 of 3 dependent launches, so the overlap
+    was real.
+  - wave2_exact (7c9dc8c vs this tree, covering prep and the fold kernels): 542 identical.
+  - compute-sanitizer racecheck over each kernel's first case: 0 hazards.
+- Speed is not measured yet: this needs a rebuilt image and a live A/B of TF_INKLING2_PDL and
+  TF_INKLING2_L2_PREFETCH.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ zig/kernels/cuda/common/pdl.cuh        |  37 ++++++++
+ zig/kernels/cuda/exl3_experts.cu       |   4 +
+ zig/kernels/cuda/inkling2/attention.cu | 113 +++++++++++++++----------
+ zig/kernels/cuda/inkling2/ops.cu       |  59 ++++++++++---
+ zig/src/cuda/abi.zig                   |   1 +
+ zig/src/cuda/exl3_experts.zig          |   7 +-
+ zig/src/families/inkling2/engine.zig   |   8 ++
+ zig/src/families/inkling2/experts.zig  |   6 +-
+ zig/src/families/inkling2/forward.zig  |  55 +++++++++++-
+ zig/src/families/inkling2/kernels.zig  |  18 ++--
+ zig/src/families/inkling2/ops.zig      |  35 ++++++--
+ zig/src/platform/environment.zig       |   2 +
+ 12 files changed, 273 insertions(+), 72 deletions(-)
+ create mode 100644 zig/kernels/cuda/common/pdl.cuh
+
+diff --git a/zig/kernels/cuda/common/pdl.cuh b/zig/kernels/cuda/common/pdl.cuh
+new file mode 100644
+index 0000000..d6cbeff
+--- /dev/null
++++ b/zig/kernels/cuda/common/pdl.cuh
+@@ -0,0 +1,37 @@
++// Programmatic dependent launch (PDL) in a kernel: griddepcontrol.wait and launch_dependents, no-ops in a plain launch.
++//
++// A kernel launched dependent (cuLaunchKernelEx, programmatic stream serialization) may start while the grid before it
++// runs. Its every read of a buffer an earlier grid wrote, and its every write, must follow wait(); wait() returns once
++// the grids before have completed and their writes are visible. So: wait() first, then launch_dependents(), then the
++// body. Inputs another grid writes are read as plain loads (no const __restrict__ and no __ldg): ptxas may move a
++// non-coherent load (LDG.E.CONSTANT) it takes as read-only for the whole kernel above the wait. Weights loaded once at
++// start-up keep theirs. In SASS: wait is ACQBULK, launch_dependents PREEXIT, prefetch_l2 CCTL.E.PF2.
++#pragma once
++
++namespace tf_pdl {
++
++__device__ __forceinline__ void wait() {
++#if __CUDA_ARCH__ >= 900
++    asm volatile("griddepcontrol.wait;\n" ::: "memory");
++#endif
++}
++
++__device__ __forceinline__ void launch_dependents() {
++#if __CUDA_ARCH__ >= 900
++    asm volatile("griddepcontrol.launch_dependents;\n" ::: "memory");
++#endif
++}
++
++// A dependent kernel's first statement: then it reads and writes exactly as a plain launch, and the next dependent
++// grid may be scheduled once every block of this one has started.
++__device__ __forceinline__ void enter() {
++    wait();
++    launch_dependents();
++}
++
++// A line of a static weight into L2 before wait(): memory no grid writes (never an activation), so it may load early.
++__device__ __forceinline__ void prefetch_l2(const void* p) {
++    asm volatile("prefetch.global.L2 [%0];\n" ::"l"(p));
++}
++
++}  // namespace tf_pdl
+diff --git a/zig/kernels/cuda/exl3_experts.cu b/zig/kernels/cuda/exl3_experts.cu
+index 511ccdb..816e493 100644
+--- a/zig/kernels/cuda/exl3_experts.cu
++++ b/zig/kernels/cuda/exl3_experts.cu
+@@ -416,9 +416,13 @@ extern "C" __global__ void __launch_bounds__(256, 2) tf_exl3_prompt_down_k6(cons
+ // after the others, so their SASS stays as it was.
+ 
+ #include "exl3_grouped_dec.cuh"
++#include "common/pdl.cuh"
+ 
+ // mcg decode rows, 64 columns by 16 members: tf_exl3_grouped_1's sums (the same z), 3-bit tiles through a cp.async ring.
++// Inkling 2's decode graphs launch it dependent (TF_INKLING2_PDL): the item plan, the rotated inputs and z only after
++// tf_pdl::enter() (GroupedArgs' pointers carry no __restrict__, so their loads stay coherent and below the wait).
+ extern "C" __global__ void tf_exl3_grouped_dec_1(tf_exl3::GroupedArgs a) {
++    tf_pdl::enter();
+     tf_exl3::dec_body<1, GROUPED_LOAD>(a, blockIdx.x, blockIdx.y, blockIdx.z);
+ }
+ 
+diff --git a/zig/kernels/cuda/inkling2/attention.cu b/zig/kernels/cuda/inkling2/attention.cu
+index 72e8745..6168694 100644
+--- a/zig/kernels/cuda/inkling2/attention.cu
++++ b/zig/kernels/cuda/inkling2/attention.cu
+@@ -6,6 +6,7 @@
+ #include <type_traits>
+ 
+ #include "common/cp_async.cuh"
++#include "common/pdl.cuh"
+ #include "common/qmm_frag.cuh"
+ #include "kv4.cuh"
+ 
+@@ -115,11 +116,11 @@ __device__ __forceinline__ void kvRow(float* x, int lane, bool key, int h, int p
+ // KV4: q, k and v rotated by H (kv4.cuh), k and v as int4 codes of 32-dim groups (byte e / 2 of element e, the
+ // group's fp16 scale at e / 32): the attention runs in the rotated basis and the merge rotates its output back.
+ template <bool KV8, bool KV4 = false>
+-__device__ __forceinline__ void prepRow(const uint16_t* __restrict__ q_raw, const uint16_t* __restrict__ k_raw,
+-                                        const uint16_t* __restrict__ v_raw, const uint16_t* __restrict__ rel_raw,
++__device__ __forceinline__ void prepRow(const uint16_t* q_raw, const uint16_t* k_raw,
++                                        const uint16_t* v_raw, const uint16_t* rel_raw,
+                                         const uint16_t* __restrict__ q_scale, const uint16_t* __restrict__ rel_scale,
+-                                        const int* __restrict__ rpos, const int* __restrict__ rseg,
+-                                        const Seg* __restrict__ segs, uint16_t* __restrict__ q_out,
++                                        const int* rpos, const int* rseg,
++                                        const Seg* segs, uint16_t* __restrict__ q_out,
+                                         uint16_t* __restrict__ rel_out, uint16_t* __restrict__ kc,
+                                         uint16_t* __restrict__ vc, int heads, int kv_heads, int ring, int global,
+                                         float qk_clip, float rel_clip, float floor_pos, float alpha, float eps,
+@@ -181,11 +182,11 @@ struct ConvPrep {
+ };
+ 
+ template <bool KV8, bool KV4 = false>
+-__device__ __forceinline__ void prepConvRow(const uint16_t* __restrict__ q_raw, const uint16_t* __restrict__ k_raw,
+-                                            const uint16_t* __restrict__ v_raw, const uint16_t* __restrict__ rel_raw,
++__device__ __forceinline__ void prepConvRow(const uint16_t* q_raw, const uint16_t* k_raw,
++                                            const uint16_t* v_raw, const uint16_t* rel_raw,
+                                             const uint16_t* __restrict__ q_scale,
+-                                            const uint16_t* __restrict__ rel_scale, const int* __restrict__ rpos,
+-                                            const int* __restrict__ rseg, const Seg* __restrict__ segs,
++                                            const uint16_t* __restrict__ rel_scale, const int* rpos,
++                                            const int* rseg, const Seg* segs,
+                                             uint16_t* __restrict__ q_out, uint16_t* __restrict__ rel_out,
+                                             uint16_t* __restrict__ kc, uint16_t* __restrict__ vc, int heads,
+                                             int kv_heads, int ring, int global, float qk_clip, float rel_clip,
+@@ -256,11 +257,12 @@ __device__ __forceinline__ void prepConvRow(const uint16_t* __restrict__ q_raw,
+ 
+ using ink2::Seg;
+ 
++// q_raw .. rel_raw, rpos, rseg and segs are other grids' rows (plain: prep_conv is a dependent launch, common/pdl.cuh)
+ #define TF_INK2_PREP_ARGS                                                                                          \
+-    const uint16_t *__restrict__ q_raw, const uint16_t *__restrict__ k_raw, const uint16_t *__restrict__ v_raw,    \
+-        const uint16_t *__restrict__ rel_raw, const uint16_t *__restrict__ q_scale,                                \
+-        const uint16_t *__restrict__ rel_scale, const int *__restrict__ rpos, const int *__restrict__ rseg,        \
+-        const Seg *__restrict__ segs, uint16_t *__restrict__ q_out, uint16_t *__restrict__ rel_out,                \
++    const uint16_t *q_raw, const uint16_t *k_raw, const uint16_t *v_raw,                                           \
++        const uint16_t *rel_raw, const uint16_t *__restrict__ q_scale,                                             \
++        const uint16_t *__restrict__ rel_scale, const int *rpos, const int *rseg,                                  \
++        const Seg *segs, uint16_t *__restrict__ q_out, uint16_t *__restrict__ rel_out,                             \
+         uint16_t *__restrict__ kc, uint16_t *__restrict__ vc, int heads, int kv_heads, int ring, int global,       \
+         float qk_clip, float rel_clip, float floor_pos, float alpha, float eps
+ #define TF_INK2_PREP_PASS                                                                                          \
+@@ -282,24 +284,30 @@ extern "C" __global__ void tf_ink2_prep4(TF_INK2_PREP_ARGS, __half* __restrict__
+ }
+ 
+ // tf_ink2_prep{,8,4} with the decode call's K and V convs fused in (prepConvRow): grid x max(rows, n_streams).
++// Dependent launches in decode graphs (TF_INKLING2_PDL): everything after tf_pdl::enter().
+ extern "C" __global__ void tf_ink2_prep_conv(TF_INK2_PREP_ARGS, const ink2::ConvPrep cp) {
++    tf_pdl::enter();
+     ink2::prepConvRow<false>(TF_INK2_PREP_PASS, nullptr, nullptr, nullptr, nullptr, cp);
+ }
+ 
+ extern "C" __global__ void tf_ink2_prep_conv8(TF_INK2_PREP_ARGS, float* __restrict__ ksc, float* __restrict__ vsc,
+                                               const ink2::ConvPrep cp) {
++    tf_pdl::enter();
+     ink2::prepConvRow<true>(TF_INK2_PREP_PASS, ksc, vsc, nullptr, nullptr, cp);
+ }
+ 
+ extern "C" __global__ void tf_ink2_prep_conv4(TF_INK2_PREP_ARGS, __half* __restrict__ ksc, __half* __restrict__ vsc,
+                                               const ink2::ConvPrep cp) {
++    tf_pdl::enter();
+     ink2::prepConvRow<false, true>(TF_INK2_PREP_PASS, nullptr, nullptr, ksc, vsc, cp);
+ }
+ 
+ // tab[row, head, d] = bf16(rel[row, head, :] . proj[:, d]) for d < 1024, fp32 sums in tap order (rel_logits_proj).
+-extern "C" __global__ void tf_ink2_rel_table(const uint16_t* __restrict__ rel, const uint16_t* __restrict__ proj,
++// A dependent launch in decode graphs: rel (prep's rows) read coherently after tf_pdl::enter().
++extern "C" __global__ void tf_ink2_rel_table(const uint16_t* rel, const uint16_t* __restrict__ proj,
+                                              uint16_t* __restrict__ tab) {
+     using namespace ink2;
++    tf_pdl::enter();
+     const size_t rh = blockIdx.x;
+     float r[kRel];
+     for (int j = 0; j < kRel; ++j) r[j] = bf(rel[rh * kRel + j]);
+@@ -332,15 +340,15 @@ __device__ __forceinline__ float scaled(float o, float a, float p, float b) {
+ // DB (TF_INKLING2_ATTN_DB): each next K/V tile's loads in flight while the current one is summed; the same tiles,
+ // values and sums in the same order as the synchronous loads, so the same bits.
+ template <bool FOLD, bool KV8, bool KV4 = false, bool DB = false>
+-__device__ __forceinline__ void attnTile(const uint16_t* __restrict__ q, const uint16_t* __restrict__ kc,
+-                                         const uint16_t* __restrict__ vc, const uint16_t* __restrict__ tab,
+-                                         const Seg* __restrict__ segs, const int2* __restrict__ tiles,
++__device__ __forceinline__ void attnTile(const uint16_t* q, const uint16_t* kc,
++                                         const uint16_t* vc, const uint16_t* tab,
++                                         const Seg* segs, const int2* tiles,
+                                          float* __restrict__ part_o, float2* __restrict__ part_ml, int heads,
+                                          int kv_heads, int ring, int window, int chunk, int c0, int chunks,
+                                          float scale, int split, uint16_t* ks, uint16_t* vs,
+-                                         const float* __restrict__ ksc, const float* __restrict__ vsc,
+-                                         const __half* __restrict__ ksc4 = nullptr,
+-                                         const __half* __restrict__ vsc4 = nullptr) {
++                                         const float* ksc, const float* vsc,
++                                         const __half* ksc4 = nullptr,
++                                         const __half* vsc4 = nullptr) {
+     const int2 tile = tiles[blockIdx.x];
+     const Seg s = segs[tile.x];
+     const int group = heads / kv_heads;
+@@ -605,12 +613,15 @@ __device__ __forceinline__ void attnTile(const uint16_t* __restrict__ q, const u
+ }  // namespace ink2
+ 
+ // Sliding layers (a chunk a block) and split global calls (a sub-chunk a block, `chunks` partials a row and head).
++// tf_ink2_attn{,8,4} and tf_ink2_attn_db{,8,4} are dependent launches in decode graphs (TF_INKLING2_PDL): q, the
++// caches, table, segments, tiles and scales are plain loads, all after tf_pdl::enter().
+ extern "C" __global__ void __launch_bounds__(128)
+-    tf_ink2_attn(const uint16_t* __restrict__ q, const uint16_t* __restrict__ kc, const uint16_t* __restrict__ vc,
+-                 const uint16_t* __restrict__ tab, const Seg* __restrict__ segs, const int2* __restrict__ tiles,
++    tf_ink2_attn(const uint16_t* q, const uint16_t* kc, const uint16_t* vc,
++                 const uint16_t* tab, const Seg* segs, const int2* tiles,
+                  float* __restrict__ part_o, float2* __restrict__ part_ml, int heads, int kv_heads, int ring,
+                  int window, int chunk, int c0, int chunks, float scale, int split) {
+     using namespace ink2;
++    tf_pdl::enter();
+     __shared__ __align__(16) uint16_t ks[kKeys * kPad];
+     __shared__ __align__(16) uint16_t vs[kKeys * kPad];
+     attnTile<false, false>(q, kc, vc, tab, segs, tiles, part_o, part_ml, heads, kv_heads, ring, window, chunk, c0,
+@@ -619,12 +630,13 @@ extern "C" __global__ void __launch_bounds__(128)
+ 
+ // tf_ink2_attn over fp8 caches.
+ extern "C" __global__ void __launch_bounds__(128)
+-    tf_ink2_attn8(const uint16_t* __restrict__ q, const uint16_t* __restrict__ kc, const uint16_t* __restrict__ vc,
+-                  const uint16_t* __restrict__ tab, const Seg* __restrict__ segs, const int2* __restrict__ tiles,
++    tf_ink2_attn8(const uint16_t* q, const uint16_t* kc, const uint16_t* vc,
++                  const uint16_t* tab, const Seg* segs, const int2* tiles,
+                   float* __restrict__ part_o, float2* __restrict__ part_ml, int heads, int kv_heads, int ring,
+-                  int window, int chunk, int c0, int chunks, float scale, int split, const float* __restrict__ ksc,
+-                  const float* __restrict__ vsc) {
++                  int window, int chunk, int c0, int chunks, float scale, int split, const float* ksc,
++                  const float* vsc) {
+     using namespace ink2;
++    tf_pdl::enter();
+     __shared__ __align__(16) uint16_t ks[kKeys * kPad];
+     __shared__ __align__(16) uint16_t vs[kKeys * kPad];
+     attnTile<false, true>(q, kc, vc, tab, segs, tiles, part_o, part_ml, heads, kv_heads, ring, window, chunk, c0,
+@@ -633,12 +645,13 @@ extern "C" __global__ void __launch_bounds__(128)
+ 
+ // tf_ink2_attn over int4 caches (q and the partials in the rotated basis).
+ extern "C" __global__ void __launch_bounds__(128)
+-    tf_ink2_attn4(const uint16_t* __restrict__ q, const uint16_t* __restrict__ kc, const uint16_t* __restrict__ vc,
+-                  const uint16_t* __restrict__ tab, const Seg* __restrict__ segs, const int2* __restrict__ tiles,
++    tf_ink2_attn4(const uint16_t* q, const uint16_t* kc, const uint16_t* vc,
++                  const uint16_t* tab, const Seg* segs, const int2* tiles,
+                   float* __restrict__ part_o, float2* __restrict__ part_ml, int heads, int kv_heads, int ring,
+-                  int window, int chunk, int c0, int chunks, float scale, int split, const __half* __restrict__ ksc,
+-                  const __half* __restrict__ vsc) {
++                  int window, int chunk, int c0, int chunks, float scale, int split, const __half* ksc,
++                  const __half* vsc) {
+     using namespace ink2;
++    tf_pdl::enter();
+     __shared__ __align__(16) uint16_t ks[kKeys * kPad];
+     __shared__ __align__(16) uint16_t vs[kKeys * kPad];
+     attnTile<false, false, true>(q, kc, vc, tab, segs, tiles, part_o, part_ml, heads, kv_heads, ring, window, chunk,
+@@ -649,11 +662,12 @@ extern "C" __global__ void __launch_bounds__(128)
+ // the same tiles and sums, so the same bits. bf16: two cp.async stages of K and V in dynamic shared memory
+ // (kernels.zig db_shared); fp8 and int4: the next tile's codes and scales in registers, the one tile as before.
+ extern "C" __global__ void __launch_bounds__(128)
+-    tf_ink2_attn_db(const uint16_t* __restrict__ q, const uint16_t* __restrict__ kc, const uint16_t* __restrict__ vc,
+-                    const uint16_t* __restrict__ tab, const Seg* __restrict__ segs, const int2* __restrict__ tiles,
++    tf_ink2_attn_db(const uint16_t* q, const uint16_t* kc, const uint16_t* vc,
++                    const uint16_t* tab, const Seg* segs, const int2* tiles,
+                     float* __restrict__ part_o, float2* __restrict__ part_ml, int heads, int kv_heads, int ring,
+                     int window, int chunk, int c0, int chunks, float scale, int split) {
+     using namespace ink2;
++    tf_pdl::enter();
+     extern __shared__ __align__(16) uint16_t dsm[];
+     attnTile<false, false, false, true>(q, kc, vc, tab, segs, tiles, part_o, part_ml, heads, kv_heads, ring, window,
+                                         chunk, c0, chunks, scale, split, dsm, dsm + 2 * kKeys * kPad, nullptr,
+@@ -661,12 +675,13 @@ extern "C" __global__ void __launch_bounds__(128)
+ }
+ 
+ extern "C" __global__ void __launch_bounds__(128)
+-    tf_ink2_attn_db8(const uint16_t* __restrict__ q, const uint16_t* __restrict__ kc, const uint16_t* __restrict__ vc,
+-                     const uint16_t* __restrict__ tab, const Seg* __restrict__ segs, const int2* __restrict__ tiles,
++    tf_ink2_attn_db8(const uint16_t* q, const uint16_t* kc, const uint16_t* vc,
++                     const uint16_t* tab, const Seg* segs, const int2* tiles,
+                      float* __restrict__ part_o, float2* __restrict__ part_ml, int heads, int kv_heads, int ring,
+-                     int window, int chunk, int c0, int chunks, float scale, int split, const float* __restrict__ ksc,
+-                     const float* __restrict__ vsc) {
++                     int window, int chunk, int c0, int chunks, float scale, int split, const float* ksc,
++                     const float* vsc) {
+     using namespace ink2;
++    tf_pdl::enter();
+     __shared__ __align__(16) uint16_t ks[kKeys * kPad];
+     __shared__ __align__(16) uint16_t vs[kKeys * kPad];
+     attnTile<false, true, false, true>(q, kc, vc, tab, segs, tiles, part_o, part_ml, heads, kv_heads, ring, window,
+@@ -674,12 +689,13 @@ extern "C" __global__ void __launch_bounds__(128)
+ }
+ 
+ extern "C" __global__ void __launch_bounds__(128)
+-    tf_ink2_attn_db4(const uint16_t* __restrict__ q, const uint16_t* __restrict__ kc, const uint16_t* __restrict__ vc,
+-                     const uint16_t* __restrict__ tab, const Seg* __restrict__ segs, const int2* __restrict__ tiles,
++    tf_ink2_attn_db4(const uint16_t* q, const uint16_t* kc, const uint16_t* vc,
++                     const uint16_t* tab, const Seg* segs, const int2* tiles,
+                      float* __restrict__ part_o, float2* __restrict__ part_ml, int heads, int kv_heads, int ring,
+                      int window, int chunk, int c0, int chunks, float scale, int split,
+-                     const __half* __restrict__ ksc, const __half* __restrict__ vsc) {
++                     const __half* ksc, const __half* vsc) {
+     using namespace ink2;
++    tf_pdl::enter();
+     __shared__ __align__(16) uint16_t ks[kKeys * kPad];
+     __shared__ __align__(16) uint16_t vs[kKeys * kPad];
+     attnTile<false, false, true, true>(q, kc, vc, tab, segs, tiles, part_o, part_ml, heads, kv_heads, ring, window,
+@@ -732,9 +748,9 @@ namespace ink2 {
+ // Per (row, head): its chunks folded in order (subs > 1: each from its sub-chunks first), the sink, then the gate.
+ // KV4: the folded output is in the rotated basis; H (its own inverse) takes it back before the gate.
+ template <bool KV4>
+-__device__ __forceinline__ void mergeRow(const float* __restrict__ part_o, const float2* __restrict__ part_ml,
+-                                         const uint16_t* __restrict__ sink, const uint16_t* __restrict__ gate,
+-                                         const int* __restrict__ rpos, uint16_t* __restrict__ out, int heads,
++__device__ __forceinline__ void mergeRow(const float* part_o, const float2* part_ml,
++                                         const uint16_t* sink, const uint16_t* gate,
++                                         const int* rpos, uint16_t* __restrict__ out, int heads,
+                                          int window, int chunk, int c0, int chunks, int subs) {
+     const size_t rh = blockIdx.x;
+     const int row = static_cast<int>(rh / heads), d = threadIdx.x;
+@@ -781,13 +797,20 @@ __device__ __forceinline__ void mergeRow(const float* __restrict__ part_o, const
+ 
+ }  // namespace ink2
+ 
++// every input another grid's rows (plain: dependent launches in decode graphs), the output after tf_pdl::enter()
+ #define TF_INK2_MERGE_ARGS                                                                                         \
+-    const float *__restrict__ part_o, const float2 *__restrict__ part_ml, const uint16_t *__restrict__ sink,      \
+-        const uint16_t *__restrict__ gate, const int *__restrict__ rpos, uint16_t *__restrict__ out, int heads,    \
++    const float *part_o, const float2 *part_ml, const uint16_t *sink,                                              \
++        const uint16_t *gate, const int *rpos, uint16_t *__restrict__ out, int heads,                              \
+         int window, int chunk, int c0, int chunks, int subs
+ #define TF_INK2_MERGE_PASS part_o, part_ml, sink, gate, rpos, out, heads, window, chunk, c0, chunks, subs
+ 
+-extern "C" __global__ void tf_ink2_merge(TF_INK2_MERGE_ARGS) { ink2::mergeRow<false>(TF_INK2_MERGE_PASS); }
++extern "C" __global__ void tf_ink2_merge(TF_INK2_MERGE_ARGS) {
++    tf_pdl::enter();
++    ink2::mergeRow<false>(TF_INK2_MERGE_PASS);
++}
+ 
+ // tf_ink2_merge for int4 caches: the output rotated back by H before the gate (128 threads a block).
+-extern "C" __global__ void tf_ink2_merge4(TF_INK2_MERGE_ARGS) { ink2::mergeRow<true>(TF_INK2_MERGE_PASS); }
++extern "C" __global__ void tf_ink2_merge4(TF_INK2_MERGE_ARGS) {
++    tf_pdl::enter();
++    ink2::mergeRow<true>(TF_INK2_MERGE_PASS);
++}
+diff --git a/zig/kernels/cuda/inkling2/ops.cu b/zig/kernels/cuda/inkling2/ops.cu
+index 0ca6cc1..5a8360e 100644
+--- a/zig/kernels/cuda/inkling2/ops.cu
++++ b/zig/kernels/cuda/inkling2/ops.cu
+@@ -5,6 +5,7 @@
+ #include <cuda_fp8.h>
+ #include <cuda_pipeline.h>
+ #include "exl3_decode.cuh"
++#include "common/pdl.cuh"
+ 
+ namespace ink2o {
+ 
+@@ -82,7 +83,9 @@ __device__ __forceinline__ void mixStage(const MixArgs& a, size_t row, int c0, u
+ }
+ 
+ // Narrow calls (decode rows): staged slices; the same sums in the same order as tf_ink2_mix_rows.
++// Decode graphs launch it dependent (TF_INKLING2_PDL): every block, partial and output only after tf_pdl::enter().
+ extern "C" __global__ void __launch_bounds__(512) tf_ink2_mix(const MixArgs a) {
++    tf_pdl::enter();
+     constexpr int kV = (kMaxBlocks + 1) * (1 + kMaxQueries);
+     __shared__ float sh[32 * kV];
+     __shared__ float wts[kMaxQueries][kMaxBlocks + 1];
+@@ -250,8 +253,10 @@ extern "C" __global__ void __launch_bounds__(512) tf_ink2_mix_rows(const MixArgs
+ }
+ 
+ // out[row, j] = x[row, :] . W[j, :] in fp32 (bf16 inputs), a warp an output; act 1 takes the sigmoid; bf16 or fp32 out.
+-extern "C" __global__ void __launch_bounds__(256) tf_ink2_rowdot(const uint16_t* __restrict__ x, const uint16_t* __restrict__ W,
++// x, another grid's rows, is read coherently after tf_pdl::enter() (a dependent launch in decode graphs).
++extern "C" __global__ void __launch_bounds__(256) tf_ink2_rowdot(const uint16_t* x, const uint16_t* __restrict__ W,
+                                                                 void* __restrict__ out, int J, int C, int out_bf16, int act) {
++    tf_pdl::enter();
+     const int lane = threadIdx.x & 31, j = blockIdx.y * 8 + (threadIdx.x >> 5);
+     if (j >= J) return;
+     const size_t row = blockIdx.x;
+@@ -271,7 +276,7 @@ extern "C" __global__ void __launch_bounds__(256) tf_ink2_rowdot(const uint16_t*
+ // tf_ink2_rowdot for up to R rows a launch: a warp an output, each weight element read once for every row. Row r's
+ // lane l sums columns l, l + 32, .. in that order, then the same xor tree, so each row's bits are tf_ink2_rowdot's.
+ template <int R>
+-__device__ __forceinline__ void rowdotRows(const uint16_t* __restrict__ x, const uint16_t* __restrict__ W,
++__device__ __forceinline__ void rowdotRows(const uint16_t* x, const uint16_t* __restrict__ W,
+                                            void* __restrict__ out, int rows, int J, int C, int out_bf16, int act) {
+     const int lane = threadIdx.x & 31, j = blockIdx.x * 8 + (threadIdx.x >> 5);
+     if (j >= J) return;
+@@ -284,7 +289,7 @@ __device__ __forceinline__ void rowdotRows(const uint16_t* __restrict__ x, const
+         const float wv = bf(__ldg(wr + c));
+ #pragma unroll
+         for (int r = 0; r < R; ++r)
+-            if (r < rows) s[r] += bf(__ldg(x + static_cast<size_t>(r) * C + c)) * wv;
++            if (r < rows) s[r] += bf(x[static_cast<size_t>(r) * C + c]) * wv;
+     }
+ #pragma unroll
+     for (int r = 0; r < R; ++r) {
+@@ -300,8 +305,9 @@ __device__ __forceinline__ void rowdotRows(const uint16_t* __restrict__ x, const
+ }
+ 
+ #define TF_INK2_ROWDOT_ROWS(R)                                                                                         \
+-    extern "C" __global__ void __launch_bounds__(256) tf_ink2_rowdot_r##R(const uint16_t* __restrict__ x,             \
++    extern "C" __global__ void __launch_bounds__(256) tf_ink2_rowdot_r##R(const uint16_t* x,                         \
+         const uint16_t* __restrict__ W, void* __restrict__ out, int rows, int J, int C, int out_bf16, int act) {        \
++        tf_pdl::enter();                                                                                               \
+         rowdotRows<R>(x, W, out, rows, J, C, out_bf16, act);                                                           \
+     }
+ TF_INK2_ROWDOT_ROWS(8)
+@@ -435,17 +441,28 @@ __device__ __forceinline__ void q8x4(uint32_t q, float (&f)[4]) {
+ // read once for every row and x once for NC outputs; blockIdx.y takes rows from R * blockIdx.y (narrow weights run a
+ // block row a row, so the grid fills the GPU). Lane l takes columns 4l..4l+3 of every group in group order, each
+ // weight as code * scale in fp32, four fmas a row, then the xor tree: a row's bits are the same at any R, NC or grid.
++// A dependent launch (TF_INKLING2_PDL): the warp's weight rows and scales stream into L2 before tf_pdl::enter() (they
++// are static), x (another grid's rows) is read coherently after it, and every output is written after it.
+ template <int R, int NC>
+-__device__ __forceinline__ void q8Rows(const uint16_t* __restrict__ x, const int8_t* __restrict__ W,
++__device__ __forceinline__ void q8Rows(const uint16_t* x, const int8_t* __restrict__ W,
+                                        const float* __restrict__ scale, void* __restrict__ out, int rows, int J, int C,
+                                        int out_bf16, int act) {
+     const int lane = threadIdx.x & 31, j0 = (blockIdx.x * 8 + (threadIdx.x >> 5)) * NC;
+     const int r0 = blockIdx.y * R;
++    const int groups = C / kQ8Group;
++    if (j0 < J) {
++#pragma unroll
++        for (int t = 0; t < NC; ++t) {
++            const int j = min(j0 + t, J - 1);
++            for (int c = lane * 128; c < C; c += 32 * 128) tf_pdl::prefetch_l2(W + static_cast<size_t>(j) * C + c);
++            if (lane * 32 < groups) tf_pdl::prefetch_l2(scale + static_cast<size_t>(j) * groups + lane * 32);
++        }
++    }
++    tf_pdl::enter();
+     if (j0 >= J || r0 >= rows) return;
+     rows = min(R, rows - r0);
+     x += static_cast<size_t>(r0) * C;
+     out = static_cast<char*>(out) + static_cast<size_t>(r0) * J * (out_bf16 ? 2 : 4);
+-    const int groups = C / kQ8Group;
+     float s[R][NC];
+ #pragma unroll
+     for (int r = 0; r < R; ++r)
+@@ -466,7 +483,7 @@ __device__ __forceinline__ void q8Rows(const uint16_t* __restrict__ x, const int
+ #pragma unroll
+         for (int r = 0; r < R; ++r) {
+             if (r >= rows) break;
+-            const uint2 u = __ldg(reinterpret_cast<const uint2*>(x + static_cast<size_t>(r) * C + c));
++            const uint2 u = *reinterpret_cast<const uint2*>(x + static_cast<size_t>(r) * C + c);
+             const float xv[4] = {bf(static_cast<uint16_t>(u.x & 0xffffu)), bf(static_cast<uint16_t>(u.x >> 16)),
+                                  bf(static_cast<uint16_t>(u.y & 0xffffu)), bf(static_cast<uint16_t>(u.y >> 16))};
+ #pragma unroll
+@@ -493,7 +510,7 @@ __device__ __forceinline__ void q8Rows(const uint16_t* __restrict__ x, const int
+ }
+ 
+ #define TF_INK2_Q8_ROWS(R, NC)                                                                                         \
+-    extern "C" __global__ void __launch_bounds__(256) tf_ink2_q8dot_r##R##_c##NC(const uint16_t* __restrict__ x,      \
++    extern "C" __global__ void __launch_bounds__(256) tf_ink2_q8dot_r##R##_c##NC(const uint16_t* x,                  \
+         const int8_t* __restrict__ W, const float* __restrict__ scale, void* __restrict__ out, int rows, int J, int C, \
+         int out_bf16, int act) {                                                                                       \
+         q8Rows<R, NC>(x, W, scale, out, rows, J, C, out_bf16, act);                                                    \
+@@ -590,12 +607,14 @@ extern "C" __global__ void __launch_bounds__(512) tf_ink2_topk(const float* __re
+ // rows x E / 8), then the last of a row's blocks to finish picks as tf_ink2_topk does in one warp: top-K of score +
+ // bias (ties to the lower id, a total order, so any reduction finds the same picks), weights summed in pick order,
+ // score / (sum + 1e-20) * scale: the same bits. E <= 512, K <= 32. done[row] counts the row's finished blocks; the
+-// last one leaves it zero for the next call (a zeroed u32 a row, kept between calls).
+-extern "C" __global__ void __launch_bounds__(256) tf_ink2_route(const uint16_t* __restrict__ x, const uint16_t* __restrict__ W,
++// last one leaves it zero for the next call (a zeroed u32 a row, kept between calls). A dependent launch in decode
++// graphs: x (another grid's rows) read coherently, and every write and the counter, after tf_pdl::enter().
++extern "C" __global__ void __launch_bounds__(256) tf_ink2_route(const uint16_t* x, const uint16_t* __restrict__ W,
+                                                                float* __restrict__ scores, int E, int C,
+                                                                const float* __restrict__ bias, int* __restrict__ pick,
+                                                                float* __restrict__ wts, int K, float scale,
+                                                                unsigned* __restrict__ done) {
++    tf_pdl::enter();
+     constexpr int kPer = 16;  // scores a lane holds: E <= 32 * kPer
+     const int lane = threadIdx.x & 31, j = blockIdx.y * 8 + (threadIdx.x >> 5);
+     const size_t row = blockIdx.x;
+@@ -667,7 +686,9 @@ struct ConvArgs {
+ };
+ 
+ // Rows in blocks of 32 (z), each from its three prior inputs recomputed (same bits); block 0 owns the state.
++// A dependent launch in decode graphs: everything after tf_pdl::enter().
+ extern "C" __global__ void __launch_bounds__(128) tf_ink2_conv(const ConvArgs a) {
++    tf_pdl::enter();
+     const int c = blockIdx.x * blockDim.x + threadIdx.x;
+     const int C = a.C, r0 = blockIdx.z * 32, hd = a.dyn ? c / (C / a.heads) : 0;
+     const int4 sg = a.segs ? a.segs[blockIdx.y] : make_int4(0, a.rows, 0, 0);
+@@ -929,3 +950,21 @@ extern "C" __global__ void tf_ink2_join_cols_bf16(const uint4* __restrict__ x, u
+         out[i] = x[(static_cast<long long>(p) * rows + row) * sc8 + j];
+     }
+ }
++
++// TF_INKLING2_L2_PREFETCH (default 0): `bytes` of a static weight at `p` into L2, from the side stream while the main
++// stream's grids wait on attention and the exchanges (the next layer's q projection, ops.zig l2Prefetch). Bulk L2
++// prefetches of 16 KiB a thread from sm_90 (cp.async.bulk.prefetch.L2, the copy engine's; no registers, no shared
++// memory), line prefetches below. Hints only: nothing is written, so the bits of every kernel stay as they are.
++extern "C" __global__ void __launch_bounds__(256) tf_ink2_l2_prefetch(const char* __restrict__ p, long long bytes) {
++    constexpr long long kChunk = 16384;
++    const long long step = static_cast<long long>(gridDim.x) * blockDim.x * kChunk;
++    for (long long at = (static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x) * kChunk; at < bytes; at += step) {
++        const long long left = bytes - at;
++#if __CUDA_ARCH__ >= 900
++        const unsigned n = static_cast<unsigned>(left < kChunk ? left : kChunk) & ~15u;  // 16-byte multiples
++        if (n) asm volatile("cp.async.bulk.prefetch.L2.global [%0], %1;\n" ::"l"(p + at), "r"(n) : "memory");
++#else
++        for (long long o = 0; o < left && o < kChunk; o += 128) asm volatile("prefetch.global.L2 [%0];\n" ::"l"(p + at + o));
++#endif
++    }
++}
+diff --git a/zig/src/cuda/abi.zig b/zig/src/cuda/abi.zig
+index 7c7d98a..4ee20c1 100644
+--- a/zig/src/cuda/abi.zig
++++ b/zig/src/cuda/abi.zig
+@@ -40,6 +40,7 @@ pub const DeviceAttribute = enum(c_int) {
+     max_shared_memory_per_multiprocessor = 81,
+     max_shared_memory_per_block_optin = 97,
+     virtual_memory_management_supported = 102,
++    max_persisting_l2_cache_size = 108,
+     gpu_direct_rdma_with_cuda_vmm_supported = 110,
+ };
+ 
+diff --git a/zig/src/cuda/exl3_experts.zig b/zig/src/cuda/exl3_experts.zig
+index 5b3367c..4af68c2 100644
+--- a/zig/src/cuda/exl3_experts.zig
++++ b/zig/src/cuda/exl3_experts.zig
+@@ -47,7 +47,8 @@ pub const Layer = struct {
+ };
+ 
+ /// A grouped projection kernel on GroupedArgs and the output columns a block covers (grid y: n / cols).
+-pub const Proj = struct { f: Function, cols: usize };
++/// `pdl`: a dependent launch (cuLaunchKernelEx, programmatic serialization); only for a kernel that waits first.
++pub const Proj = struct { f: Function, cols: usize, pdl: bool = false };
+ 
+ /// The item plan a call takes: the family's Router, the plan buffer the caller holds, and members an item.
+ pub const Items = struct {
+@@ -290,7 +291,7 @@ pub const Experts = struct {
+         g.add(i32d(l.gu_stride));
+         g.add(std_a);
+         g.add(skip_a);
+-        try launch_.launch(pg.f, .{ .grid = .{ .x = @intCast(nx), .y = @intCast(w / pg.cols), .z = @intCast(2 * g_sk * mtu) }, .block = .{ .x = 128, .y = 1, .z = 1 } }, s, &g);
++        try launch_.launch(pg.f, .{ .grid = .{ .x = @intCast(nx), .y = @intCast(w / pg.cols), .z = @intCast(2 * g_sk * mtu) }, .block = .{ .x = 128, .y = 1, .z = 1 }, .pdl = pg.pdl }, s, &g);
+ 
+         var ep: launch_.Args = .{};
+         ep.add(sc.z);
+@@ -330,7 +331,7 @@ pub const Experts = struct {
+         dn.add(@as(i32, 0));
+         dn.add(std_a);
+         dn.add(skip_a);
+-        try launch_.launch(pd.f, .{ .grid = .{ .x = @intCast(nx), .y = @intCast(d / pd.cols), .z = @intCast(d_sk * mtu) }, .block = .{ .x = 128, .y = 1, .z = 1 } }, s, &dn);
++        try launch_.launch(pd.f, .{ .grid = .{ .x = @intCast(nx), .y = @intCast(d / pd.cols), .z = @intCast(d_sk * mtu) }, .block = .{ .x = 128, .y = 1, .z = 1 }, .pdl = pd.pdl }, s, &dn);
+ 
+         var cb: launch_.Args = .{};
+         cb.add(sc.z);
+diff --git a/zig/src/families/inkling2/engine.zig b/zig/src/families/inkling2/engine.zig
+index c648925..afc9672 100644
+--- a/zig/src/families/inkling2/engine.zig
++++ b/zig/src/families/inkling2/engine.zig
+@@ -115,6 +115,14 @@ pub const Engine = struct {
+         const f8: weights.Fp8Load = .{ .k = &e.m.ops, .dense = try env.read(bool, "TF_INKLING2_DENSE_FP8", false), .head = try env.read(bool, "TF_INKLING2_HEAD_FP8", false) };
+         e.w = try weights.load(gpa, io, d, &e.m.dense, stream, dir, c, rank, world, f8);
+         errdefer e.w.deinit();
++        const lp = e.m.launches;
++        const mib = 1 << 20;
++        std.log.info("inkling2: TF_INKLING2_PDL={d}: decode kernels {s}", .{ @intFromBool(lp.pdl), if (lp.pdl) "launch dependent (griddepcontrol, the same bits)" else "launch plain" });
++        if (lp.l2_prefetch > 0) {
++            if (e.w.dense_fp8) {
++                std.log.info("inkling2: TF_INKLING2_L2_PREFETCH=1: each next layer's 8-bit q into L2 from the side stream, at most {d} of the L2's {d} MiB (persisting max {d} MiB, none set aside)", .{ lp.l2_prefetch / mib, lp.l2 / mib, lp.persisting_l2 / mib });
++            } else std.log.info("inkling2: TF_INKLING2_L2_PREFETCH=1 but q is not 8-bit (TF_INKLING2_DENSE_FP8=0): nothing to prefetch", .{});
++        }
+         const heads = e.w.share.heads.len();
+         const kv = e.w.share.kv.len();
+         // a prompt chunk keeps its last row's logits alone (last_logits), at row 0
+diff --git a/zig/src/families/inkling2/experts.zig b/zig/src/families/inkling2/experts.zig
+index b1bb7b2..a94d318 100644
+--- a/zig/src/families/inkling2/experts.zig
++++ b/zig/src/families/inkling2/experts.zig
+@@ -61,6 +61,8 @@ pub const Kernels = struct {
+     mod: cuda.Module,
+     router: grouped.Router,
+     fast: ?Fast = null,
++    /// TF_INKLING2_PDL (Modules.load sets it): tf_exl3_grouped_dec_1 launches dependent (it opens with tf_pdl::enter()).
++    pdl: bool = false,
+ 
+     pub fn load(d: *const cuda.Driver) !Kernels {
+         var main = try ex.Experts.load(d);
+@@ -186,9 +188,9 @@ pub fn run(e: *const Kernels, s: cuda.Stream, l: ex.Layer, caps: Caps, bits: Bit
+     // below the prompt kernels' rows only: at 1,024 rows and up full 16-member items read twice the activations a
+     // weight tile on 64 columns, and core's 128-column kernel is ahead
+     if (e.fast) |f| if (l.codebook == .mcg and rows < prompt_from) {
+-        it.gu = .{ .f = f.dec, .cols = 64 };
++        it.gu = .{ .f = f.dec, .cols = 64, .pdl = e.pdl };
+         // one row: core's 128-column kernel measured ahead on 3- and 4-bit downs after a 2-bit gate/up
+-        if (rows > 1) it.dn = .{ .f = f.dec, .cols = 64 };
++        if (rows > 1) it.dn = .{ .f = f.dec, .cols = 64, .pdl = e.pdl };
+     };
+     try e.main.runWith(s, c, x, x_stride, x_dtype, pick, wts, rows, out, try carve(l, sc, rows, true), 0, it);
+ }
+diff --git a/zig/src/families/inkling2/forward.zig b/zig/src/families/inkling2/forward.zig
+index 4e77f0e..e4eefa2 100644
+--- a/zig/src/families/inkling2/forward.zig
++++ b/zig/src/families/inkling2/forward.zig
+@@ -118,6 +118,7 @@ pub const Modules = struct {
+     bf16_gemm: ?Bf16Prompt = null, // prompt rows' BF16 dense projections via cuBLASLt
+     q8_prompt: ?Q8Prompt = null, // TF_INKLING2_DENSE_FP8 with cuBLASLt: prompt calls' bf16 expansions, two layers
+     mtp: Mtp,
++    launches: Launches = .{},
+ 
+     pub fn load(d: *const cuda.Driver) !Modules {
+         var dense = try cuda.exl3.Dense.load(d);
+@@ -130,7 +131,11 @@ pub const Modules = struct {
+         errdefer o.unload();
+         var mtp = try Mtp.load(d);
+         errdefer mtp.mod.unload();
+-        return .{ .dense = dense, .experts = ex, .attn = attn, .ops = o, .side = try Side.init(d), .mtp = mtp };
++        const lp = try Launches.read(d);
++        o.pdl = lp.pdl;
++        attn.pdl = lp.pdl;
++        ex.pdl = lp.pdl;
++        return .{ .dense = dense, .experts = ex, .attn = attn, .ops = o, .side = try Side.init(d), .mtp = mtp, .launches = lp };
+     }
+ 
+     pub fn deinit(m: *Modules) void {
+@@ -147,6 +152,43 @@ pub const Modules = struct {
+     }
+ };
+ 
++/// The decode launches' policy, read once at load (sm_90 up for both):
++/// - TF_INKLING2_PDL (default 1): mix, rowdot, q8dot, route, conv (ops), prep_conv, rel_table, attn{,_db}, merge
++///   (attention) and tf_exl3_grouped_dec_1 launch as programmatic dependent launches. Each opens with
++///   griddepcontrol.wait then launch_dependents (common/pdl.cuh), so it starts beside the grid before and reads and
++///   writes exactly as a plain launch: the same bits. The RoCE gathers, copies, cuBLASLt and every other kernel stay
++///   plain launches.
++/// - TF_INKLING2_L2_PREFETCH (default 0): decode calls prefetch the next layer's 8-bit q codes into L2 from the side
++///   stream after each layer's experts (beside the experts' exchange, the conv and the next mix), at most half the L2.
++pub const Launches = struct {
++    pdl: bool = false,
++    l2_prefetch: usize = 0, // bytes a layer's q prefetch takes at most (0: off)
++    l2: usize = 0, // the device's L2 bytes
++    persisting_l2: usize = 0, // its most L2 set-aside for persisting lines (logged; the prefetch sets none aside)
++
++    fn read(d: *const cuda.Driver) !Launches {
++        const env = @import("sys").environment;
++        var dev: cuda.abi.Device = 0;
++        try d.check(d.api.cuCtxGetDevice(&dev), "cuCtxGetDevice");
++        const attr = struct {
++            fn f(dd: *const cuda.Driver, dv: cuda.abi.Device, a: cuda.abi.DeviceAttribute) usize {
++                var v: c_int = 0;
++                dd.check(dd.api.cuDeviceGetAttribute(&v, a, dv), "cuDeviceGetAttribute") catch return 0; // unknown: 0
++                return @intCast(@max(v, 0));
++            }
++        }.f;
++        const sm90 = attr(d, dev, .compute_capability_major) >= 9;
++        const l2 = attr(d, dev, .l2_cache_size);
++        const pf = sm90 and try env.read(bool, "TF_INKLING2_L2_PREFETCH", false);
++        return .{
++            .pdl = sm90 and try env.read(bool, "TF_INKLING2_PDL", true),
++            .l2_prefetch = if (pf) l2 / 2 else 0,
++            .l2 = l2,
++            .persisting_l2 = attr(d, dev, .max_persisting_l2_cache_size),
++        };
++    }
++};
++
+ /// mtp.cu's target-side kernels: a tapped layer's rows into the drafter's features, a slot's conv states backed up.
+ pub const Mtp = struct {
+     mod: cuda.Module,
+@@ -902,6 +944,17 @@ pub const Forward = struct {
+                         try modelopt.runF32(&f.m.moe_modelopt.?, s, ml, caps, b.normed + r0 * h * 2, h, b.pick + sel, b.wts + sel, w, c.topk, out + r0 * h * 4, b.moe_modelopt_scratch),
+                 }
+             }
++            // TF_INKLING2_L2_PREFETCH: the next layer's 8-bit q into L2 from the side stream, beside this layer's
++            // exchange, conv and the next mix (the next layer's r, k and v on the side stream follow it, and their
++            // join brings it back to the main stream before the q projection's end)
++            if (f.decode and f.m.launches.l2_prefetch > 0 and i + 1 < f.w.layers.len) switch (f.w.layers[i + 1].attn.q) {
++                .q8 => |q| {
++                    try sd.fork.record(s);
++                    try sd.stream.wait(sd.fork);
++                    try ops.l2Prefetch(k, sd.stream, q.codes, @min(@as(usize, q.n) * q.k, f.m.launches.l2_prefetch));
++                },
++                else => {},
++            };
+             const mo = try f.summed(b.moe, n, b.ao);
+             try ops.conv(k, s, .{ .hist = histAt(hs, i, 3), .x = mo.x, .parts = mo.parts, .part_stride = mo.stride, .x_bf16 = @intFromBool(mo.bf16), .state = cv[3], .w = l.mlp_conv, .resid = b.resid, .out = b.x, .round_in = @intFromBool(!mo.bf16), .c = @intCast(h), .rows = @intCast(n), .mode = 2, .segs = conv_segs, .state_stride = @intCast(3 * h) }, streams);
+         }
+diff --git a/zig/src/families/inkling2/kernels.zig b/zig/src/families/inkling2/kernels.zig
+index 7df2886..41bd446 100644
+--- a/zig/src/families/inkling2/kernels.zig
++++ b/zig/src/families/inkling2/kernels.zig
+@@ -146,6 +146,9 @@ pub const Kernels = struct {
+     attn_db: [3]cuda.Function, // bf16 (two cp.async stages, db_shared), fp8, int4 (next codes in registers)
+     db: Db = .auto,
+     sms: u32 = 48, // the device's multiprocessors (bf16's prefetching blocks take one each)
++    /// TF_INKLING2_PDL (Modules.load sets it): prep_conv, rel_table, attn{,8,4}, attn_db{,8,4} and merge{,4} launch
++    /// dependent (attention.cu opens each with tf_pdl::enter()); prep, the fold and prompt kernels stay plain.
++    pdl: bool = false,
+ 
+     pub fn load(d: *const cuda.Driver) !Kernels {
+         if (!cuda.kernels.available) return error.BuiltWithoutKernels;
+@@ -230,6 +233,11 @@ fn goShared(f: cuda.Function, s: cuda.Stream, grid: cuda.Dim3, threads: u32, sha
+     try cuda.launch.launch(f, .{ .grid = grid, .block = .{ .x = threads }, .shared = shared }, s, a);
+ }
+ 
++/// goShared for a kernel that opens with tf_pdl::enter(): a dependent launch when `k.pdl`.
++fn goDep(k: *const Kernels, f: cuda.Function, s: cuda.Stream, grid: cuda.Dim3, threads: u32, shared: u32, a: *cuda.Args) !void {
++    try cuda.launch.launch(f, .{ .grid = grid, .block = .{ .x = threads }, .shared = shared, .pdl = k.pdl }, s, a);
++}
++
+ /// q, rel (per head) and k, v (per key head, written to the caches at pos % ring) from the projections' rows.
+ pub fn prep(k: *const Kernels, s: cuda.Stream, r: Rows, l: Layer, c: Prep, raw: [4]u64, scales: [2]u64, q: u64, rel: u64, kv: Cache) !void {
+     var a: cuda.Args = .{};
+@@ -285,7 +293,7 @@ pub fn prepConv(k: *const Kernels, s: cuda.Stream, r: Rows, l: Layer, c: Prep, r
+     addScales(&a, kv);
+     a.add(cp);
+     const rows = @max(r.rows, @as(u32, @intCast(cp.n_streams)));
+-    try go(k.prep_conv[kind(kv)], s, .{ .x = rows, .y = r.heads + 2 * r.kv_heads }, 32, &a);
++    try goDep(k, k.prep_conv[kind(kv)], s, .{ .x = rows, .y = r.heads + 2 * r.kv_heads }, 32, 0, &a);
+ }
+ 
+ /// A cache's kernel index: bf16, fp8, int4.
+@@ -318,15 +326,15 @@ pub fn prefetches(k: *const Kernels, kv: Cache, global_layer: bool, grid: cuda.D
+ /// A decode attention launch (tf_ink2_attn's arguments in `a`): the prefetching form where `prefetches` says.
+ fn attnGo(k: *const Kernels, s: cuda.Stream, kv: Cache, global_layer: bool, grid: cuda.Dim3, a: *cuda.Args) !void {
+     const i = kind(kv);
+-    if (!prefetches(k, kv, global_layer, grid)) return go(if (kv.int4) k.attn4 else if (kv.fp8()) k.attn8 else k.attn, s, grid, 128, a);
+-    return goShared(k.attn_db[i], s, grid, 128, if (i == 0) db_shared else 0, a);
++    if (!prefetches(k, kv, global_layer, grid)) return goDep(k, if (kv.int4) k.attn4 else if (kv.fp8()) k.attn8 else k.attn, s, grid, 128, 0, a);
++    return goDep(k, k.attn_db[i], s, grid, 128, if (i == 0) db_shared else 0, a);
+ }
+ 
+ /// The bias table of each (row, head): its rel vector against the layer's rel_logits_proj [16][1024].
+ pub fn relTable(k: *const Kernels, s: cuda.Stream, r: Rows, rel: u64, proj: u64, tab: u64) !void {
+     var a: cuda.Args = .{};
+     for ([_]u64{ rel, proj, tab }) |v| a.add(v);
+-    try go(k.rel_table, s, .{ .x = r.rows * r.heads }, 256, &a);
++    try goDep(k, k.rel_table, s, .{ .x = r.rows * r.heads }, 256, 0, &a);
+ }
+ 
+ /// Attention into chunk partials (`stride` a row and head; a split call's sub-chunks), then the ordered merge.
+@@ -369,7 +377,7 @@ pub fn attend(k: *const Kernels, s: cuda.Stream, r: Rows, l: Layer, stride: u32,
+     var b: cuda.Args = .{};
+     for ([_]u64{ part_o, part_ml, sink, gate, r.pos, out }) |v| b.add(v);
+     for ([_]u32{ r.heads, l.window, l.chunk, 0, slots_rh, per }) |v| b.add(int(v));
+-    try go(if (kv.int4) k.merge4 else k.merge, s, .{ .x = r.rows * r.heads }, head_dim, &b);
++    try goDep(k, if (kv.int4) k.merge4 else k.merge, s, .{ .x = r.rows * r.heads }, head_dim, 0, &b);
+ }
+ 
+ /// An fp8 or int4 cache's scales after a launch's arguments (none for bf16 caches: their kernels take none).
+diff --git a/zig/src/families/inkling2/ops.zig b/zig/src/families/inkling2/ops.zig
+index 3a18939..cfe5e52 100644
+--- a/zig/src/families/inkling2/ops.zig
++++ b/zig/src/families/inkling2/ops.zig
+@@ -70,6 +70,9 @@ pub const Kernels = struct {
+     split_cols: cuda.Function,
+     sum_round: cuda.Function,
+     join_cols: cuda.Function,
++    l2_prefetch: cuda.Function, // tf_ink2_l2_prefetch: TF_INKLING2_L2_PREFETCH's bulk L2 prefetch of a static weight
++    /// TF_INKLING2_PDL (Modules.load sets it): mix, rowdot, q8dot, route and conv launch dependent (ops.cu waits first).
++    pdl: bool = false,
+ 
+     pub fn load(d: *const cuda.Driver) !Kernels {
+         if (!cuda.kernels.available) return error.BuiltWithoutKernels;
+@@ -109,6 +112,7 @@ pub const Kernels = struct {
+             .split_cols = try mod.function("tf_ink2_split_cols_f32"),
+             .sum_round = try mod.function("tf_ink2_sum_round_bf16"),
+             .join_cols = try mod.function("tf_ink2_join_cols_bf16"),
++            .l2_prefetch = try mod.function("tf_ink2_l2_prefetch"),
+         };
+     }
+ 
+@@ -127,6 +131,11 @@ fn go(f: cuda.Function, s: cuda.Stream, grid: cuda.Dim3, threads: u32, a: *cuda.
+     try cuda.launch.launch(f, .{ .grid = grid, .block = .{ .x = threads } }, s, a);
+ }
+ 
++/// go for a kernel that opens with tf_pdl::enter() (common/pdl.cuh): a dependent launch when `k.pdl`.
++fn goDep(k: *const Kernels, f: cuda.Function, s: cuda.Stream, grid: cuda.Dim3, threads: u32, a: *cuda.Args) !void {
++    try cuda.launch.launch(f, .{ .grid = grid, .block = .{ .x = threads }, .pdl = k.pdl }, s, a);
++}
++
+ /// Embedding rows of `ids` (int32 on the device) through embed_norm into bf16 [rows, c].
+ pub fn embed(k: *const Kernels, s: cuda.Stream, ids: u64, rows: usize, table: u64, norm: u64, out: u64, c: usize, eps: f32) !void {
+     var a: cuda.Args = .{};
+@@ -141,7 +150,9 @@ pub fn mix(k: *const Kernels, s: cuda.Stream, m: MixArgs) !void {
+     if (m.c > 10 * 512 or @rem(m.c, 128) != 0) return error.Inkling2MixWidth; // ops.cu: kMixCache x 512 columns, 16-byte copies
+     var a: cuda.Args = .{};
+     a.add(m);
+-    try go(if (m.rows <= 16) k.mix else k.mix_rows, s, .{ .x = @intCast(m.rows) }, 512, &a); // equal bits either way
++    // equal bits either way; tf_ink2_mix (decode rows) a dependent launch under TF_INKLING2_PDL, mix_rows plain
++    if (m.rows <= 16) return goDep(k, k.mix, s, .{ .x = @intCast(m.rows) }, 512, &a);
++    try go(k.mix_rows, s, .{ .x = @intCast(m.rows) }, 512, &a);
+ }
+ 
+ /// out[row, j] = x[row] . w[j] over `c` (bf16 in), `j` outputs a row, bf16 or fp32 out, sigmoid when `sigmoid`.
+@@ -154,10 +165,10 @@ pub fn rowdot(k: *const Kernels, s: cuda.Stream, x: u64, w: u64, out: u64, rows:
+     }
+     if (rows > 4 and rows <= 16 and j >= 1024) { // wide outputs, 5..16 rows: each weight read once (GB10: 8 rows of wq 99 -> 75 us)
+         for ([_]i32{ int(rows), int(j), int(c), @intFromBool(out_bf16), @intFromBool(sigmoid) }) |v| a.add(v);
+-        return go(k.rowdot_rows[@intFromBool(rows > 8)], s, .{ .x = @intCast((j + 7) / 8) }, 256, &a);
++        return goDep(k, k.rowdot_rows[@intFromBool(rows > 8)], s, .{ .x = @intCast((j + 7) / 8) }, 256, &a);
+     }
+     for ([_]i32{ int(j), int(c), @intFromBool(out_bf16), @intFromBool(sigmoid) }) |v| a.add(v);
+-    try go(k.rowdot, s, .{ .x = @intCast(rows), .y = @intCast((j + 7) / 8) }, 256, &a);
++    try goDep(k, k.rowdot, s, .{ .x = @intCast(rows), .y = @intCast((j + 7) / 8) }, 256, &a);
+ }
+ 
+ /// An e4m3 copy of a bf16 [n, k] weight: codes [n, k] and an fp32 scale a row (TF_INKLING2_ATTN_FP8).
+@@ -219,7 +230,7 @@ pub fn q8dot(k: *const Kernels, s: cuda.Stream, x: u64, w: Q8Linear, out: u64, r
+     var a: cuda.Args = .{};
+     for ([_]u64{ x, w.codes, w.scale, out }) |v| a.add(v);
+     for ([_]i32{ int(rows), int(w.n), int(w.k), @intFromBool(out_bf16), @intFromBool(sigmoid) }) |v| a.add(v);
+-    try go(k.q8dot[i], s, .{ .x = @intCast((w.n + 8 * nc - 1) / (8 * nc)), .y = @intCast((rows + r - 1) / r) }, 256, &a);
++    try goDep(k, k.q8dot[i], s, .{ .x = @intCast((w.n + 8 * nc - 1) / (8 * nc)), .y = @intCast((rows + r - 1) / r) }, 256, &a);
+ }
+ 
+ /// Quantize bf16 [n, c] at `w` into int8 `codes` [n, c] and fp32 `scale` [n, c / 128] (amax / 127 a group).
+@@ -274,7 +285,7 @@ pub fn route(k: *const Kernels, s: cuda.Stream, x: u64, w: u64, scores: u64, bia
+     a.add(int(top));
+     a.add(scale);
+     a.add(done);
+-    try go(k.route, s, .{ .x = @intCast(rows), .y = @intCast((experts + 7) / 8) }, 256, &a);
++    try goDep(k, k.route, s, .{ .x = @intCast(rows), .y = @intCast((experts + 7) / 8) }, 256, &a);
+ }
+ 
+ /// A short convolution over each of `streams` streams' rows, their states carried (ops.cu's tf_ink2_conv).
+@@ -283,7 +294,7 @@ pub fn conv(k: *const Kernels, s: cuda.Stream, c: ConvArgs, streams: usize) !voi
+     a.add(c);
+     // a stream's rows in blocks of 32 (blocks past a stream's rows return at once)
+     const z: u32 = @intCast(std.math.divCeil(i32, c.rows, 32) catch unreachable);
+-    try go(k.conv, s, .{ .x = @intCast(std.math.divCeil(i32, c.c, 128) catch unreachable), .y = @intCast(streams), .z = z }, 128, &a);
++    try goDep(k, k.conv, s, .{ .x = @intCast(std.math.divCeil(i32, c.c, 128) catch unreachable), .y = @intCast(streams), .z = z }, 128, &a);
+ }
+ 
+ /// ops.cu's RewindSite: a conv site's slot-0 state, byte offsets of its rows in a hist and in a slot's backup, its C.
+@@ -297,6 +308,18 @@ pub fn rewind(k: *const Kernels, s: cuda.Stream, sites: u64, n_sites: usize, wid
+     try go(k.rewind, s, .{ .x = @intCast((widest + 127) / 128), .y = @intCast(n_sites) }, 128, &a);
+ }
+ 
++/// `bytes` of a static weight at `ptr` into L2 (tf_ink2_l2_prefetch, TF_INKLING2_L2_PREFETCH): a plain launch of 16 KiB
++/// bulk prefetches a thread, `bytes` rounded down to 16 (hints: no kernel's bits change).
++pub fn l2Prefetch(k: *const Kernels, s: cuda.Stream, ptr: u64, bytes: usize) !void {
++    if (bytes < 16 or ptr % 16 != 0) return;
++    var a: cuda.Args = .{};
++    a.add(ptr);
++    a.add(@as(i64, @intCast(bytes)));
++    const threads: usize = 256;
++    const blocks = @max(1, @min(8, std.math.divCeil(usize, bytes, threads * 16384) catch unreachable));
++    try go(k.l2_prefetch, s, .{ .x = @intCast(blocks) }, @intCast(threads), &a);
++}
++
+ /// tanh(x / cap) * cap over `n` fp32 logits in place.
+ pub fn softcap(k: *const Kernels, s: cuda.Stream, x: u64, n: usize, cap: f32) !void {
+     var a: cuda.Args = .{};
+diff --git a/zig/src/platform/environment.zig b/zig/src/platform/environment.zig
+index fb96ac7..75a3390 100644
+--- a/zig/src/platform/environment.zig
++++ b/zig/src/platform/environment.zig
+@@ -198,6 +198,8 @@ pub const rules = [_]Rule{
+     .{ .name = "TF_INKLING2_ROUTE_FUSED", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: decode rows' router scores and picks in one launch, the same bits; unset or blank is 1)" },
+     .{ .name = "TF_INKLING2_DECODE_KV_CONV_PREP", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: calls of up to 32 rows run the K and V short convs inside the attention prep launch, the same bits; unset or blank is 1)" },
+     .{ .name = "TF_INKLING2_ATTN_DB", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: decode attention loads each next K/V tile while summing the current one, the same bits; 0: never; unset or blank: where GB10 measured faster, int4 always, fp8 on global layers, bf16 while its grid fits a block a multiprocessor)" },
++    .{ .name = "TF_INKLING2_PDL", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1 from sm_90: the decode kernels (mix, row dots, 8-bit rows, router, convs, attention prep, table, attention, merge, mcg experts) launch as programmatic dependent launches, each waiting on the grid before at its start, the same bits; 0: plain launches; unset or blank is 1)" },
++    .{ .name = "TF_INKLING2_L2_PREFETCH", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: decode calls prefetch the next layer's 8-bit q weight into L2 from the side stream after each layer's experts, at most half the L2; hints only, the same bits; unset or blank is 0)" },
+     .{ .name = "TF_MINIMAX_WORLD", .scope = .minimax_m3, .kind = .u32, .forms = "a whole world size from 1", .flag = "--tp", .retire = alias_retire },
+     .{ .name = "TF_MINIMAX_GRAPHS", .scope = .minimax_m3, .kind = .flag, .forms = "0 or 1 (1 records one-stream decode verify windows as CUDA graphs; default 0)" },
+     .{ .name = "TF_NEMOTRON_RANK", .scope = .nemotron, .kind = .u32, .forms = "a whole rank from 0", .flag = "--rank", .retire = alias_retire },
+-- 
+2.43.0
+

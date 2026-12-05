@@ -1,0 +1,119 @@
+From 99f4ad40e84c83b08e7912e1d5587cb8b91fa7dc Mon Sep 17 00:00:00 2001
+From: Zach Reichert <ZReich@users.noreply.github.com>
+Date: Thu, 3 Dec 2026 22:28:57 +0000
+Subject: [PATCH] 0088: cuda: port TF_KPROF per-kernel event profiler to
+ launch.zig
+
+---
+ zig/src/cuda/launch.zig          | 81 ++++++++++++++++++++++++++++++++
+ zig/src/platform/environment.zig |  2 +
+ 2 files changed, 83 insertions(+)
+
+diff --git a/zig/src/cuda/launch.zig b/zig/src/cuda/launch.zig
+index f280a0d..9be5063 100644
+--- a/zig/src/cuda/launch.zig
++++ b/zig/src/cuda/launch.zig
+@@ -84,6 +84,87 @@ pub const Config = struct {
+ 
+ /// cuLaunchKernel for plain launches, cuLaunchKernelEx when a cluster, PDL or cooperative attribute is set.
+ pub fn launch(f: Function, cfg: Config, stream: Stream, args: *Args) Error!void {
++    if (prof.on()) return prof.timed(f, cfg, stream, args);
++    return launchRaw(f, cfg, stream, args);
++}
++
++/// TF_KPROF=1 debug profiler: brackets uncaptured launches with events and prints every TF_KPROF_EVERY launches.
++pub const prof = struct {
++    const cap = 8192;
++    var state: enum(u8) { unknown, off, enabled } = .unknown;
++    var evs: [cap * 2]abi.Event = @splat(null);
++    var funcs: [cap]abi.Function = undefined;
++    var n: usize = 0;
++    var made: usize = 0;
++    var every: usize = 20000;
++    var seen: usize = 0;
++    const Agg = struct { f: abi.Function, ms: f64 = 0, calls: u64 = 0 };
++    var aggs: [512]Agg = undefined;
++    var n_aggs: usize = 0;
++
++    pub fn on() bool {
++        if (state == .unknown) {
++            state = .off;
++            if (@import("sys").environment.read(bool, "TF_KPROF", false) catch false) state = .enabled;
++            const ev = @import("sys").environment.read(u32, "TF_KPROF_EVERY", 20000) catch 20000;
++            if (ev > 0) every = ev;
++        }
++        return state == .enabled;
++    }
++
++    fn timed(f: Function, cfg: Config, stream: Stream, args: *Args) Error!void {
++        const d = f.d;
++        var cs: abi.CaptureStatus = .none;
++        _ = d.api.cuStreamIsCapturing(stream.handle, &cs);
++        if (cs != .none) return launchRaw(f, cfg, stream, args);
++        if (n == cap) flush(d);
++        while (made < 2 * n + 2) : (made += 1) _ = d.api.cuEventCreate(&evs[made], 0);
++        _ = d.api.cuEventRecord(evs[2 * n], stream.handle);
++        try launchRaw(f, cfg, stream, args);
++        _ = d.api.cuEventRecord(evs[2 * n + 1], stream.handle);
++        funcs[n] = f.handle;
++        n += 1;
++        seen += 1;
++        if (seen % every == 0) {
++            flush(d);
++            report(d);
++        }
++    }
++
++    fn flush(d: *const driver.Driver) void {
++        if (n == 0) return;
++        _ = d.api.cuEventSynchronize(evs[2 * n - 1]);
++        for (0..n) |i| {
++            var ms: f32 = 0;
++            _ = d.api.cuEventElapsedTime(&ms, evs[2 * i], evs[2 * i + 1]);
++            var j: usize = 0;
++            while (j < n_aggs and aggs[j].f != funcs[i]) j += 1;
++            if (j == n_aggs) {
++                if (n_aggs == aggs.len) continue;
++                aggs[j] = .{ .f = funcs[i] };
++                n_aggs += 1;
++            }
++            aggs[j].ms += ms;
++            aggs[j].calls += 1;
++        }
++        n = 0;
++    }
++
++    fn report(d: *const driver.Driver) void {
++        std.mem.sort(Agg, aggs[0..n_aggs], {}, struct {
++            fn lt(_: void, a: Agg, b: Agg) bool {
++                return a.ms > b.ms;
++            }
++        }.lt);
++        var total: f64 = 0;
++        for (aggs[0..n_aggs]) |a| total += a.ms;
++        std.debug.print("[kprof] {d} launches, {d:.1} ms in kernels\n", .{ seen, total });
++        for (aggs[0..n_aggs]) |a| std.debug.print("[kprof] {d:9.2} ms {d:5.1}% {d:8} calls {d:8.2} us/call  {s}\n", .{ a.ms, 100 * a.ms / total, a.calls, 1000 * a.ms / @as(f64, @floatFromInt(a.calls)), d.functionName(a.f) });
++        n_aggs = 0;
++    }
++};
++
++fn launchRaw(f: Function, cfg: Config, stream: Stream, args: *Args) Error!void {
+     try cfg.validate();
+     const d = f.d;
+     const g = cfg.grid;
+diff --git a/zig/src/platform/environment.zig b/zig/src/platform/environment.zig
+index cad7d05..5045c71 100644
+--- a/zig/src/platform/environment.zig
++++ b/zig/src/platform/environment.zig
+@@ -70,6 +70,8 @@ pub const rules = [_]Rule{
+     .{ .name = "TENSORFOLD_TOOL_ID_KEY_FILE", .scope = .common, .kind = .path, .forms = "a path without control characters to a file only its owner can read, holding at least 32 key bytes" },
+     .{ .name = "TENSORFOLD_CUDA_KERNELS", .scope = .cuda, .kind = .path, .forms = "a captured kernel set's folder without control characters, or native for the engine's own kernels" },
+     .{ .name = "TF_NCCL_LIB", .scope = .cuda, .kind = .path, .forms = "an NCCL library path without control characters, or blank for libnccl.so.2" },
++    .{ .name = "TF_KPROF", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (1: bracket uncaptured CUDA launches with event timers and log per-kernel totals; unset or blank is 0)" },
++    .{ .name = "TF_KPROF_EVERY", .scope = .cuda, .kind = .u32, .forms = "launches between TF_KPROF summary prints; unset or blank is 20000" },
+     .{ .name = "TF_CUDA_DEVICE", .scope = .cuda, .kind = .device, .trim = " ", .forms = "a whole GPU ordinal from 0 to 4294967295, or empty for the default" },
+     .{ .name = "TF_CUDA_SEGMENTS", .scope = .cuda, .kind = .segments, .trim = " ", .forms = "a whole number from 1 to 4, or empty for the default" },
+     .{ .name = "TF_CUDA_CARVEOUT", .scope = .cuda, .kind = .flag, .forms = "0 or 1" },
+-- 
+2.43.0
+

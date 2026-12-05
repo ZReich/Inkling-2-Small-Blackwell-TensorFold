@@ -1,0 +1,204 @@
+From 56bf86d6b5d003235f68a2f2602fcba7df6c8232 Mon Sep 17 00:00:00 2001
+From: MiaAI-Lab <MiaAI-Lab@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 02:01:37 +0200
+Subject: [PATCH] 0019: inkling2-small one Q8 grid for a decode row's q, gate,
+ r, k and v
+
+tf_ink2_q8dot_set: up to five tf_ink2_q8dot_r1_c1 calls over the same rows and C in one grid. Each block picks its
+call from a prefix table (block-uniform) and runs q8Rows<1, 1> for its own blocks: the same warps, sums and bits.
+q8Rows now takes its block indices as arguments; every existing ops kernel's sm_121 SASS is unchanged. forward.zig
+takes it for one decode row when all five projections are 8-bit (TF_INKLING2_Q8_MERGE, default 0 until the live
+A/B); the sink and dynamic-conv row dots still run on the side stream beside it. Gate (tools/q8_set, spark4):
+byte-equal at rows 1, 2, 4, 6; fork-to-join 166.8 -> 149.5 us a layer at 1 row (17.3 us, ~0.8 ms a token). Slower at
+2+ rows (each row block rereads the weights), which keep the separate tuned launches.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ zig/kernels/cuda/inkling2/ops.cu      | 27 +++++++++++++---
+ zig/src/families/inkling2/forward.zig | 25 ++++++++++++---
+ zig/src/families/inkling2/ops.zig     | 45 +++++++++++++++++++++++++++
+ zig/src/platform/environment.zig      |  1 +
+ 4 files changed, 89 insertions(+), 9 deletions(-)
+
+diff --git a/zig/kernels/cuda/inkling2/ops.cu b/zig/kernels/cuda/inkling2/ops.cu
+index d515acb..afa5786 100644
+--- a/zig/kernels/cuda/inkling2/ops.cu
++++ b/zig/kernels/cuda/inkling2/ops.cu
+@@ -562,9 +562,9 @@ __device__ __forceinline__ void q8x4(uint32_t q, float (&f)[4]) {
+ template <int R, int NC>
+ __device__ __forceinline__ void q8Rows(const uint16_t* x, const int8_t* __restrict__ W,
+                                        const float* __restrict__ scale, void* __restrict__ out, int rows, int J, int C,
+-                                       int out_bf16, int act) {
+-    const int lane = threadIdx.x & 31, j0 = (blockIdx.x * 8 + (threadIdx.x >> 5)) * NC;
+-    const int r0 = blockIdx.y * R;
++                                       int out_bf16, int act, int bx, int by) {
++    const int lane = threadIdx.x & 31, j0 = (bx * 8 + (threadIdx.x >> 5)) * NC;
++    const int r0 = by * R;
+     const int groups = C / kQ8Group;
+     if (j0 < J) {
+ #pragma unroll
+@@ -629,8 +629,27 @@ __device__ __forceinline__ void q8Rows(const uint16_t* x, const int8_t* __restri
+     extern "C" __global__ void __launch_bounds__(256) tf_ink2_q8dot_r##R##_c##NC(const uint16_t* x,                  \
+         const int8_t* __restrict__ W, const float* __restrict__ scale, void* __restrict__ out, int rows, int J, int C, \
+         int out_bf16, int act) {                                                                                       \
+-        q8Rows<R, NC>(x, W, scale, out, rows, J, C, out_bf16, act);                                                    \
++        q8Rows<R, NC>(x, W, scale, out, rows, J, C, out_bf16, act, blockIdx.x, blockIdx.y);                            \
+     }
++// Several q8dot_r1_c1 calls over the same rows and C in one grid (TF_INKLING2_Q8_MERGE, 0018): a layer's q, gate, r, k
++// and v. Block x picks its call from `start` (block-uniform) and runs tf_ink2_q8dot_r1_c1's body for its own blocks:
++// the same warps, sums and bits as the separate launches. Grid (start[n], rows). Dependent launch (q8Rows waits).
++constexpr int kQ8Set = 5;
++struct Q8Set {
++    const uint16_t* x[kQ8Set];
++    const int8_t* W[kQ8Set];
++    const float* scale[kQ8Set];
++    void* out[kQ8Set];
++    int J[kQ8Set], out_bf16[kQ8Set], start[kQ8Set + 1];
++    int n, rows, C;
++};
++extern "C" __global__ void __launch_bounds__(256) tf_ink2_q8dot_set(const Q8Set a) {
++    const int b = blockIdx.x;
++    int m = 0;
++#pragma unroll
++    for (int i = 1; i < kQ8Set; ++i) if (i < a.n && b >= a.start[i]) m = i;
++    q8Rows<1, 1>(a.x[m], a.W[m], a.scale[m], a.out[m], a.rows, a.J[m], a.C, a.out_bf16[m], 0, b - a.start[m], blockIdx.y);
++}
+ // the launches ops.zig's q8dot picks from (GB10: a block row a row on narrow weights; wide ones 1, 2 or 4 rows NC 2;
+ // a head past the L2 every row in one block row)
+ TF_INK2_Q8_ROWS(1, 1)
+diff --git a/zig/src/families/inkling2/forward.zig b/zig/src/families/inkling2/forward.zig
+index 091dd14..d35251d 100644
+--- a/zig/src/families/inkling2/forward.zig
++++ b/zig/src/families/inkling2/forward.zig
+@@ -870,19 +870,34 @@ pub const Forward = struct {
+             const sd = &f.m.side;
+             // prompt rows run the narrow projections on the main stream: one GEMM scratch, and they fill the GPU alone
+             const ss = if (!f.decode and ((f.m.prompt != null and n >= prompt_dense.min_rows) or (f.m.bf16_gemm != null and n >= 16))) s else sd.stream;
++            // TF_INKLING2_Q8_MERGE: a decode row's five 8-bit projections in one grid on the main stream (the same bits)
++            const merged = f.decode and n == 1 and k.q8_merge and a.fp8 == null and a.q == .q8 and a.gate == .q8 and
++                a.r == .q8 and a.k == .q8 and a.v == .q8;
+             try sd.fork.record(s);
+             try ss.wait(sd.fork);
+-            try f.proj(ss, &sd.dense, a.r, null, exAt(qp, i, 3), xq, n, b.r, .bf16);
+-            try f.proj(ss, &sd.dense, a.k, null, exAt(qp, i, 1), xk, n, b.kf, .f32);
+-            try f.proj(ss, &sd.dense, a.v, null, exAt(qp, i, 2), xv, n, b.vf, .f32);
++            if (!merged) {
++                try f.proj(ss, &sd.dense, a.r, null, exAt(qp, i, 3), xq, n, b.r, .bf16);
++                try f.proj(ss, &sd.dense, a.k, null, exAt(qp, i, 1), xk, n, b.kf, .f32);
++                try f.proj(ss, &sd.dense, a.v, null, exAt(qp, i, 2), xv, n, b.vf, .f32);
++            }
+             try ops.rowdot(k, ss, xq, a.sink, b.sink, n, f.shape.heads, h, true, false);
+             if (global) {
+                 try ops.rowdot(k, ss, xk, a.k_proj, b.dk, n, f.shape.kv * c.conv, h, false, false);
+                 try ops.rowdot(k, ss, xv, a.v_proj, b.dv, n, f.shape.kv * c.conv, h, false, false);
+             }
+             try sd.join.record(ss);
+-            try f.dense8(a.q, if (a.fp8) |q| q.q else null, exAt(qp, i, 0), xq, n, b.q, .bf16);
+-            try f.dense8(a.gate, if (a.fp8) |q| q.gate else null, exAt(qp, i, 4), xq, n, b.gate, .bf16);
++            if (merged) {
++                try ops.q8dotSet(k, s, &.{
++                    .{ .x = xq, .w = a.q.q8, .out = b.q, .out_bf16 = true },
++                    .{ .x = xq, .w = a.gate.q8, .out = b.gate, .out_bf16 = true },
++                    .{ .x = xq, .w = a.r.q8, .out = b.r, .out_bf16 = true },
++                    .{ .x = xk, .w = a.k.q8, .out = b.kf, .out_bf16 = false },
++                    .{ .x = xv, .w = a.v.q8, .out = b.vf, .out_bf16 = false },
++                });
++            } else {
++                try f.dense8(a.q, if (a.fp8) |q| q.q else null, exAt(qp, i, 0), xq, n, b.q, .bf16);
++                try f.dense8(a.gate, if (a.fp8) |q| q.gate else null, exAt(qp, i, 4), xq, n, b.gate, .bf16);
++            }
+             try s.wait(sd.join);
+             // TF_INKLING2_L2_STAGE: decode calls stage this layer's 8-bit o into L2 from the side stream beside prep and
+             // attention, which move little memory (o runs ~1.9x faster from L2 on GB10, tools/l2_gate). Hints only. Not
+diff --git a/zig/src/families/inkling2/ops.zig b/zig/src/families/inkling2/ops.zig
+index e465923..a540a32 100644
+--- a/zig/src/families/inkling2/ops.zig
++++ b/zig/src/families/inkling2/ops.zig
+@@ -20,6 +20,23 @@ pub const MixArgs = extern struct {
+     eps: f32,
+ };
+ 
++/// ops.cu's Q8Set, field for field: up to 5 tf_ink2_q8dot_r1_c1 calls over the same rows and C in one grid.
++pub const Q8Set = extern struct {
++    x: [5]u64 = @splat(0),
++    w: [5]u64 = @splat(0),
++    scale: [5]u64 = @splat(0),
++    out: [5]u64 = @splat(0),
++    j: [5]i32 = @splat(0),
++    out_bf16: [5]i32 = @splat(0),
++    start: [6]i32 = @splat(0),
++    n: i32 = 0,
++    rows: i32 = 0,
++    c: i32 = 0,
++};
++
++/// One call of q8dotSet: its rows' input, weight and output.
++pub const Q8Call = struct { x: u64, w: Q8Linear, out: u64, out_bf16: bool };
++
+ /// ops.cu's ConvArgs, field for field.
+ pub const ConvArgs = extern struct {
+     x: u64,
+@@ -60,6 +77,8 @@ pub const Kernels = struct {
+     q8_expand: cuda.Function, // tf_ink2_q8_expand: a prompt GEMM's bf16 weight from its int8 codes
+     q8dot: [q8_launches.len]cuda.Function, // tf_ink2_q8dot_r{R}_c{NC}, q8_launches' order
+     topk: cuda.Function,
++    q8dot_set: cuda.Function, // tf_ink2_q8dot_set: several 1-row q8dot calls in one grid
++    q8_merge: bool, // TF_INKLING2_Q8_MERGE: a decode row's q, gate, r, k and v take q8dot_set
+     route: cuda.Function, // tf_ink2_route: rowdot's sigmoid scores and topk's picks in one launch
+     route_fused: bool, // TF_INKLING2_ROUTE_FUSED (default on): decode rows take `route`
+     conv: cuda.Function,
+@@ -104,6 +123,8 @@ pub const Kernels = struct {
+                 break :blk f;
+             },
+             .topk = try mod.function("tf_ink2_topk"),
++            .q8dot_set = try mod.function("tf_ink2_q8dot_set"),
++            .q8_merge = try @import("sys").environment.read(bool, "TF_INKLING2_Q8_MERGE", false),
+             .route = try mod.function("tf_ink2_route"),
+             .route_fused = try @import("sys").environment.read(bool, "TF_INKLING2_ROUTE_FUSED", true),
+             .conv = try mod.function("tf_ink2_conv"),
+@@ -233,6 +254,30 @@ fn q8Launch(w: Q8Linear, rows: usize) usize {
+ }
+ 
+ /// out[row, j] = x[row] . (codes[j] * scale[j, group]) for 1..16 rows, bf16 or fp32 out, sigmoid when `sigmoid`.
++/// One row of up to 5 Q8 projections over the same C in one launch: tf_ink2_q8dot_r1_c1's bits for each (its warps
++/// and sums), from one grid instead of a launch each. One row only: at 2 or more rows the separate launches' tuned
++/// row blocks read each weight once and win (tools/q8_set: 1 row 17 us a layer faster, 2 rows 96 us slower).
++pub fn q8dotSet(k: *const Kernels, s: cuda.Stream, calls: []const Q8Call) !void {
++    if (calls.len == 0 or calls.len > 5) return error.Inkling2Fp8Rows;
++    var m: Q8Set = .{ .n = @intCast(calls.len), .rows = 1, .c = @intCast(calls[0].w.k) };
++    var blocks: u32 = 0;
++    for (calls, 0..) |c, i| {
++        if (c.w.k != calls[0].w.k or c.w.k % q8_group != 0) return error.Inkling2Fp8Rows;
++        m.x[i] = c.x;
++        m.w[i] = c.w.codes;
++        m.scale[i] = c.w.scale;
++        m.out[i] = c.out;
++        m.j[i] = @intCast(c.w.n);
++        m.out_bf16[i] = @intFromBool(c.out_bf16);
++        m.start[i] = @intCast(blocks);
++        blocks += (c.w.n + 7) / 8;
++    }
++    m.start[calls.len] = @intCast(blocks);
++    var a: cuda.Args = .{};
++    a.add(m);
++    try goDep(k, k.q8dot_set, s, .{ .x = blocks, .y = 1 }, 256, &a);
++}
++
+ pub fn q8dot(k: *const Kernels, s: cuda.Stream, x: u64, w: Q8Linear, out: u64, rows: usize, out_bf16: bool, sigmoid: bool) !void {
+     if (rows == 0 or rows > fp8_rows_max or w.k % q8_group != 0) return error.Inkling2Fp8Rows;
+     const i = q8Launch(w, rows);
+diff --git a/zig/src/platform/environment.zig b/zig/src/platform/environment.zig
+index 86be46b..ff97a57 100644
+--- a/zig/src/platform/environment.zig
++++ b/zig/src/platform/environment.zig
+@@ -204,6 +204,7 @@ pub const rules = [_]Rule{
+     .{ .name = "TF_INKLING2_DECODE_KV_CONV_PREP", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: calls of up to 32 rows run the K and V short convs inside the attention prep launch, the same bits; unset or blank is 1)" },
+     .{ .name = "TF_INKLING2_ATTN_DB", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: decode attention loads each next K/V tile while summing the current one, the same bits; 0: never; unset or blank: where GB10 measured faster, int4 always, fp8 on global layers, bf16 while its grid fits a block a multiprocessor)" },
+     .{ .name = "TF_INKLING2_PDL", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1 from sm_90: the decode kernels (mix, row dots, 8-bit rows, router, convs, attention prep, table, attention, merge, mcg experts) launch as programmatic dependent launches, each waiting on the grid before at its start, the same bits; 0: plain launches; unset or blank is 1)" },
++    .{ .name = "TF_INKLING2_Q8_MERGE", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: a decode row's 8-bit q, gate, r, k and v projections in one grid, the same bits; unset or blank is 0)" },
+     .{ .name = "TF_INKLING2_L2_STAGE", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: decode calls stage each layer's 8-bit o and its router into L2 from the side stream in windows that move little memory; hints only, the same bits; unset or blank is 0)" },
+     .{ .name = "TF_INKLING2_L2_PREFETCH", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: decode calls prefetch the next layer's 8-bit q weight into L2 from the side stream after each layer's experts, at most half the L2; hints only, the same bits; unset or blank is 0)" },
+     .{ .name = "TF_MINIMAX_WORLD", .scope = .minimax_m3, .kind = .u32, .forms = "a whole world size from 1", .flag = "--tp", .retire = alias_retire },
+-- 
+2.43.0
+

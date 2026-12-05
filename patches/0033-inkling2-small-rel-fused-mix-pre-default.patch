@@ -1,0 +1,73 @@
+From 27a8dce7b240a413c7a77f430a7c861a6770e38f Mon Sep 17 00:00:00 2001
+From: MiaAI-Lab <MiaAI-Lab@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 20:38:15 +0200
+Subject: [PATCH] 0033: inkling2-small: REL_FUSED and MIX_PRE default to 1
+
+PDL=0 prefill trace (8,912 tokens): span 6,900 -> 6,610 ms; mix 649 -> 442 ms with the producer;
+rel_table + sliding attention 624 -> 534 ms. Token IDs 19/19 equal.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ zig/src/families/inkling2/forward.zig | 2 +-
+ zig/src/families/inkling2/kernels.zig | 2 +-
+ zig/src/families/inkling2/ops.zig     | 2 +-
+ zig/src/platform/environment.zig      | 4 ++--
+ 4 files changed, 5 insertions(+), 5 deletions(-)
+
+diff --git a/zig/src/families/inkling2/forward.zig b/zig/src/families/inkling2/forward.zig
+index dd640e7..608e996 100644
+--- a/zig/src/families/inkling2/forward.zig
++++ b/zig/src/families/inkling2/forward.zig
+@@ -593,7 +593,7 @@ pub const Buffers = struct {
+             .modelopt => b.moe_modelopt_scratch = try A(&b, d, try modelopt.scratchBytes(@min(n, expert_rows), c.topk, h, w.share.inter.len())),
+         }
+         if (f_pre: {
+-            const k = @import("sys").environment.read(bool, "TF_INKLING2_MIX_PRE", false) catch false;
++            const k = @import("sys").environment.read(bool, "TF_INKLING2_MIX_PRE", true) catch false;
+             break :f_pre k;
+         } and ops.wideMix(n)) b.pre = try MixPlan.init(&b, d, w, n);
+         b.logits = try Buf.alloc(d, (if (s.logit_rows > 0) @min(s.logit_rows, n) else n) * w.share.vocab.len() * 4);
+diff --git a/zig/src/families/inkling2/kernels.zig b/zig/src/families/inkling2/kernels.zig
+index 2d474ad..836a6a3 100644
+--- a/zig/src/families/inkling2/kernels.zig
++++ b/zig/src/families/inkling2/kernels.zig
+@@ -178,7 +178,7 @@ pub const Kernels = struct {
+             .conv_prep = try env.read(bool, "TF_INKLING2_DECODE_KV_CONV_PREP", true),
+             .attn_db = .{ attn_db, try mod.function("tf_ink2_attn_db8"), try mod.function("tf_ink2_attn_db4") },
+             .attn_db4r = try mod.function("tf_ink2_attn_db4r"),
+-            .rel_fused = try env.read(bool, "TF_INKLING2_REL_FUSED", false),
++            .rel_fused = try env.read(bool, "TF_INKLING2_REL_FUSED", true),
+             .db = if (db) |on| (if (on) Db.on else Db.off) else .auto,
+             .mod = mod,
+             .pmod = pmod,
+diff --git a/zig/src/families/inkling2/ops.zig b/zig/src/families/inkling2/ops.zig
+index 1ef38de..ebb53c9 100644
+--- a/zig/src/families/inkling2/ops.zig
++++ b/zig/src/families/inkling2/ops.zig
+@@ -124,7 +124,7 @@ pub const Kernels = struct {
+             .mix_rows = try mod.function("tf_ink2_mix_rows"),
+             .mix_pre = try mod.function("tf_ink2_mix_pre"),
+             .mix_rows_pre = try mod.function("tf_ink2_mix_rows_pre"),
+-            .pre_on = try @import("sys").environment.read(bool, "TF_INKLING2_MIX_PRE", false),
++            .pre_on = try @import("sys").environment.read(bool, "TF_INKLING2_MIX_PRE", true),
+             .rowdot = try mod.function("tf_ink2_rowdot"),
+             .rowdot_rows = .{ try mod.function("tf_ink2_rowdot_r8"), try mod.function("tf_ink2_rowdot_r16") },
+             .rowdot8 = .{ try mod.function("tf_ink2_rowdot8_r1"), try mod.function("tf_ink2_rowdot8_r4"), try mod.function("tf_ink2_rowdot8_r8"), try mod.function("tf_ink2_rowdot8_r16") },
+diff --git a/zig/src/platform/environment.zig b/zig/src/platform/environment.zig
+index 805016e..3debd13 100644
+--- a/zig/src/platform/environment.zig
++++ b/zig/src/platform/environment.zig
+@@ -209,8 +209,8 @@ pub const rules = [_]Rule{
+     .{ .name = "TF_INKLING2_DSPARK_GRANT", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1, with TF_INKLING2_DSPARK_CHANCES=1: the depth rule prices verify rows by the drafts' chances; unset or blank is 1)" },
+     .{ .name = "TF_INKLING2_TAIL_MERGE", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: a prompt pass that would leave a last pass under the tiled expert kernels' rows takes one grid step instead; the tail rows' bits change; unset or blank is 0)" },
+     .{ .name = "TF_INKLING2_DSPARK_CALIB", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: verify grants price a draft by its p's measured landing rate, Phase 13C's table, not p; unset or blank is 0)" },
+-    .{ .name = "TF_INKLING2_MIX_PRE", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: each completed residual block's rr and later mix scores are made once, tf_ink2_mix_pre, and wide mixes read them, tf_ink2_mix_rows_pre; the same bits; unset or blank is 0)" },
+-    .{ .name = "TF_INKLING2_REL_FUSED", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: sliding prompt calls on int4 caches make their rel biases inside attention, tf_ink2_attn_db4r, with no bias table; the same bits; unset or blank is 0)" },
++    .{ .name = "TF_INKLING2_MIX_PRE", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: each completed residual block's rr and later mix scores are made once, tf_ink2_mix_pre, and wide mixes read them, tf_ink2_mix_rows_pre; the same bits; unset or blank is 1)" },
++    .{ .name = "TF_INKLING2_REL_FUSED", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: sliding prompt calls on int4 caches make their rel biases inside attention, tf_ink2_attn_db4r, with no bias table; the same bits; unset or blank is 1)" },
+     .{ .name = "TF_INKLING2_EXL3_DEC_SWAP", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: tf_exl3_grouped_dec_1's grid takes the column block on x and the item on y, the same work and sums a CTA; unset or blank is 0)" },
+     .{ .name = "TF_INKLING2_MOE_PIPE", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: at two ranks a prompt call's experts exchange runs in row chunks beside their slot combines, the same bits; unset or blank is 0)" },
+     .{ .name = "TF_INKLING2_ROW_REDUCE", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: a prompt call's ordered TP reduce gives each rank whole rows, no column split or join, the same bits; unset or blank is 1)" },
+-- 
+2.43.0
+

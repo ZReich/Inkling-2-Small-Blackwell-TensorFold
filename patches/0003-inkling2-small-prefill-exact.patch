@@ -1,0 +1,383 @@
+diff --git a/zig/kernels/cuda/inkling2/modelopt.cu b/zig/kernels/cuda/inkling2/modelopt.cu
+index d168ac3..c88f897 100644
+--- a/zig/kernels/cuda/inkling2/modelopt.cu
++++ b/zig/kernels/cuda/inkling2/modelopt.cu
+@@ -320,26 +320,132 @@ __device__ __forceinline__ void combine(const int32_t* __restrict__ pick, const
+ } // namespace ink2o
+ 
+ // Pair indices are row * slots + slot. Items hold a physical expert ID, a global member offset and a count.
+-extern "C" __global__ void __launch_bounds__(32) tf_ink2moe_plan(const int32_t* __restrict__ pick,
++// The layout is the serial scan's: experts ascending, each expert's pairs ascending, items of `tile` members each.
++namespace ink2o {
++constexpr int kPlanWarps = 8;
++constexpr int kPlanThreads = kPlanWarps * 32;
++constexpr int kPlanExperts = 512;  // modelopt.zig max_experts
++constexpr int kPlanPer = kPlanExperts / kPlanThreads;
++
++// Up to 32 pairs (a decode row or a few): one warp ranks every pair by (expert, pair).
++__device__ __forceinline__ void planWarp(const int32_t* __restrict__ pick, int* __restrict__ items,
++    int* __restrict__ members, int* __restrict__ item_count, int pairs, int experts, int tile) {
++  const int lane = threadIdx.x & 31;
++  const int32_t e = lane < pairs ? pick[lane] : -1;
++  const bool ok = e >= 0 && e < experts;
++  const unsigned valid = __ballot_sync(~0u, ok);
++  const unsigned peers = __match_any_sync(~0u, ok ? e : -1);
++  const bool lead = ok && lane == __ffs(peers) - 1;
++  const int count = __popc(peers);
++  const int pieces = lead ? (count + tile - 1) / tile : 0;
++  int rank = 0, item_at = 0, total = 0;
++  for (int q = 0; q < 32; ++q) {
++    const int eq = __shfl_sync(~0u, e, q);
++    const int pq = __shfl_sync(~0u, pieces, q);
++    if (((valid >> q) & 1u) && (eq < e || (eq == e && q < lane))) ++rank;
++    if (pq && eq < e) item_at += pq;
++    total += pq;
++  }
++  if (ok) members[rank] = lane;
++  if (lead) {
++    for (int k = 0; k < pieces; ++k) {
++      items[3 * (item_at + k)] = e;
++      items[3 * (item_at + k) + 1] = rank + k * tile;
++      items[3 * (item_at + k) + 2] = min(tile, count - k * tile);
++    }
++  }
++  if (lane == 0) *item_count = total;
++}
++}  // namespace ink2o
++
++extern "C" __global__ void __launch_bounds__(ink2o::kPlanThreads) tf_ink2moe_plan(const int32_t* __restrict__ pick,
+     int* __restrict__ items, int* __restrict__ members, int* __restrict__ item_count,
+     int rows, int slots, int experts, int tile) {
+-  if (blockIdx.x || threadIdx.x) return;
++  using namespace ink2o;
++  if (blockIdx.x) return;
+   const int pairs = rows * slots;
+-  int used = 0, at = 0;
+-  for (int e = 0; e < experts; ++e) {
+-    const int first = used;
+-    for (int pair = 0; pair < pairs; ++pair) {
+-      if (pick[pair] == e) members[used++] = pair;
++  const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, tid = threadIdx.x;
++  if (pairs <= 32) {
++    if (warp == 0) planWarp(pick, items, members, item_count, pairs, experts, tile);
++    return;
++  }
++  // Each warp owns a contiguous pair segment: its per-expert counts, then (after the scan) its write cursors.
++  __shared__ int wc[kPlanWarps][kPlanExperts];
++  __shared__ int warp_sum[2][kPlanWarps];
++  for (int i = tid; i < kPlanWarps * kPlanExperts; i += kPlanThreads) (&wc[0][0])[i] = 0;
++  __syncthreads();
++  const int seg = (pairs + kPlanWarps - 1) / kPlanWarps;
++  const int lo = min(pairs, warp * seg), hi = min(pairs, lo + seg);
++  for (int p = lo + lane; p < hi; p += 32) {
++    const int32_t e = pick[p];
++    if (e >= 0 && e < experts) atomicAdd(&wc[warp][e], 1);
++  }
++  __syncthreads();
++  // Thread t owns experts t * kPlanPer ..: block exclusive scan of members and items over experts.
++  int cnt[kPlanPer], mine_c = 0, mine_i = 0;
++  for (int j = 0; j < kPlanPer; ++j) {
++    const int e = tid * kPlanPer + j;
++    int c = 0;
++    if (e < experts)
++      for (int w = 0; w < kPlanWarps; ++w) c += wc[w][e];
++    cnt[j] = c;
++    mine_c += c;
++    mine_i += (c + tile - 1) / tile;
++  }
++  int inc_c = mine_c, inc_i = mine_i;
++  for (int d = 1; d < 32; d <<= 1) {
++    const int uc = __shfl_up_sync(~0u, inc_c, d), ui = __shfl_up_sync(~0u, inc_i, d);
++    if (lane >= d) {
++      inc_c += uc;
++      inc_i += ui;
++    }
++  }
++  if (lane == 31) {
++    warp_sum[0][warp] = inc_c;
++    warp_sum[1][warp] = inc_i;
++  }
++  __syncthreads();
++  int base_c = inc_c - mine_c, base_i = inc_i - mine_i;
++  for (int w = 0; w < warp; ++w) {
++    base_c += warp_sum[0][w];
++    base_i += warp_sum[1][w];
++  }
++  if (tid == kPlanThreads - 1) *item_count = base_i + mine_i;
++  for (int j = 0; j < kPlanPer; ++j) {
++    const int e = tid * kPlanPer + j;
++    if (e >= experts) break;
++    const int c = cnt[j];
++    for (int off = 0; off < c; off += tile) {
++      items[3 * base_i] = e;
++      items[3 * base_i + 1] = base_c + off;
++      items[3 * base_i + 2] = min(tile, c - off);
++      ++base_i;
+     }
+-    const int count = used - first;
+-    for (int off = 0; off < count; off += tile) {
+-      items[3 * at] = e;
+-      items[3 * at + 1] = first + off;
+-      items[3 * at + 2] = (count - off < tile) ? count - off : tile;
+-      ++at;
++    int at = base_c;  // segments in warp order keep each expert's pairs ascending
++    for (int w = 0; w < kPlanWarps; ++w) {
++      const int t = wc[w][e];
++      wc[w][e] = at;
++      at += t;
++    }
++    base_c += c;
++  }
++  __syncthreads();
++  // Each warp scatters its segment 32 pairs at a time; lanes with the same expert keep lane order.
++  const unsigned below = (1u << lane) - 1u;
++  for (int b0 = lo; b0 < hi; b0 += 32) {
++    const int p = b0 + lane;
++    const int32_t e = p < hi ? pick[p] : -1;
++    const bool ok = e >= 0 && e < experts;
++    const unsigned peers = __match_any_sync(~0u, ok ? e : -1);
++    int start = 0;
++    if (ok) {
++      start = wc[warp][e];
++      members[start + __popc(peers & below)] = p;
+     }
++    __syncwarp();
++    if (ok && lane == 31 - __clz(peers)) wc[warp][e] = start + __popc(peers);
++    __syncwarp();
+   }
+-  *item_count = at;
+ }
+ 
+ #define TF_INK2_MOE(NAME, RT, NT)                                                                                     \
+diff --git a/zig/src/families/inkling2/engine.zig b/zig/src/families/inkling2/engine.zig
+index 0de263f..049a36b 100644
+--- a/zig/src/families/inkling2/engine.zig
++++ b/zig/src/families/inkling2/engine.zig
+@@ -19,8 +19,14 @@ pub const window_rows = 1;
+ /// A shared decode forward's streams and rows at most.
+ pub const max_shared = 16;
+ pub const shared_rows = max_shared * window_rows;
+-/// Partial slots a prompt call writes at most: 2,048 rows over 8 global chunks (deeper calls take fewer rows).
+-const prompt_parts = 8;
++/// Partial slots a prompt call writes: 2,048 rows over 8 global chunks, up to 16 (256K) when the window reaches
++/// past 128K; deeper calls attend in query stripes on global layers (forward.stripeRows).
++const prompt_parts_min = 8;
++const prompt_parts_max = 16;
++
++fn promptParts(c: *const cfg.Config, capacity: usize) usize {
++    return std.math.clamp(@as(usize, fw.stride(c, capacity - 1)), prompt_parts_min, prompt_parts_max);
++}
+ 
+ /// Rank 0's own word on its request (cancelled or not); the other ranks have none and hear rank 0's.
+ pub const Cancel = struct { ptr: ?*anyopaque, check: *const fn (?*anyopaque) bool };
+@@ -85,7 +91,7 @@ pub const Engine = struct {
+             for (e.parts.items) |*b| b.free();
+             e.parts.deinit(gpa);
+         }
+-        const slots = @max(prompt_rows * heads * prompt_parts, shared_rows * heads * fw.stride(&e.c, o.capacity - 1));
++        const slots = @max(prompt_rows * heads * promptParts(&e.c, o.capacity), shared_rows * heads * fw.stride(&e.c, o.capacity - 1));
+         const shared = try fw.partialsFor(d, &e.parts, gpa, slots);
+         e.bp = try fw.Buffers.init(gpa, d, &e.w, e.shape_p, shared);
+         errdefer e.bp.deinit();
+@@ -232,14 +238,17 @@ pub const Engine = struct {
+         const end = @min(ids.len, start + prompt_rows);
+         var f = e.forward(&e.bp, e.shape_p);
+         f.last_logits = true;
+-        // a deep call writes partials for every global chunk: fewer rows a call, the same bits a row
+-        const most = @max(1, e.bp.parts.slots / (e.shape_p.heads * fw.stride(&e.c, end - 1)));
++        // a deep call's global layers attend in query stripes; only past even that does a call take fewer rows
++        const heads = e.shape_p.heads;
++        const sp = fw.stride(&e.c, end - 1);
++        const most = if (fw.stripeRows(&e.c, end - start, heads, sp, e.bp.parts.slots) != null) prompt_rows else @max(1, e.bp.parts.slots / (heads * sp));
+         var at = start;
+         var n: usize = 0;
+         while (at < end) : (at += n) {
+             n = @min(end - at, most);
+             const item = [_]fw.Item{.{ .slot = e.slot, .ids = @ptrCast(ids[at..][0..n]) }};
+             var g = f;
++            g.skip_logits = at + n < ids.len; // only the prompt's last call has a draw to make
+             if (e.rows.len > 0 and e.rows[e.slot].spans.items.len > 0) g.images = .{ .rows = e.rows[e.slot].buf.ptr, .spans = e.rows[e.slot].spans.items, .lo = at };
+             try g.run(st, &item);
+         }
+diff --git a/zig/src/families/inkling2/forward.zig b/zig/src/families/inkling2/forward.zig
+index 2d61276..4da1910 100644
+--- a/zig/src/families/inkling2/forward.zig
++++ b/zig/src/families/inkling2/forward.zig
+@@ -355,23 +355,44 @@ pub const Exchange = union(enum) {
+ const Parts = struct { x: u64, parts: i32, stride: i64 };
+ 
+ /// Where a call's staged words sit in Buffers.ids: ids, pos, seg_of (int32 a row), then segments and tiles.
+-const Layout = struct { segs: [2]usize, conv: usize, tiles: usize, end: usize };
++/// `ns` stripe segments (a striped call's global query stripes) follow the tiles.
++const Layout = struct { segs: [2]usize, conv: usize, tiles: usize, stripes: usize, end: usize };
+ 
+-fn layout(n: usize, ni: usize, nt: usize) Layout {
++fn layout(n: usize, ni: usize, nt: usize, ns: usize) Layout {
+     const at0 = std.mem.alignForward(usize, n * 12, 16);
+     const seg = ni * @sizeOf(kernels.Seg);
+-    return .{ .segs = .{ at0, at0 + seg }, .conv = at0 + 2 * seg, .tiles = at0 + 2 * seg + ni * 16, .end = at0 + 2 * seg + ni * 16 + nt * @sizeOf(kernels.Tile) };
++    const tiles = at0 + 2 * seg + ni * 16;
++    const stripes = tiles + nt * @sizeOf(kernels.Tile);
++    return .{ .segs = .{ at0, at0 + seg }, .conv = at0 + 2 * seg, .tiles = tiles, .stripes = stripes, .end = stripes + ns * @sizeOf(kernels.Seg) };
+ }
+ 
+ fn stageBytes(n: usize, ni: usize, nt: usize) usize {
+-    return layout(n, ni, nt).end + 256;
++    return layout(n, ni, nt, maxStripes(n)).end + 256;
++}
++
++/// A global query stripe's rows are a multiple of this: the prompt kernel's (row, head) blocks fall as in one call.
++pub const stripe_align = kernels.prompt_pairs;
++
++fn maxStripes(n: usize) usize {
++    return (n + stripe_align - 1) / stripe_align;
++}
++
++/// Rows a query stripe of one stream's prompt rows takes on global layers when the call's partials (`slots`)
++/// cannot hold every row at `stride` chunks: 0 when they can (no stripes), null when even one stripe cannot.
++pub fn stripeRows(c: *const cfg.Config, n: usize, heads: usize, stride_: u32, slots: usize) ?usize {
++    if (n * heads * stride_ <= slots) return 0;
++    const sliding = kernels.slotsFor(kernels.Layer.sliding(c.window, 1), 1);
++    if (n * heads * sliding > slots) return null; // the sliding layers run every row at once
++    const rows = slots / (heads * stride_) / stripe_align * stripe_align;
++    return if (rows == 0) null else rows;
+ }
+ 
+ /// A prompt call's image rows (bf16 [tokens][hidden]) and spans; its rows stand at prompt positions lo, lo + 1, ...
+ pub const Images = struct { rows: u64, spans: []const vision.Span, lo: usize };
+ 
+ /// A staged call: its rows, streams, tiles, the latest row's position and the partials' stride.
+-pub const Plan = struct { n: usize, ni: usize, nt: usize, last: usize, stride: u32 };
++/// `stripe` > 0: global layers attend in query stripes of that many rows (one stream; partials past one call's rows).
++pub const Plan = struct { n: usize, ni: usize, nt: usize, last: usize, stride: u32, stripe: usize = 0 };
+ 
+ pub const Forward = struct {
+     d: *const cuda.Driver,
+@@ -383,6 +404,7 @@ pub const Forward = struct {
+     exchange: Exchange = .local,
+     images: ?Images = null, // a prompt call's pictures: its one stream's rows from prompt position `lo`
+     last_logits: bool = false, // the head on the call's last row only (a prompt chunk draws from it alone)
++    skip_logits: bool = false, // no head at all: a prompt call before the prompt's last (nothing draws from it)
+ 
+     /// Where a site's fp32 partial of `n` rows goes: this rank's slot of the gathered buffer, or `own` at one rank.
+     fn slot(f: Forward, own: u64, n: usize) u64 {
+@@ -466,15 +488,25 @@ pub const Forward = struct {
+         const ni = items.len;
+         var tl: [8192]kernels.Tile = undefined;
+         const nt = try kernels.tiles(segs[0][0..ni], c.group(), &tl);
+-        const lay = layout(n, ni, nt);
++        const sp = stride(c, last);
++        // one stream's prompt rows past the partials attend in query stripes on global layers (same bits a row)
++        const stripe = (if (ni == 1) stripeRows(c, n, f.shape.heads, sp, f.b.parts.slots) else if (n * f.shape.heads * sp <= f.b.parts.slots) @as(?usize, 0) else null) orelse return error.Inkling2Partials;
++        const ns: usize = if (stripe > 0) (n + stripe - 1) / stripe else 0;
++        if (ns > maxStripes(f.shape.rows)) return error.Inkling2Partials;
++        const lay = layout(n, ni, nt, ns);
+         try host.appendNTimes(gpa, 0, lay.segs[0] - host.items.len);
+         try host.appendSlice(gpa, std.mem.sliceAsBytes(segs[0][0..ni]));
+         try host.appendSlice(gpa, std.mem.sliceAsBytes(segs[1][0..ni]));
+         try host.appendSlice(gpa, std.mem.sliceAsBytes(cs[0..ni]));
+         try host.appendSlice(gpa, std.mem.sliceAsBytes(tl[0..nt]));
++        for (0..ns) |j| {
++            const r0 = j * stripe;
++            const g = segs[1][0];
++            const one: kernels.Seg = .{ .row0 = 0, .n = @intCast(@min(stripe, n - r0)), .p0 = g.p0 + @as(i32, @intCast(r0)), .off = g.off };
++            try host.appendSlice(gpa, std.mem.asBytes(&one));
++        }
+         std.debug.assert(host.items.len == lay.end);
+-        const p: Plan = .{ .n = n, .ni = ni, .nt = nt, .last = last, .stride = stride(c, last) };
+-        if (n * f.shape.heads * p.stride > f.b.parts.slots) return error.Inkling2Partials;
++        const p: Plan = .{ .n = n, .ni = ni, .nt = nt, .last = last, .stride = sp, .stripe = stripe };
+         try f.stream.synchronize(); // the previous call's kernels may still read the staged rows
+         try f.b.ids.upload(0, host.items);
+         return p;
+@@ -489,7 +521,8 @@ pub const Forward = struct {
+         const k = &f.m.ops;
+         const b = f.b;
+         const base = b.ids.ptr;
+-        const lay = layout(n, p.ni, p.nt);
++        const ns: usize = if (p.stripe > 0) (n + p.stripe - 1) / p.stripe else 0;
++        const lay = layout(n, p.ni, p.nt, ns);
+         var rows_by: [2]kernels.Rows = undefined;
+         for (&rows_by, lay.segs) |*r, at| r.* = .{ .rows = @intCast(n), .heads = @intCast(f.shape.heads), .kv_heads = @intCast(f.shape.kv), .pos = base + n * 4, .seg_of = base + n * 8, .segs = base + at, .tiles = base + lay.tiles, .n_tiles = @intCast(p.nt), .last_pos = @intCast(p.last), .streams = @intCast(p.ni) };
+         const conv_segs = base + lay.conv;
+@@ -536,7 +569,28 @@ pub const Forward = struct {
+             const prep: kernels.Prep = .{ .qk_clip = c.qk_clip, .rel_clip = c.rel_clip, .floor = c.log_floor, .alpha = c.log_alpha, .eps = c.eps };
+             try kernels.prep(&f.m.attn, s, rows, lay_i, prep, .{ b.q, b.kraw, b.vraw, b.r }, .{ a.q_scale, a.rel_scale }, b.qo, b.relo, st.cache(i));
+             try kernels.relTable(&f.m.attn, s, rows, b.relo, a.rel_proj, b.tab);
+-            try kernels.attend(&f.m.attn, s, rows, lay_i, p.stride, b.parts.slots, b.qo, st.cache(i), b.tab, b.parts.o, b.parts.ml, b.sink, b.gate, b.att);
++            if (p.stripe == 0) {
++                try kernels.attend(&f.m.attn, s, rows, lay_i, p.stride, b.parts.slots, b.qo, st.cache(i), b.tab, b.parts.o, b.parts.ml, b.sink, b.gate, b.att);
++            } else if (!global) {
++                // a striped call's sliding layers: every row at once, partials for the window's chunks alone
++                try kernels.attend(&f.m.attn, s, rows, lay_i, kernels.slotsFor(lay_i, 1), b.parts.slots, b.qo, st.cache(i), b.tab, b.parts.o, b.parts.ml, b.sink, b.gate, b.att);
++            } else {
++                // query stripes of `p.stripe` rows: each row's keys, mask, chunks and fold order as in one call
++                const hh: usize = f.shape.heads;
++                var j: usize = 0;
++                while (j < ns) : (j += 1) {
++                    const r0 = j * p.stripe;
++                    const m = @min(p.stripe, n - r0);
++                    var sr = rows;
++                    sr.rows = @intCast(m);
++                    sr.pos = rows.pos + r0 * 4;
++                    sr.seg_of = rows.seg_of + r0 * 4;
++                    sr.segs = base + lay.stripes + j * @sizeOf(kernels.Seg);
++                    sr.last_pos = @intCast(p.last + 1 - n + r0 + m - 1); // one stream: its rows stand at last + 1 - n ..
++                    sr.no_split = true;
++                    try kernels.attend(&f.m.attn, s, sr, lay_i, p.stride, b.parts.slots, b.qo + r0 * hh * hd * 2, st.cache(i), b.tab + r0 * hh * kernels.extent * 2, b.parts.o, b.parts.ml, b.sink + r0 * hh * 2, b.gate + r0 * hh * hd * 2, b.att + r0 * hh * hd * 2);
++                }
++            }
+             try f.dense(a.o, b.att, n, f.slot(b.ao, n), .f32);
+             const ao = try f.summed(b.ao, n);
+             const boundary = i % c.block_layers == 0;
+@@ -566,6 +620,7 @@ pub const Forward = struct {
+             const mo = try f.summed(b.moe, n);
+             try ops.conv(k, s, .{ .x = mo.x, .parts = mo.parts, .part_stride = mo.stride, .state = cv[3], .w = l.mlp_conv, .resid = b.resid, .out = b.x, .round_in = 1, .c = @intCast(h), .rows = @intCast(n), .mode = 2, .segs = conv_segs, .state_stride = @intCast(3 * h) }, streams);
+         }
++        if (f.skip_logits) return; // nothing draws from this call's rows
+         var fm: ops.MixArgs = .{ .partial = b.x, .query = f.w.out_query, .out = b.normed, .n_blocks = @intCast(nb), .partial_bf16 = 1, .nq = 1, .rows = @intCast(n), .c = @intCast(h), .eps = c.eps };
+         for (0..nb) |j| fm.blocks[j] = b.blocks + j * n * h * 2;
+         fm.norm[0] = f.w.norm;
+@@ -583,7 +638,7 @@ fn copy(d: *const cuda.Driver, dst: u64, src: u64, bytes: usize, s: cuda.Stream)
+ }
+ 
+ test "forward: a staged call's words sit where launch reads them" {
+-    const l = layout(3, 2, 2);
++    const l = layout(3, 2, 2, 0);
+     try std.testing.expectEqual(@as(usize, 48), l.segs[0]);
+     try std.testing.expectEqual(@as(usize, 48 + 2 * 2 * 24), l.conv); // two segment arrays (sliding, global)
+     try std.testing.expectEqual(@as(usize, 48 + 2 * 2 * 24 + 2 * 16), l.tiles);
+diff --git a/zig/src/families/inkling2/kernels.zig b/zig/src/families/inkling2/kernels.zig
+index eaf7fca..5970714 100644
+--- a/zig/src/families/inkling2/kernels.zig
++++ b/zig/src/families/inkling2/kernels.zig
+@@ -165,6 +165,7 @@ pub const Rows = struct {
+     n_tiles: u32,
+     last_pos: u32, // the call's latest row position (a global layer's chunks run to it)
+     streams: u32 = 1, // segments in `segs`: one stream's prompt rows take the prompt kernel
++    no_split: bool = false, // a query stripe: never the split kernel, so its rows' bits are the whole call's
+ };
+ 
+ fn int(x: anytype) c_int {
+@@ -256,7 +257,7 @@ fn addScales(a: *cuda.Args, kv: Cache) void {
+ 
+ /// Whether a global call runs a block a sub-chunk: few rows, and partials for every row, head and sub-chunk.
+ pub fn split(r: Rows, stride: u32, slots: usize) bool {
+-    return r.rows <= split_rows and @as(usize, r.rows) * r.heads * stride * subs <= slots;
++    return !r.no_split and r.rows <= split_rows and @as(usize, r.rows) * r.heads * stride * subs <= slots;
+ }
+ 
+ /// Chunks a sliding tile's keys span at most: its rows (64 pairs over `group` heads) plus the window before them.
+diff --git a/zig/src/families/inkling2/modelopt.zig b/zig/src/families/inkling2/modelopt.zig
+index 1131ed3..977e00a 100644
+--- a/zig/src/families/inkling2/modelopt.zig
++++ b/zig/src/families/inkling2/modelopt.zig
+@@ -183,7 +183,7 @@ fn runWith(k: *const Kernels, s: cuda.Stream, l: Layer, caps: experts.Caps, x: u
+     var g: cuda.Args = .{};
+     for ([_]u64{ pick, b.items, b.members, b.item_count }) |v| g.add(v);
+     for ([_]usize{ rows, slots, l.experts, tile }) |v| g.add(i32d(v));
+-    try cuda.launch.launch(k.plan, .{ .grid = .{ .x = 1, .y = 1, .z = 1 }, .block = .{ .x = 32 } }, s, &g);
++    try cuda.launch.launch(k.plan, .{ .grid = .{ .x = 1, .y = 1, .z = 1 }, .block = .{ .x = 256 } }, s, &g); // modelopt.cu kPlanThreads
+ 
+     const fn_ = if (listed) k.prompt else k.decode;
+     if (listed) {

@@ -1,0 +1,322 @@
+diff --git a/zig/kernels/cuda/inkling2/ops.cu b/zig/kernels/cuda/inkling2/ops.cu
+index b2c394e..4ccaf01 100644
+--- a/zig/kernels/cuda/inkling2/ops.cu
++++ b/zig/kernels/cuda/inkling2/ops.cu
+@@ -1492,10 +1492,12 @@ __device__ __forceinline__ void q8_mma16816(float (&d)[4], uint32_t a0, uint32_t
+ #endif
+ }
+ 
+-template <bool OUT_BF16, bool CAP = false>
++template <bool OUT_BF16, bool CAP = false, bool TOP1 = false>
+ __device__ __forceinline__ void q8TcCore(const uint16_t* __restrict__ x, const int8_t* __restrict__ W,
+                                          const float* __restrict__ scale, void* __restrict__ out,
+-                                         int rows, int J, int C, int c0, float cap = 0.0f) {
++                                         int rows, int J, int C, int c0, float cap = 0.0f, int real = 0,
++                                         uint32_t base = 0u, uint32_t* __restrict__ part_ids = nullptr,
++                                         int n_blocks = 0) {
+     constexpr int WK = 8, NT = 2;
+     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+     const int g = lane >> 2, t = lane & 3;
+@@ -1560,7 +1562,30 @@ __device__ __forceinline__ void q8TcCore(const uint16_t* __restrict__ x, const i
+     __syncthreads();
+     const int r = threadIdx.x >> 4, col_local = threadIdx.x & 15;
+     const int col = c0 + col_local;
+-    if (r < rows && col < J) {
++    if constexpr (TOP1) {
++        float v = -INFINITY;
++        uint32_t id = 0xffffffffu;
++        if (r < rows && col < real) {
++            float sum = red[0][r][col_local];
++#pragma unroll
++            for (int w = 1; w < WK; ++w) sum += red[w][r][col_local];
++            v = tanhf(sum / cap) * cap;
++            id = base + static_cast<uint32_t>(col);
++        }
++#pragma unroll
++        for (int m = 8; m >= 1; m >>= 1) {
++            const float ov = __shfl_xor_sync(0xffffffffu, v, m);
++            const uint32_t oid = __shfl_xor_sync(0xffffffffu, id, m);
++            if (ov > v || (ov == v && oid < id)) {
++                v = ov;
++                id = oid;
++            }
++        }
++        if (r < rows && col_local == 0) {
++            static_cast<float*>(out)[static_cast<size_t>(r) * n_blocks + blockIdx.x] = v;
++            part_ids[static_cast<size_t>(r) * n_blocks + blockIdx.x] = id;
++        }
++    } else if (r < rows && col < J) {
+         float sum = red[0][r][col_local];
+ #pragma unroll
+         for (int w = 1; w < WK; ++w) sum += red[w][r][col_local];
+@@ -1601,6 +1626,68 @@ extern "C" __global__ void __launch_bounds__(256) tf_ink2_q8_tc_f32_cap(const ui
+     q8TcCore<false, true>(x, W, scale, out, rows, J, C, static_cast<int>(blockIdx.x) * 16, cap);
+ }
+ 
++extern "C" __global__ void __launch_bounds__(256) tf_ink2_q8_tc_top1_cap(
++    const uint16_t* __restrict__ x, const int8_t* __restrict__ W, const float* __restrict__ scale,
++    float* __restrict__ part_vals, uint32_t* __restrict__ part_ids, int rows, int J, int C, int real, uint32_t base,
++    float cap) {
++    tf_pdl::enter();
++    q8TcCore<false, true, true>(x, W, scale, part_vals, rows, J, C, static_cast<int>(blockIdx.x) * 16, cap, real, base,
++                                part_ids, static_cast<int>(gridDim.x));
++}
++
++extern "C" __global__ void __launch_bounds__(1024) tf_ink2_top1_parts(
++    const float* __restrict__ part_vals, const uint32_t* __restrict__ part_ids, int n_blocks,
++    float* __restrict__ out_val, uint32_t* __restrict__ out_id) {
++    const int r = static_cast<int>(blockIdx.x);
++    const int tid = static_cast<int>(threadIdx.x);
++    const float* pv = part_vals + static_cast<size_t>(r) * n_blocks;
++    const uint32_t* pi = part_ids + static_cast<size_t>(r) * n_blocks;
++    float best_v = -INFINITY;
++    uint32_t best_id = 0xffffffffu;
++    for (int i = tid; i < n_blocks; i += 1024) {
++        const float v = pv[i];
++        const uint32_t id = pi[i];
++        if (v > best_v || (v == best_v && id < best_id)) {
++            best_v = v;
++            best_id = id;
++        }
++    }
++#pragma unroll
++    for (int m = 16; m >= 1; m >>= 1) {
++        const float ov = __shfl_xor_sync(0xffffffffu, best_v, m);
++        const uint32_t oid = __shfl_xor_sync(0xffffffffu, best_id, m);
++        if (ov > best_v || (ov == best_v && oid < best_id)) {
++            best_v = ov;
++            best_id = oid;
++        }
++    }
++    __shared__ float sv[32];
++    __shared__ uint32_t si[32];
++    const int warp = tid >> 5, lane = tid & 31;
++    if (lane == 0) {
++        sv[warp] = best_v;
++        si[warp] = best_id;
++    }
++    __syncthreads();
++    if (warp == 0) {
++        best_v = sv[lane];
++        best_id = si[lane];
++#pragma unroll
++        for (int m = 16; m >= 1; m >>= 1) {
++            const float ov = __shfl_xor_sync(0xffffffffu, best_v, m);
++            const uint32_t oid = __shfl_xor_sync(0xffffffffu, best_id, m);
++            if (ov > best_v || (ov == best_v && oid < best_id)) {
++                best_v = ov;
++                best_id = oid;
++            }
++        }
++        if (lane == 0) {
++            out_val[r] = best_v;
++            out_id[r] = best_id;
++        }
++    }
++}
++
+ extern "C" __global__ void __launch_bounds__(256) tf_ink2_q8_tc_set(const Q8Set a) {
+     tf_pdl::enter();
+     const int b = static_cast<int>(blockIdx.x);
+diff --git a/zig/src/families/inkling2/engine.zig b/zig/src/families/inkling2/engine.zig
+index 5fb8f91..a51d393 100644
+--- a/zig/src/families/inkling2/engine.zig
++++ b/zig/src/families/inkling2/engine.zig
+@@ -43,8 +43,8 @@ const Seq = struct { sampling: ?sampler.Sampling = null };
+ 
+ pub const Options = struct { capacity: usize, vision: ?pictures.Limits = null, sms: usize = 0, kv8: bool = false, kv4: bool = false };
+ 
+-/// A graph's key: a decode call's rows, streams, attention tiles and partial stride (its global chunks).
+-const Key = struct { n: u32, ni: u32, nt: u32, stride: u32 };
++/// A graph's key: a decode call's rows, streams, attention tiles, partial stride and head output mode.
++const Key = struct { n: u32, ni: u32, nt: u32, stride: u32, greedy: bool = false };
+ 
+ /// A slot's last verified window, while its rows may still be cut (keepRows): its first row in that forward, the
+ /// slot's length before it, its rows, and the forward's generation (any later forward ends the chance).
+@@ -463,8 +463,14 @@ pub const Engine = struct {
+             items[i] = .{ .slot = p.slot, .ids = ids[rows..][0..p.ids.len] };
+             rows += p.ids.len;
+         }
++        const all_greedy = blk: {
++            for (parts) |p| if (e.seqs[p.slot].sampling != null) break :blk false;
++            break :blk true;
++        };
++        const fused_top1 = all_greedy and e.m.ops.q8_tc and e.m.ops.q8_top1 and rows <= ops.fp8_rows_max and e.w.head == .q8;
+         var f = e.forward(&e.bd, e.shape_d);
+         f.decode = true;
++        f.greedy_head = fused_top1;
+         f.hist = e.hist;
+         if (e.taps_on) f.taps = .{ .buf = e.taps_d.?.ptr, .prenorm48 = e.tap_form.prenorm48, .shift = e.tap_form.shift };
+         const plan = try f.stage(st, items[0..parts.len]);
+@@ -480,7 +486,7 @@ pub const Engine = struct {
+             }
+         };
+         var body: Body = .{ .f = f, .st = st, .p = plan };
+-        const key: Key = .{ .n = @intCast(plan.n), .ni = @intCast(plan.ni), .nt = @intCast(plan.nt), .stride = plan.stride };
++        const key: Key = .{ .n = @intCast(plan.n), .ni = @intCast(plan.ni), .nt = @intCast(plan.nt), .stride = plan.stride, .greedy = fused_top1 };
+         const print = cuda.graph_cache.fingerprintOf(&.{ st.kc[0], e.bd.ids.ptr, e.bd.parts.o });
+         _ = try e.graphs.run(key, e.stream, print, .{ .ctx = &body, .run = Body.run });
+         e.gen += 1;
+@@ -491,6 +497,10 @@ pub const Engine = struct {
+             r0 += p.ids.len;
+         }
+         fw.Forward.advance(st, items[0..parts.len]);
++        if (fused_top1) {
++            try e.drawTop1Parts(&e.bd, parts, rows);
++            return;
++        }
+         var row: usize = 0;
+         for (parts) |p| {
+             e.slot = p.slot;
+@@ -499,6 +509,43 @@ pub const Engine = struct {
+         }
+     }
+ 
++    /// Reduce per-CTA greedy top-1 partials for all `rows` in one kernel, one gather, and one host sync.
++    fn drawTop1Parts(e: *Engine, b: *fw.Buffers, parts: []const Part, rows: usize) !void {
++        const sh = e.w.share;
++        const n = sh.vocab.len();
++        const stride = pickStride(rows);
++        const vals = e.picks.ptr + sh.rank * stride;
++        try ops.top1Parts(&e.m.ops, e.stream, b.logits.ptr, rows, n, vals, vals + rows * 4);
++        switch (e.exchange) {
++            .local => {},
++            .nccl => |x| if (x.group) |g| try g.allGather(e.stream, vals, e.picks.ptr, stride) else try x.lib.check(x.lib.api.ncclAllGather(vals, e.picks.ptr, stride, .u8, x.comm, e.stream.handle), "ncclAllGather"),
++        }
++        try e.stream.synchronize();
++        try e.gathered();
++        const bytes = e.picks_host[0 .. sh.world * stride];
++        try e.picks.download(0, bytes);
++        var row: usize = 0;
++        for (parts) |p| {
++            e.slot = p.slot;
++            for (0..p.ids.len) |k| {
++                const r = row + k;
++                var best: f32 = -std.math.inf(f32);
++                var id: u32 = 0;
++                for (0..sh.world) |q| {
++                    const at = q * stride;
++                    const v: f32 = @bitCast(std.mem.readInt(u32, bytes[at + r * 4 ..][0..4], .little));
++                    const i = std.mem.readInt(u32, bytes[at + rows * 4 + r * 4 ..][0..4], .little);
++                    if (v > best or (v == best and i < id)) {
++                        best = v;
++                        id = i;
++                    }
++                }
++                p.out[k] = id;
++            }
++            row += p.ids.len;
++        }
++    }
++
+     /// Rows of this rank's logits (from row `row0` of `b`) to tokens at first, first + 1, ...: sampled or greedy.
+     fn draw(e: *Engine, b: *fw.Buffers, row0: usize, rows: usize, first: u64, sm: ?sampler.Sampling, out: []u32) !void {
+         const sh = e.w.share;
+diff --git a/zig/src/families/inkling2/forward.zig b/zig/src/families/inkling2/forward.zig
+index 0677212..a517b41 100644
+--- a/zig/src/families/inkling2/forward.zig
++++ b/zig/src/families/inkling2/forward.zig
+@@ -767,6 +767,7 @@ pub const Forward = struct {
+     images: ?Images = null, // a prompt call's pictures: its one stream's rows from prompt position `lo`
+     last_logits: bool = false, // the head on the call's last row only (a prompt chunk draws from it alone)
+     skip_logits: bool = false, // no head at all: a prompt call before the prompt's last (nothing draws from it)
++    greedy_head: bool = false, // all-greedy decode batch: fuse post-softcap tile top-1 into Q8 TC lm_head epilogue
+     /// A decode call (verify windows): every projection, expert and exchange on the decode kernels at any row count,
+     /// so a window's row has the bits a lone decode row of the same token would.
+     decode: bool = false,
+@@ -1310,7 +1311,10 @@ pub const Forward = struct {
+         // the kept rows' logits from row 0 (a prompt chunk's last row at row 0: its buffer holds one row)
+         if ((n - hr) * nv * 4 > b.logits.len) return error.Inkling2Logits;
+         const n_head = n - hr;
+-        if (k.q8_tc and n_head <= ops.fp8_rows_max and f.w.head == .q8) {
++        if (f.greedy_head and k.q8_tc and k.q8_top1 and n_head <= ops.fp8_rows_max and f.w.head == .q8) {
++            const real = @min(nv, @as(usize, c.real_vocab) -| f.w.share.vocab.lo);
++            try ops.q8dotTop1Cap(k, s, b.normed + hr * h * 2, f.w.head.q8, b.logits.ptr, n_head, real, f.w.share.vocab.lo, c.logit_softcap);
++        } else if (k.q8_tc and n_head <= ops.fp8_rows_max and f.w.head == .q8) {
+             try ops.q8dotCap(k, s, b.normed + hr * h * 2, f.w.head.q8, b.logits.ptr, n_head, c.logit_softcap);
+         } else {
+             try f.dense(f.w.head, b.normed + hr * h * 2, n_head, b.logits.ptr, .f32);
+diff --git a/zig/src/families/inkling2/ops.zig b/zig/src/families/inkling2/ops.zig
+index 73b10f7..b07b22b 100644
+--- a/zig/src/families/inkling2/ops.zig
++++ b/zig/src/families/inkling2/ops.zig
+@@ -95,10 +95,13 @@ pub const Kernels = struct {
+     router_gemm: bool, // TF_INKLING2_ROUTER_GEMM (default on): prompt router on cuBLASLt BF16->F32 + topk_sig
+     q8dot_set: cuda.Function, // tf_ink2_q8dot_set: several 1-row q8dot calls in one grid
+     q8_tc: bool, // TF_INKLING2_Q8_TC (default on, sm_80+): single-pass Tensor Core int8 GEMM for 1..16 rows
++    q8_top1: bool, // TF_INKLING2_Q8_TOP1 (default on): fuse greedy post-softcap tile top-1 into lm_head epilogue
+     q8_tc_bf16: cuda.Function,
+     q8_tc_f32: cuda.Function,
+     q8_tc_f32_cap: cuda.Function,
++    q8_tc_top1_cap: cuda.Function,
+     q8_tc_set: cuda.Function,
++    top1_parts: cuda.Function,
+     q8_fixed: ?[12]cuda.Function = null, // TF_INKLING2_Q8_FIXED: r8_c2 at 5..8 rows, r16_c2 at 9..16, rows fixed
+     q8_dense_x: ?cuda.Function = null, // TF_INKLING2_Q8_DENSE_X: r4_c2 with full block rows on the fixed-count body
+     q8_merge: bool, // TF_INKLING2_Q8_MERGE: a decode row's q, gate, r, k and v take q8dot_set
+@@ -171,10 +174,13 @@ pub const Kernels = struct {
+             .router_gemm = try @import("sys").environment.read(bool, "TF_INKLING2_ROUTER_GEMM", true),
+             .q8dot_set = try mod.function("tf_ink2_q8dot_set"),
+             .q8_tc = try @import("sys").environment.read(bool, "TF_INKLING2_Q8_TC", true) and try d.currentCapability() >= 80,
++            .q8_top1 = try @import("sys").environment.read(bool, "TF_INKLING2_Q8_TOP1", true),
+             .q8_tc_bf16 = try mod.function("tf_ink2_q8_tc_bf16"),
+             .q8_tc_f32 = try mod.function("tf_ink2_q8_tc_f32"),
+             .q8_tc_f32_cap = try mod.function("tf_ink2_q8_tc_f32_cap"),
++            .q8_tc_top1_cap = try mod.function("tf_ink2_q8_tc_top1_cap"),
+             .q8_tc_set = try mod.function("tf_ink2_q8_tc_set"),
++            .top1_parts = try mod.function("tf_ink2_top1_parts"),
+             .q8_merge = try @import("sys").environment.read(bool, "TF_INKLING2_Q8_MERGE", true),
+             .route = try mod.function("tf_ink2_route"),
+             .route_fused = try @import("sys").environment.read(bool, "TF_INKLING2_ROUTE_FUSED", true),
+@@ -398,6 +404,39 @@ pub fn q8dotCap(k: *const Kernels, s: cuda.Stream, x: u64, w: Q8Linear, out: u64
+     try goDep(k, k.q8_tc_f32_cap, s, .{ .x = @intCast((w.n + 15) / 16), .y = 1 }, 256, &a);
+ }
+ 
++pub fn top1PartsCount(n: usize) usize {
++    return (n + 15) / 16;
++}
++
++pub fn top1PartIdsOff(rows: usize, n: usize) usize {
++    return std.mem.alignForward(usize, rows * top1PartsCount(n) * 4, 256);
++}
++
++/// Fused Q8 TC lm_head + softcap + per-16-column-CTA greedy top-1 (writes partial vals/ids into `buf`).
++pub fn q8dotTop1Cap(k: *const Kernels, s: cuda.Stream, x: u64, w: Q8Linear, buf: u64, rows: usize, real: usize, base: usize, cap: f32) !void {
++    if (rows == 0 or rows > fp8_rows_max or w.k % q8_group != 0) return error.Inkling2Fp8Rows;
++    const part_ids = buf + top1PartIdsOff(rows, w.n);
++    var a: cuda.Args = .{};
++    for ([_]u64{ x, w.codes, w.scale, buf, part_ids }) |v| a.add(v);
++    for ([_]i32{ int(rows), int(w.n), int(w.k), int(real) }) |v| a.add(v);
++    a.add(@as(u32, @intCast(base)));
++    a.add(cap);
++    try goDep(k, k.q8_tc_top1_cap, s, .{ .x = @intCast(top1PartsCount(w.n)), .y = 1 }, 256, &a);
++}
++
++/// Reduce per-CTA greedy top-1 partials (written by q8dotTop1Cap into `buf`) to final (val, id) per row.
++pub fn top1Parts(k: *const Kernels, s: cuda.Stream, buf: u64, rows: usize, n: usize, val: u64, id: u64) !void {
++    const n_blocks = top1PartsCount(n);
++    const part_ids = buf + top1PartIdsOff(rows, n);
++    var a: cuda.Args = .{};
++    a.add(buf);
++    a.add(part_ids);
++    a.add(int(n_blocks));
++    a.add(val);
++    a.add(id);
++    try go(k.top1_parts, s, .{ .x = @intCast(rows) }, 1024, &a);
++}
++
+ pub fn q8dot(k: *const Kernels, s: cuda.Stream, x: u64, w: Q8Linear, out: u64, rows: usize, out_bf16: bool, sigmoid: bool) !void {
+     if (rows == 0 or rows > fp8_rows_max or w.k % q8_group != 0) return error.Inkling2Fp8Rows;
+     if (k.q8_tc and !sigmoid) {
+diff --git a/zig/src/platform/environment.zig b/zig/src/platform/environment.zig
+index bab708d..bea220f 100644
+--- a/zig/src/platform/environment.zig
++++ b/zig/src/platform/environment.zig
+@@ -239,6 +239,7 @@ pub const rules = [_]Rule{
+     .{ .name = "TF_INKLING2_ROUTER_TILES2", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: prompt rows' router and conv-tap row dots take tf_ink2_rowdot_tiles2, the same bits; unset or blank is 1)" },
+     .{ .name = "TF_INKLING2_Q8_MERGE", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: a decode row's 8-bit q, gate, r, k and v projections in one grid, the same bits; unset or blank is 1)" },
+     .{ .name = "TF_INKLING2_Q8_TC", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1 from sm_80: single-pass Tensor Core int8 GEMM for 1..16 decode rows and fused q/gate/r/k/v set; unset or blank is 1)" },
++    .{ .name = "TF_INKLING2_Q8_TOP1", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1 with Q8_TC on all-greedy verify batches: fuse post-softcap tile top-1 into lm_head epilogue and batch greedy gather; unset or blank is 1)" },
+     .{ .name = "TF_INKLING2_L2_STAGE", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: decode calls stage each layer's 8-bit o and its router into L2 from the side stream in windows that move little memory; hints only, the same bits; unset or blank is 0)" },
+     .{ .name = "TF_INKLING2_L2_PREFETCH", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: decode calls prefetch the next layer's 8-bit q weight into L2 from the side stream after each layer's experts, at most half the L2; hints only, the same bits; unset or blank is 0)" },
+     .{ .name = "TF_MINIMAX_WORLD", .scope = .minimax_m3, .kind = .u32, .forms = "a whole world size from 1", .flag = "--tp", .retire = alias_retire },

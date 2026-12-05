@@ -1,0 +1,371 @@
+diff --git a/zig/kernels/cuda/inkling2/ops.cu b/zig/kernels/cuda/inkling2/ops.cu
+index eea32c3..909493c 100644
+--- a/zig/kernels/cuda/inkling2/ops.cu
++++ b/zig/kernels/cuda/inkling2/ops.cu
+@@ -1820,3 +1820,67 @@ extern "C" __global__ void __launch_bounds__(mixv::kThreads)
+ tf_ink2_mix_rows_pre_v3(const MixArgs a, const MixPre* __restrict__ pre) {
+     mixv::mixPreV<3>(a, pre);
+ }
++
++// TF_INKLING2_PREFILL_MXFP8: Blackwell cuBLASLt VEC32_UE8M0 128x4 swizzled scale layout quantizers for BF16
++// activations and Q8 weights (E4M3 codes + UE8M0 power-of-2 scales per 32 elements).
++namespace mxfp8q {
++__device__ __forceinline__ size_t scale_idx(int r, int kg, int k_groups_pad) {
++    const size_t row_tile = r >> 7;
++    const size_t k_tile = kg >> 2;
++    const size_t tile_idx = row_tile * (k_groups_pad >> 2) + k_tile;
++    const size_t sub_row = r & 31;
++    const size_t sub_blk = (r >> 5) & 3;
++    const size_t sub_k = kg & 3;
++    return tile_idx * 512 + sub_row * 16 + sub_blk * 4 + sub_k;
++}
++__device__ __forceinline__ uint8_t ue8m0_ceil(float amax) {
++    const float s = amax * (1.0f / 448.0f);
++    if (s <= 1.17549435e-38f) return 1;
++    const uint32_t bits = __float_as_uint(s);
++    uint32_t exp = (bits >> 23) & 0xffu;
++    if ((bits & 0x7fffffu) != 0u) exp += 1u;
++    if (exp > 254u) exp = 254u;
++    return static_cast<uint8_t>(exp);
++}
++}  // namespace mxfp8q
++
++extern "C" __global__ void __launch_bounds__(256)
++tf_ink2_bf16_to_mxfp8(const uint16_t* __restrict__ x, uint8_t* __restrict__ out,
++                      uint8_t* __restrict__ sc, int rows, int K) {
++    const int k_groups = K >> 5;
++    const int k_groups_pad = (k_groups + 3) & ~3;
++    const int grp_idx = static_cast<int>(blockIdx.x) * (blockDim.x >> 5) + (threadIdx.x >> 5);
++    const int lane = threadIdx.x & 31;
++    const int r = grp_idx / k_groups;
++    const int kg = grp_idx % k_groups;
++    if (r >= rows) return;
++    const size_t off = static_cast<size_t>(r) * K + kg * 32 + lane;
++    const float v = bf(x[off]);
++    float m = fabsf(v);
++    for (int o = 16; o > 0; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, o));
++    const uint8_t e = mxfp8q::ue8m0_ceil(m);
++    const float inv_s = __uint_as_float(static_cast<uint32_t>(254u - e) << 23);
++    out[off] = static_cast<uint8_t>(__nv_cvt_float_to_fp8(v * inv_s, __NV_SATFINITE, __NV_E4M3));
++    if (lane == 0) sc[mxfp8q::scale_idx(r, kg, k_groups_pad)] = e;
++}
++
++extern "C" __global__ void __launch_bounds__(256)
++tf_ink2_q8_to_mxfp8(const int8_t* __restrict__ codes, const float* __restrict__ scale,
++                    uint8_t* __restrict__ out, uint8_t* __restrict__ sc, int rows, int K) {
++    const int k_groups = K >> 5;
++    const int k_groups_pad = (k_groups + 3) & ~3;
++    const int grp_idx = static_cast<int>(blockIdx.x) * (blockDim.x >> 5) + (threadIdx.x >> 5);
++    const int lane = threadIdx.x & 31;
++    const int r = grp_idx / k_groups;
++    const int kg = grp_idx % k_groups;
++    if (r >= rows) return;
++    const size_t off = static_cast<size_t>(r) * K + kg * 32 + lane;
++    const float gs = __ldg(scale + static_cast<size_t>(r) * (K >> 7) + (kg >> 2));
++    const float v = static_cast<float>(codes[off]) * gs;
++    float m = fabsf(v);
++    for (int o = 16; o > 0; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, o));
++    const uint8_t e = mxfp8q::ue8m0_ceil(m);
++    const float inv_s = __uint_as_float(static_cast<uint32_t>(254u - e) << 23);
++    out[off] = static_cast<uint8_t>(__nv_cvt_float_to_fp8(v * inv_s, __NV_SATFINITE, __NV_E4M3));
++    if (lane == 0) sc[mxfp8q::scale_idx(r, kg, k_groups_pad)] = e;
++}
+diff --git a/zig/src/cuda/cublaslt.zig b/zig/src/cuda/cublaslt.zig
+index 730e83d..79bcaf8 100644
+--- a/zig/src/cuda/cublaslt.zig
++++ b/zig/src/cuda/cublaslt.zig
+@@ -20,7 +20,7 @@ pub const Heuristic = extern struct {
+     reserved: [4]c_int,
+ };
+ 
+-pub const DataType = enum(c_int) { f32 = 0, f16 = 2, bf16 = 14 };
++pub const DataType = enum(c_int) { f32 = 0, f16 = 2, bf16 = 14, fp8_e4m3 = 28 };
+ pub const compute_32f: c_int = 68;
+ pub const Op = enum(c_int) { n = 0, t = 1 };
+ pub const Order = enum(c_int) { col = 0, row = 1 };
+@@ -29,6 +29,11 @@ pub const desc_transa: c_int = 3;
+ pub const desc_transb: c_int = 4;
+ pub const desc_epilogue: c_int = 7;
+ pub const desc_bias_pointer: c_int = 8;
++pub const desc_a_scale_pointer: c_int = 17;
++pub const desc_b_scale_pointer: c_int = 18;
++pub const desc_a_scale_mode: c_int = 31;
++pub const desc_b_scale_mode: c_int = 32;
++pub const scale_vec32_ue8m0: c_int = 2;
+ pub const layout_order: c_int = 1;
+ pub const layout_batch_count: c_int = 5;
+ pub const layout_batch_stride: c_int = 6;
+@@ -177,6 +182,51 @@ pub const Linear = struct {
+         return self;
+     }
+ 
++    /// Hardware Blackwell MXFP8 (VEC32_UE8M0) block-scaled E4M3 matmul: D[m,n] = X[m,k] . W[n,k]^T -> `out`.
++    pub fn initMxfp8(lt: *const Library, m: u64, n: u64, k: u64, out: DataType, workspace_limit: usize) Error!Linear {
++        var self: Linear = undefined;
++        self.lt = lt;
++        try lt.check(lt.api.cublasLtCreate(&self.handle), "cublasLtCreate");
++        errdefer _ = lt.api.cublasLtDestroy(self.handle);
++        try lt.check(lt.api.cublasLtMatmulDescCreate(&self.desc, compute_32f, .f32), "cublasLtMatmulDescCreate");
++        errdefer _ = lt.api.cublasLtMatmulDescDestroy(self.desc);
++        const ta: c_int = @backingInt(Op.t);
++        const tb: c_int = @backingInt(Op.n);
++        try lt.check(lt.api.cublasLtMatmulDescSetAttribute(self.desc, desc_transa, &ta, @sizeOf(c_int)), "set transa");
++        try lt.check(lt.api.cublasLtMatmulDescSetAttribute(self.desc, desc_transb, &tb, @sizeOf(c_int)), "set transb");
++        const mode: c_int = scale_vec32_ue8m0;
++        try lt.check(lt.api.cublasLtMatmulDescSetAttribute(self.desc, desc_a_scale_mode, &mode, @sizeOf(c_int)), "set a scale mode");
++        try lt.check(lt.api.cublasLtMatmulDescSetAttribute(self.desc, desc_b_scale_mode, &mode, @sizeOf(c_int)), "set b scale mode");
++        const dummy: abi.DevicePtr = 256;
++        try lt.check(lt.api.cublasLtMatmulDescSetAttribute(self.desc, desc_a_scale_pointer, &dummy, @sizeOf(abi.DevicePtr)), "set a scale ptr");
++        try lt.check(lt.api.cublasLtMatmulDescSetAttribute(self.desc, desc_b_scale_pointer, &dummy, @sizeOf(abi.DevicePtr)), "set b scale ptr");
++        try lt.check(lt.api.cublasLtMatrixLayoutCreate(&self.a, .fp8_e4m3, k, n, @intCast(k)), "layout W mxfp8");
++        errdefer _ = lt.api.cublasLtMatrixLayoutDestroy(self.a);
++        try lt.check(lt.api.cublasLtMatrixLayoutCreate(&self.b, .fp8_e4m3, k, m, @intCast(k)), "layout X mxfp8");
++        errdefer _ = lt.api.cublasLtMatrixLayoutDestroy(self.b);
++        try lt.check(lt.api.cublasLtMatrixLayoutCreate(&self.c, out, n, m, @intCast(n)), "layout D mxfp8");
++        errdefer _ = lt.api.cublasLtMatrixLayoutDestroy(self.c);
++        try lt.check(lt.api.cublasLtMatmulPreferenceCreate(&self.pref), "cublasLtMatmulPreferenceCreate");
++        errdefer _ = lt.api.cublasLtMatmulPreferenceDestroy(self.pref);
++        const limit: u64 = workspace_limit;
++        try lt.check(lt.api.cublasLtMatmulPreferenceSetAttribute(self.pref, pref_max_workspace_bytes, &limit, @sizeOf(u64)), "set workspace");
++        var found: [1]Heuristic = undefined;
++        var count: c_int = 0;
++        try lt.check(lt.api.cublasLtMatmulAlgoGetHeuristic(self.handle, self.desc, self.a, self.b, self.c, self.c, self.pref, 1, &found, &count), "cublasLtMatmulAlgoGetHeuristic mxfp8");
++        if (count < 1 or found[0].state != 0) return error.NoAlgorithm;
++        self.algo = found[0].algo;
++        self.workspace_need = found[0].workspace_size;
++        self.epilogue = .none;
++        return self;
++    }
++
++    pub fn runMxfp8(self: *const Linear, x: abi.DevicePtr, sx: abi.DevicePtr, w: abi.DevicePtr, sw: abi.DevicePtr, d: abi.DevicePtr, workspace: abi.DevicePtr, workspace_len: usize, stream: abi.Stream) Error!void {
++        if (workspace_len < self.workspace_need) return error.Invalid;
++        try self.lt.check(self.lt.api.cublasLtMatmulDescSetAttribute(self.desc, desc_a_scale_pointer, &sw, @sizeOf(abi.DevicePtr)), "set sw");
++        try self.lt.check(self.lt.api.cublasLtMatmulDescSetAttribute(self.desc, desc_b_scale_pointer, &sx, @sizeOf(abi.DevicePtr)), "set sx");
++        try self.run(x, w, d, workspace, workspace_len, stream);
++    }
++
+     pub fn deinit(self: *Linear) void {
+         const api = self.lt.api;
+         _ = api.cublasLtMatmulPreferenceDestroy(self.pref);
+diff --git a/zig/src/families/inkling2/forward.zig b/zig/src/families/inkling2/forward.zig
+index 4689b0c..81d422b 100644
+--- a/zig/src/families/inkling2/forward.zig
++++ b/zig/src/families/inkling2/forward.zig
+@@ -12,26 +12,37 @@ const prompt_dense = @import("prompt_dense.zig");
+ 
+ const Buf = cuda.DeviceBuffer;
+ 
+-/// cuBLASLt BF16 prompt projections: D[rows, n] = X[rows, k] . W[n, k]^T with fp32 accumulate.
++/// cuBLASLt BF16 (and Blackwell MXFP8) prompt projections: D[rows, n] = X[rows, k] . W[n, k]^T with fp32 accumulate.
+ pub const Bf16Prompt = struct {
+     const workspace_bytes = 32 << 20;
+     const GemmPlan = struct { m: usize, n: usize, k: usize, out: cuda.cublaslt.DataType, lin: cuda.cublaslt.Linear };
++    pub const Mxfp8Buf = struct { q: u64, s: u64 };
+ 
+     gpa: std.mem.Allocator,
++    d: *const cuda.Driver,
+     lt: cuda.cublaslt.Library,
+     ws: Buf,
+     plans: std.ArrayList(GemmPlan) = .empty,
++    mxfp8_plans: std.ArrayList(GemmPlan) = .empty,
++    x_q: ?Buf = null,
++    x_s: ?Buf = null,
++    mxfp8_on: bool = false,
+ 
+     pub fn init(gpa: std.mem.Allocator, d: *const cuda.Driver) !Bf16Prompt {
+         var lt = try cuda.cublaslt.Library.open();
+         errdefer lt.close();
+         const ws = try Buf.alloc(d, workspace_bytes);
+-        return .{ .gpa = gpa, .lt = lt, .ws = ws };
++        const mxfp8_on = (try d.currentCapability() >= 120) and (try @import("sys").environment.read(bool, "TF_INKLING2_PREFILL_MXFP8", true));
++        return .{ .gpa = gpa, .d = d, .lt = lt, .ws = ws, .mxfp8_on = mxfp8_on };
+     }
+ 
+     pub fn deinit(p: *Bf16Prompt) void {
+         for (p.plans.items) |*x| x.lin.deinit();
+         p.plans.deinit(p.gpa);
++        for (p.mxfp8_plans.items) |*x| x.lin.deinit();
++        p.mxfp8_plans.deinit(p.gpa);
++        if (p.x_q) |*b| b.free();
++        if (p.x_s) |*b| b.free();
+         p.ws.free();
+         p.lt.close();
+     }
+@@ -44,6 +55,34 @@ pub const Bf16Prompt = struct {
+         return &p.plans.items[p.plans.items.len - 1].lin;
+     }
+ 
++    fn planMxfp8(p: *Bf16Prompt, m: usize, n: usize, k: usize) !*const cuda.cublaslt.Linear {
++        for (p.mxfp8_plans.items) |*x| if (x.m == m and x.n == n and x.k == k and x.out == .bf16) return &x.lin;
++        var lin = try cuda.cublaslt.Linear.initMxfp8(&p.lt, m, n, k, .bf16, workspace_bytes);
++        errdefer lin.deinit();
++        try p.mxfp8_plans.append(p.gpa, .{ .m = m, .n = n, .k = k, .out = .bf16, .lin = lin });
++        return &p.mxfp8_plans.items[p.mxfp8_plans.items.len - 1].lin;
++    }
++
++    pub fn quantizeX(p: *Bf16Prompt, k_ops: *const ops.Kernels, s: cuda.Stream, x: u64, rows: usize, k: usize) !Mxfp8Buf {
++        const q_bytes = std.mem.alignForward(usize, rows * k, 256);
++        const s_bytes = std.mem.alignForward(usize, std.mem.alignForward(usize, rows, 128) * std.mem.alignForward(usize, k / 32, 4), 256);
++        if (p.x_q == null or p.x_q.?.len < q_bytes) {
++            if (p.x_q) |*old| old.free();
++            p.x_q = try Buf.alloc(p.d, q_bytes);
++        }
++        if (p.x_s == null or p.x_s.?.len < s_bytes) {
++            if (p.x_s) |*old| old.free();
++            p.x_s = try Buf.alloc(p.d, s_bytes);
++        }
++        try ops.bf16ToMxfp8(k_ops, s, x, p.x_q.?.ptr, p.x_s.?.ptr, rows, k);
++        return .{ .q = p.x_q.?.ptr, .s = p.x_s.?.ptr };
++    }
++
++    pub fn runMxfp8(p: *Bf16Prompt, s: cuda.Stream, rows: usize, n: usize, k: usize, x_q: u64, x_s: u64, w_q: u64, w_s: u64, y: u64) !void {
++        const lin = try p.planMxfp8(rows, n, k);
++        try lin.runMxfp8(x_q, x_s, w_q, w_s, y, p.ws.ptr, p.ws.len, s.handle);
++    }
++
+     pub fn run(p: *Bf16Prompt, s: cuda.Stream, w: weights.Bf16Linear, x: u64, rows: usize, y: u64, out_f32: bool) !void {
+         const dt: cuda.cublaslt.DataType = if (out_f32) .f32 else .bf16;
+         const lin = try p.plan(rows, w.n, w.k, dt);
+@@ -91,12 +130,17 @@ pub const Q8Prompt = struct {
+         for (&q.slots) |*b| b.free();
+     }
+ 
+-    /// Layer `l`'s projections expanded into slot `slot` on `s`.
+-    fn expand(q: *const Q8Prompt, k: *const ops.Kernels, s: cuda.Stream, l: *const weights.Layer, slot: usize) !void {
++    /// Layer `l`'s projections expanded into slot `slot` on `s` (q/gate and optionally o to MXFP8 when enabled).
++    fn expand(q: *const Q8Prompt, k: *const ops.Kernels, s: cuda.Stream, l: *const weights.Layer, slot: usize, mxfp8_qg: bool, mxfp8_o: bool) !void {
+         inline for (weights.q8_order, 0..) |name, i| {
+             const w = @field(l.attn, name).q8;
+-            std.debug.assert(@as(usize, w.n) * w.k * 2 <= q.room[i]);
+-            try ops.q8Expand(k, s, w, q.slots[slot].ptr + q.offs[i]);
++            const dst = q.slots[slot].ptr + q.offs[i];
++            if ((mxfp8_qg and (i == 0 or i == 4)) or (mxfp8_o and i == 5)) {
++                try ops.q8ToMxfp8(k, s, w, dst, dst + std.mem.alignForward(usize, @as(usize, w.n) * w.k, 256));
++            } else {
++                std.debug.assert(@as(usize, w.n) * w.k * 2 <= q.room[i]);
++                try ops.q8Expand(k, s, w, dst);
++            }
+         }
+     }
+ 
+@@ -104,6 +148,10 @@ pub const Q8Prompt = struct {
+     fn at(q: *const Q8Prompt, slot: usize, i: usize) u64 {
+         return q.slots[slot].ptr + q.offs[i];
+     }
++
++    fn scaleAt(q: *const Q8Prompt, slot: usize, i: usize, w: ops.Q8Linear) u64 {
++        return q.slots[slot].ptr + q.offs[i] + std.mem.alignForward(usize, @as(usize, w.n) * w.k, 256);
++    }
+ };
+ 
+ /// The kernels a forward launches: dense and grouped EXL3 or ModelOpt, the family's attention and glue.
+@@ -1050,9 +1098,11 @@ pub const Forward = struct {
+         var nb: usize = 0;
+         const hd: usize = c.head_dim;
+         const kvw = f.shape.kv * hd;
+-        // TF_INKLING2_DENSE_FP8 prompt GEMMs: layer 0's bf16 expansion now, each next layer's beside the one before
++        // TF_INKLING2_DENSE_FP8 prompt GEMMs: layer 0's expansion now, each next layer's beside the one before
+         const qp: ?*const Q8Prompt = if (!f.decode and n >= 16 and f.m.bf16_gemm != null and f.w.dense_fp8) if (f.m.q8_prompt) |*q| q else null else null;
+-        if (qp) |q| try q.expand(k, s, &f.w.layers[0], 0);
++        const mxfp8_qg = qp != null and n >= 128 and f.m.bf16_gemm.?.mxfp8_on;
++        const mxfp8_o = mxfp8_qg and f.canRoceAr(n);
++        if (qp) |q| try q.expand(k, s, &f.w.layers[0], 0, mxfp8_qg, mxfp8_o);
+         for (f.w.layers, 0..) |*l, i| {
+             if (qp) |q| {
+                 if (i > 0) try s.wait(q.ready[i % 2]); // layer i's expansion, made while layer i - 1 ran
+@@ -1060,7 +1110,7 @@ pub const Forward = struct {
+                     // the other slot after layer i - 1's GEMMs (queued on s before this fork) read it
+                     try q.fork.record(s);
+                     try f.m.side.stream.wait(q.fork);
+-                    try q.expand(k, f.m.side.stream, &f.w.layers[i + 1], (i + 1) % 2);
++                    try q.expand(k, f.m.side.stream, &f.w.layers[i + 1], (i + 1) % 2, mxfp8_qg, mxfp8_o);
+                     try q.ready[(i + 1) % 2].record(f.m.side.stream);
+                 }
+             }
+@@ -1105,6 +1155,13 @@ pub const Forward = struct {
+                     .{ .x = xv, .w = a.v.q8, .out = b.vf, .out_bf16 = false },
+                 };
+                 if (merged_tc) try ops.q8TcSet(k, s, n, &calls) else try ops.q8dotSet(k, s, &calls);
++            } else if (mxfp8_qg) {
++                const g = &f.m.bf16_gemm.?;
++                const xb = try g.quantizeX(k, s, xq, n, h);
++                const wq = a.q.q8;
++                const wg = a.gate.q8;
++                try g.runMxfp8(s, n, wq.n, wq.k, xb.q, xb.s, qp.?.at(i % 2, 0), qp.?.scaleAt(i % 2, 0, wq), b.q);
++                try g.runMxfp8(s, n, wg.n, wg.k, xb.q, xb.s, qp.?.at(i % 2, 4), qp.?.scaleAt(i % 2, 4, wg), b.gate);
+             } else {
+                 try f.dense8(a.q, if (a.fp8) |q| q.q else null, exAt(qp, i, 0), xq, n, b.q, .bf16);
+                 try f.dense8(a.gate, if (a.fp8) |q| q.gate else null, exAt(qp, i, 4), xq, n, b.gate, .bf16);
+@@ -1164,7 +1221,12 @@ pub const Forward = struct {
+                 }
+             }
+             const ar_bf16 = f.canRoceAr(n);
+-            if (ar_bf16) {
++            if (mxfp8_o and ar_bf16) {
++                const g = &f.m.bf16_gemm.?;
++                const wo = a.o.q8;
++                const ob = try g.quantizeX(k, s, b.att, n, wo.k);
++                try g.runMxfp8(s, n, wo.n, wo.k, ob.q, ob.s, qp.?.at(i % 2, 5), qp.?.scaleAt(i % 2, 5, wo), b.ao);
++            } else if (ar_bf16) {
+                 try f.dense8(a.o, if (a.fp8) |q| q.o else null, exAt(qp, i, 5), b.att, n, b.ao, .bf16);
+             } else {
+                 try f.dense8(a.o, if (a.fp8) |q| q.o else null, exAt(qp, i, 5), b.att, n, f.slot(b.ao, n), .f32);
+diff --git a/zig/src/families/inkling2/ops.zig b/zig/src/families/inkling2/ops.zig
+index ab406de..f001705 100644
+--- a/zig/src/families/inkling2/ops.zig
++++ b/zig/src/families/inkling2/ops.zig
+@@ -87,6 +87,8 @@ pub const Kernels = struct {
+     fp8_rows: cuda.Function,
+     q8_rows: cuda.Function, // tf_ink2_q8_rows: TF_INKLING2_DENSE_FP8 / _HEAD_FP8's load-time int8 quantizer
+     q8_expand: cuda.Function, // tf_ink2_q8_expand: a prompt GEMM's bf16 weight from its int8 codes
++    bf16_to_mxfp8: cuda.Function, // TF_INKLING2_PREFILL_MXFP8: bf16 activations -> E4M3 + swizzled UE8M0
++    q8_to_mxfp8: cuda.Function, // TF_INKLING2_PREFILL_MXFP8: q8 weights -> E4M3 + swizzled UE8M0
+     q8dot: [q8_launches.len]cuda.Function, // tf_ink2_q8dot_r{R}_c{NC}, q8_launches' order
+     topk: cuda.Function,
+     topk_sig: cuda.Function,
+@@ -149,6 +151,8 @@ pub const Kernels = struct {
+             .fp8_rows = try mod.function("tf_ink2_fp8_rows"),
+             .q8_rows = try mod.function("tf_ink2_q8_rows"),
+             .q8_expand = try mod.function("tf_ink2_q8_expand"),
++            .bf16_to_mxfp8 = try mod.function("tf_ink2_bf16_to_mxfp8"),
++            .q8_to_mxfp8 = try mod.function("tf_ink2_q8_to_mxfp8"),
+             .q8_dense_x = if (try @import("sys").environment.read(bool, "TF_INKLING2_Q8_DENSE_X", true)) try mod.function("tf_ink2_q8dot_r4_c2_x") else null,
+             .q8_fixed = if (try @import("sys").environment.read(bool, "TF_INKLING2_Q8_FIXED", true)) blk: {
+                 var f: [12]cuda.Function = undefined;
+@@ -423,6 +427,24 @@ pub fn q8Expand(k: *const Kernels, s: cuda.Stream, w: Q8Linear, out: u64) !void
+     try go(k.q8_expand, s, .{ .x = @intCast(@divTrunc(vecs + 255, 256)) }, 256, &a);
+ }
+ 
++/// Quantize bf16 [rows, c] -> E4M3 [rows, c] + Blackwell 128x4 swizzled UE8M0 scales (TF_INKLING2_PREFILL_MXFP8).
++pub fn bf16ToMxfp8(k: *const Kernels, s: cuda.Stream, x: u64, out: u64, sc: u64, rows: usize, c: usize) !void {
++    var a: cuda.Args = .{};
++    for ([_]u64{ x, out, sc }) |v| a.add(v);
++    a.add(int(rows));
++    a.add(int(c));
++    try go(k.bf16_to_mxfp8, s, .{ .x = @intCast((rows * c + 255) / 256) }, 256, &a);
++}
++
++/// Expand Q8 weight [n, k] directly -> E4M3 [n, k] + Blackwell 128x4 swizzled UE8M0 scales.
++pub fn q8ToMxfp8(k: *const Kernels, s: cuda.Stream, w: Q8Linear, out: u64, sc: u64) !void {
++    var a: cuda.Args = .{};
++    for ([_]u64{ w.codes, w.scale, out, sc }) |v| a.add(v);
++    a.add(int(w.n));
++    a.add(int(w.k));
++    try go(k.q8_to_mxfp8, s, .{ .x = @intCast((@as(usize, w.n) * w.k + 255) / 256) }, 256, &a);
++}
++
+ /// The router's picks and weights from fp32 sigmoid scores [rows, experts] and the selection bias.
+ pub fn topk(k: *const Kernels, s: cuda.Stream, scores: u64, bias: u64, pick: u64, wts: u64, rows: usize, experts: usize, top: usize, scale: f32) !void {
+     if (experts > 512 * 8 or top > 32) return error.Inkling2RouterShape;
+diff --git a/zig/src/platform/environment.zig b/zig/src/platform/environment.zig
+index 1ba5132..0c99b87 100644
+--- a/zig/src/platform/environment.zig
++++ b/zig/src/platform/environment.zig
+@@ -229,6 +229,7 @@ pub const rules = [_]Rule{
+     .{ .name = "TF_INKLING2_MIX_PRE_C", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: wide mixes at C = 4608 take tf_ink2_mix_rows_pre_c, each column's blend kept in registers between the sum of squares and the output; the same bits; unset or blank is 1)" },
+     .{ .name = "TF_INKLING2_MIX_PRE_V", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: wide mixes at C = 4608 and nq 1 or 3 take vectorized multi-query tf_ink2_mix_rows_pre_v1/v3; unset or blank is 1)" },
+     .{ .name = "TF_INKLING2_ROUTER_GEMM", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: prompt routers with >= 32 rows use cuBLASLt BF16->F32 GEMM + tf_ink2_topk_sig; unset or blank is 1)" },
++    .{ .name = "TF_INKLING2_PREFILL_MXFP8", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1 from sm_120: hardware Blackwell MXFP8 VEC32_UE8M0 cuBLASLt GEMMs for prompt q, gate and o at >= 128 rows; unset or blank is 1)" },
+     .{ .name = "TF_INKLING2_MOE_PIPE", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: at two ranks a prompt call's experts exchange runs in row chunks beside their slot combines, the same bits; unset or blank is 0)" },
+     .{ .name = "TF_INKLING2_ROW_REDUCE", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: a prompt call's ordered TP reduce gives each rank whole rows, no column split or join, the same bits; unset or blank is 1)" },
+     .{ .name = "TF_INKLING2_ROCE_AR_BF16", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: one-round BF16 RoCE all-reduce for o_proj and MoE down when the BF16 payload fits the RoCE buffer, outputting BF16 directly from o_proj; unset or blank is 1)" },

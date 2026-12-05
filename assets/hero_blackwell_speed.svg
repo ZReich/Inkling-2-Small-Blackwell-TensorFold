@@ -1,0 +1,103 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 510" width="960" height="510">
+  <defs>
+    <linearGradient id="bgGrad" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#0a0d12"/>
+      <stop offset="100%" stop-color="#10141c"/>
+    </linearGradient>
+    <linearGradient id="emeraldGrad" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#1fb683"/>
+      <stop offset="100%" stop-color="#2dd49a"/>
+    </linearGradient>
+    <linearGradient id="cyanGrad" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#94a3b8"/>
+      <stop offset="100%" stop-color="#cbd5e1"/>
+    </linearGradient>
+    <linearGradient id="violetGrad" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#94a3b8"/>
+      <stop offset="100%" stop-color="#cbd5e1"/>
+    </linearGradient>
+    <linearGradient id="coralGrad" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#c0555e"/>
+      <stop offset="100%" stop-color="#e06c75"/>
+    </linearGradient>
+    <linearGradient id="amberGrad" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#94a3b8"/>
+      <stop offset="100%" stop-color="#cbd5e1"/>
+    </linearGradient>
+  </defs>
+  <rect x="0" y="0" width="960" height="510" rx="12" fill="url(#bgGrad)" stroke="#252e3f" stroke-width="1"/>
+  <text x="32" y="42" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="21" font-weight="800" fill="#edf1f7">594B Inkling-2-Small Speed Climb: Patches 0086-0099 Live</text>
+  <text x="32" y="65" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12.5" fill="#9aa5b8">Live 2x RTX PRO 6000 (300 W/GPU, 1M KV, 0098 DIFF-MIRROR) vs 2x DGX Spark (spark-r9, 512K KV, 0099 NK128)</text>
+  <rect x="694" y="22" width="234" height="24" rx="4" fill="#0d261e" stroke="#2dd49a" stroke-opacity="0.45"/>
+  <text x="811.0" y="38" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11" font-weight="700" fill="#2dd49a">368.8 GEO_ALL · 372.5 DIFF_ZIG</text>
+
+  <rect x="32" y="84" width="214" height="76" rx="8" fill="#141923" stroke="#252e3f"/>
+  <rect x="32" y="84" width="214" height="2" rx="1" fill="#2dd49a"/>
+  <text x="46" y="106" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11" font-weight="600" fill="#9aa5b8">Agentic GEO_ALL (P0098)</text>
+  <text x="46" y="131" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="18" font-weight="800" fill="#2dd49a">368.8 tok/s</text>
+  <text x="46" y="149" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.2" fill="#6c778b">+9.66% A-B-B-A · diff_zig 372.5</text>
+  <rect x="260" y="84" width="214" height="76" rx="8" fill="#141923" stroke="#252e3f"/>
+  <rect x="260" y="84" width="214" height="2" rx="1" fill="#2dd49a"/>
+  <text x="274" y="106" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11" font-weight="600" fill="#9aa5b8">1x JSON / 3x Code</text>
+  <text x="274" y="131" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="18" font-weight="800" fill="#2dd49a">545 / 414.6</text>
+  <text x="274" y="149" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.2" fill="#6c778b">+51% JSON · +46.5% C3 (Bit-Exact)</text>
+  <rect x="488" y="84" width="214" height="76" rx="8" fill="#141923" stroke="#252e3f"/>
+  <rect x="488" y="84" width="214" height="2" rx="1" fill="#edf1f7"/>
+  <text x="502" y="106" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11" font-weight="600" fill="#9aa5b8">Prefill &amp; 1M Context</text>
+  <text x="502" y="131" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="18" font-weight="800" fill="#edf1f7">9,335 PF16k</text>
+  <text x="502" y="149" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.2" fill="#6c778b">9,724 PF32k · 170k/205k PASS</text>
+  <rect x="716" y="84" width="214" height="76" rx="8" fill="#141923" stroke="#252e3f"/>
+  <rect x="716" y="84" width="214" height="2" rx="1" fill="#edf1f7"/>
+  <text x="730" y="106" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11" font-weight="600" fill="#9aa5b8">2x DGX Spark (spark-r9)</text>
+  <text x="730" y="131" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="18" font-weight="800" fill="#edf1f7">105.2 pk C3</text>
+  <text x="730" y="149" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.2" fill="#6c778b">109.4 JSON · 2,673 PF16k · 512K</text>
+  <rect x="32" y="182" width="12" height="12" rx="2" fill="#334155"/>
+  <text x="50" y="192" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12" fill="#9aa5b8">2x DGX Spark (spark-r9, 512K: 109.4 JSON / 105.2 pk C3)</text>
+  <rect x="386" y="182" width="12" height="12" rx="2" fill="#64748b"/>
+  <text x="404" y="192" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12" fill="#9aa5b8">2x PRO 6000 Baseline</text>
+  <rect x="548" y="182" width="12" height="12" rx="2" fill="#2dd49a"/>
+  <text x="566" y="192" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12" fill="#edf1f7" font-weight="600">2x RTX PRO 6000 Live (Patches 0001-0098)</text>
+  <text x="172" y="234" text-anchor="end" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12.2" font-weight="600" fill="#edf1f7">1x JSON Tools (P0094)</text>
+  <rect x="186" y="215" width="614" height="32" rx="4" fill="#10141c" stroke="#252e3f" stroke-width="0.7"/>
+  <rect x="186" y="217" width="113.9" height="7" rx="2" fill="#334155"/>
+  <rect x="186" y="226" width="374.6" height="8" rx="2" fill="#64748b"/>
+  <rect x="186" y="236" width="567.2" height="9" rx="4" fill="url(#emeraldGrad)"/>
+  <text x="761.2" y="244" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.8" font-weight="700" fill="#2dd49a">545.0</text>
+  <text x="814" y="236" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12" font-weight="700" fill="#cbd5e1">+51% vs base</text>
+  <text x="172" y="279" text-anchor="end" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12.2" font-weight="600" fill="#edf1f7">3x Code Batch (P0091+95)</text>
+  <rect x="186" y="260" width="614" height="32" rx="4" fill="#10141c" stroke="#252e3f" stroke-width="0.7"/>
+  <rect x="186" y="262" width="109.5" height="7" rx="2" fill="#334155"/>
+  <rect x="186" y="271" width="294.6" height="8" rx="2" fill="#64748b"/>
+  <rect x="186" y="281" width="431.5" height="9" rx="4" fill="url(#emeraldGrad)"/>
+  <text x="625.5" y="289" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.8" font-weight="700" fill="#2dd49a">414.6</text>
+  <text x="814" y="281" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12" font-weight="700" fill="#cbd5e1">+47% vs base</text>
+  <text x="172" y="324" text-anchor="end" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12.2" font-weight="600" fill="#edf1f7">diff_patch Zig (P0098)</text>
+  <rect x="186" y="305" width="614" height="32" rx="4" fill="#10141c" stroke="#252e3f" stroke-width="0.7"/>
+  <rect x="186" y="307" width="100.9" height="7" rx="2" fill="#334155"/>
+  <rect x="186" y="316" width="237.2" height="8" rx="2" fill="#64748b"/>
+  <rect x="186" y="326" width="387.7" height="9" rx="4" fill="url(#emeraldGrad)"/>
+  <text x="581.7" y="334" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.8" font-weight="700" fill="#2dd49a">372.5</text>
+  <text x="814" y="326" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12" font-weight="700" fill="#cbd5e1">+64% vs base</text>
+  <text x="172" y="369" text-anchor="end" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12.2" font-weight="600" fill="#edf1f7">Agentic GEO_ALL (P0098)</text>
+  <rect x="186" y="350" width="614" height="32" rx="4" fill="#10141c" stroke="#252e3f" stroke-width="0.7"/>
+  <rect x="186" y="352" width="100.9" height="7" rx="2" fill="#334155"/>
+  <rect x="186" y="361" width="307.0" height="8" rx="2" fill="#64748b"/>
+  <rect x="186" y="371" width="383.8" height="9" rx="4" fill="url(#emeraldGrad)"/>
+  <text x="577.8" y="379" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.8" font-weight="700" fill="#2dd49a">368.8</text>
+  <text x="814" y="371" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12" font-weight="700" fill="#cbd5e1">+25% vs base</text>
+  <text x="172" y="414" text-anchor="end" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12.2" font-weight="600" fill="#edf1f7">diff_patch Avg (P0098)</text>
+  <rect x="186" y="395" width="614" height="32" rx="4" fill="#10141c" stroke="#252e3f" stroke-width="0.7"/>
+  <rect x="186" y="397" width="100.9" height="7" rx="2" fill="#334155"/>
+  <rect x="186" y="406" width="235.0" height="8" rx="2" fill="#64748b"/>
+  <rect x="186" y="416" width="351.7" height="9" rx="4" fill="url(#emeraldGrad)"/>
+  <text x="545.7" y="424" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.8" font-weight="700" fill="#2dd49a">338.0</text>
+  <text x="814" y="416" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12" font-weight="700" fill="#cbd5e1">+50% vs base</text>
+  <text x="172" y="459" text-anchor="end" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12.2" font-weight="600" fill="#edf1f7">Decode Geomean (DEC)</text>
+  <rect x="186" y="440" width="614" height="32" rx="4" fill="#10141c" stroke="#252e3f" stroke-width="0.7"/>
+  <rect x="186" y="442" width="75.7" height="7" rx="2" fill="#334155"/>
+  <rect x="186" y="451" width="212.4" height="8" rx="2" fill="#64748b"/>
+  <rect x="186" y="461" width="278.0" height="9" rx="4" fill="url(#emeraldGrad)"/>
+  <text x="472.0" y="469" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.8" font-weight="700" fill="#2dd49a">267.1</text>
+  <text x="814" y="461" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12" font-weight="700" fill="#cbd5e1">+31% vs base</text>
+  <text x="32" y="494" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11" fill="#6c778b">github.com/ZReich/local-ai-lab · Patches 0091 (EXP-030) + 0094 (EXP-031, 9/9 SHA256 exact) + 0095-v2 (2.25b KV, PF32k 8,660) live on both rigs</text>
+</svg>

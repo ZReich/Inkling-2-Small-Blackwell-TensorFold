@@ -1,0 +1,122 @@
+From 9fa09244268444a111df622efabde4de9f1830b8 Mon Sep 17 00:00:00 2001
+From: MiaAI-Lab <MiaAI-Lab@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 17:13:15 +0200
+Subject: [PATCH] 0030: inkling2-small TF_INKLING2_EXL3_DEC_SWAP: grouped
+ decode grid with the column block on x
+
+tf_exl3_grouped_dec_1t runs dec_body with blockIdx.y as the item and blockIdx.x as
+the 64-column block, so CTAs dispatched one after another read adjacent column
+strips of one expert rather than one strip of many experts. Each CTA's work, k
+order and z writes are unchanged, so the bits are too. Opt-in (codex's panel V5 #2)
+until measured.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ zig/kernels/cuda/exl3_experts.cu      |  7 +++++++
+ zig/src/cuda/exl3_experts.zig         | 10 +++++++---
+ zig/src/families/inkling2/experts.zig |  8 +++++---
+ zig/src/platform/environment.zig      |  1 +
+ 4 files changed, 20 insertions(+), 6 deletions(-)
+
+diff --git a/zig/kernels/cuda/exl3_experts.cu b/zig/kernels/cuda/exl3_experts.cu
+index bc98cb9..e52e7cd 100644
+--- a/zig/kernels/cuda/exl3_experts.cu
++++ b/zig/kernels/cuda/exl3_experts.cu
+@@ -426,6 +426,13 @@ extern "C" __global__ void tf_exl3_grouped_dec_1(tf_exl3::GroupedArgs a) {
+     tf_exl3::dec_body<1, GROUPED_LOAD>(a, blockIdx.x, blockIdx.y, blockIdx.z);
+ }
+ 
++// tf_exl3_grouped_dec_1 with the grid's x and y swapped (TF_INKLING2_EXL3_DEC_SWAP): x the 64-column block, y the item,
++// so CTAs dispatched one after another read adjacent column strips of one expert. Each CTA's work and z are the same.
++extern "C" __global__ void tf_exl3_grouped_dec_1t(tf_exl3::GroupedArgs a) {
++    tf_pdl::enter();
++    tf_exl3::dec_body<1, GROUPED_LOAD>(a, blockIdx.y, blockIdx.x, blockIdx.z);
++}
++
+ // Gate and up of one mcg width (4: 2 bits, 6: 3 bits, 8: 4 bits), the softcapped SwiGLU (act_mode 3), 64-member items.
+ template <int K2>
+ __device__ __forceinline__ void prompt_gu_capped(const half* __restrict__ Xg, const half* __restrict__ Xu,
+diff --git a/zig/src/cuda/exl3_experts.zig b/zig/src/cuda/exl3_experts.zig
+index d1ec032..6f67cab 100644
+--- a/zig/src/cuda/exl3_experts.zig
++++ b/zig/src/cuda/exl3_experts.zig
+@@ -49,7 +49,7 @@ pub const Layer = struct {
+ 
+ /// A grouped projection kernel on GroupedArgs and the output columns a block covers (grid y: n / cols).
+ /// `pdl`: a dependent launch (cuLaunchKernelEx, programmatic serialization); only for a kernel that waits first.
+-pub const Proj = struct { f: Function, cols: usize, pdl: bool = false };
++pub const Proj = struct { f: Function, cols: usize, pdl: bool = false, swap: bool = false }; // swap: grid x the column block, y the item
+ 
+ /// The item plan a call takes: the family's Router, the plan buffer the caller holds, and members an item.
+ pub const Items = struct {
+@@ -292,7 +292,9 @@ pub const Experts = struct {
+         g.add(i32d(l.gu_stride));
+         g.add(std_a);
+         g.add(skip_a);
+-        try launch_.launch(pg.f, .{ .grid = .{ .x = @intCast(nx), .y = @intCast(w / pg.cols), .z = @intCast(2 * g_sk * mtu) }, .block = .{ .x = 128, .y = 1, .z = 1 }, .pdl = pg.pdl }, s, &g);
++        const gx: u32 = @intCast(nx);
++        const gy: u32 = @intCast(w / pg.cols);
++        try launch_.launch(pg.f, .{ .grid = .{ .x = if (pg.swap) gy else gx, .y = if (pg.swap) gx else gy, .z = @intCast(2 * g_sk * mtu) }, .block = .{ .x = 128, .y = 1, .z = 1 }, .pdl = pg.pdl }, s, &g);
+ 
+         var ep: launch_.Args = .{};
+         ep.add(sc.z);
+@@ -332,7 +334,9 @@ pub const Experts = struct {
+         dn.add(@as(i32, 0));
+         dn.add(std_a);
+         dn.add(skip_a);
+-        try launch_.launch(pd.f, .{ .grid = .{ .x = @intCast(nx), .y = @intCast(d / pd.cols), .z = @intCast(d_sk * mtu) }, .block = .{ .x = 128, .y = 1, .z = 1 }, .pdl = pd.pdl }, s, &dn);
++        const dx: u32 = @intCast(nx);
++        const dy: u32 = @intCast(d / pd.cols);
++        try launch_.launch(pd.f, .{ .grid = .{ .x = if (pd.swap) dy else dx, .y = if (pd.swap) dx else dy, .z = @intCast(d_sk * mtu) }, .block = .{ .x = 128, .y = 1, .z = 1 }, .pdl = pd.pdl }, s, &dn);
+ 
+         var cb: launch_.Args = .{};
+         cb.add(sc.z);
+diff --git a/zig/src/families/inkling2/experts.zig b/zig/src/families/inkling2/experts.zig
+index 38bda29..2a1876b 100644
+--- a/zig/src/families/inkling2/experts.zig
++++ b/zig/src/families/inkling2/experts.zig
+@@ -32,6 +32,7 @@ const prompt128_tile = 128;
+ /// The fast mcg kernels in core's exl3_experts image (TF_INKLING2_EXL3_FAST, default 1).
+ const Fast = struct {
+     dec: cuda.Function, // tf_exl3_grouped_dec_1: 64 columns by 16 members, tf_exl3_grouped_1's sums
++    dec_swap: bool = false, // TF_INKLING2_EXL3_DEC_SWAP: `dec` is tf_exl3_grouped_dec_1t (grid x the column block)
+     gu: [3]cuda.Function, // the softcapped gate/up prompt kernels at k2 4, 6, 8 (2, 3, 4 bits)
+     dn: [3]cuda.Function, // the down prompt kernels at k2 4, 6, 8
+     combine: cuda.Function, // tf_exl3_slots_combine: the routing-weighted sum of a row's slot outputs
+@@ -40,7 +41,8 @@ const Fast = struct {
+ 
+     fn resolve(m: cuda.Module) !Fast {
+         return .{
+-            .dec = try m.function("tf_exl3_grouped_dec_1"),
++            .dec = try m.function(if (try @import("sys").environment.read(bool, "TF_INKLING2_EXL3_DEC_SWAP", false)) "tf_exl3_grouped_dec_1t" else "tf_exl3_grouped_dec_1"),
++            .dec_swap = try @import("sys").environment.read(bool, "TF_INKLING2_EXL3_DEC_SWAP", false),
+             .gu = .{ try m.function("tf_exl3_prompt_gu_capped_k4"), try m.function("tf_exl3_prompt_gu_capped_k6"), try m.function("tf_exl3_prompt_gu_capped_k8") },
+             .dn = .{ try m.function("tf_exl3_prompt_down_k4"), try m.function("tf_exl3_prompt_down_k6"), try m.function("tf_exl3_prompt_down") },
+             .combine = try m.function("tf_exl3_slots_combine"),
+@@ -258,9 +260,9 @@ pub fn run(e: *const Kernels, s: cuda.Stream, l: ex.Layer, caps: Caps, bits: Bit
+     // below the prompt kernels' rows only: at 1,024 rows and up full 16-member items read twice the activations a
+     // weight tile on 64 columns, and core's 128-column kernel is ahead
+     if (e.fast) |f| if (l.codebook == .mcg and rows < prompt_from) {
+-        it.gu = .{ .f = f.dec, .cols = 64, .pdl = e.pdl };
++        it.gu = .{ .f = f.dec, .cols = 64, .pdl = e.pdl, .swap = f.dec_swap };
+         // one row: core's 128-column kernel measured ahead on 3- and 4-bit downs after a 2-bit gate/up
+-        if (rows > 1) it.dn = .{ .f = f.dec, .cols = 64, .pdl = e.pdl };
++        if (rows > 1) it.dn = .{ .f = f.dec, .cols = 64, .pdl = e.pdl, .swap = f.dec_swap };
+     };
+     try e.main.runWith(s, c, x, x_stride, x_dtype, pick, wts, rows, out, try carve(l, sc, rows, true), 0, it);
+ }
+diff --git a/zig/src/platform/environment.zig b/zig/src/platform/environment.zig
+index c805fb5..1b248a7 100644
+--- a/zig/src/platform/environment.zig
++++ b/zig/src/platform/environment.zig
+@@ -209,6 +209,7 @@ pub const rules = [_]Rule{
+     .{ .name = "TF_INKLING2_DSPARK_GRANT", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1, with TF_INKLING2_DSPARK_CHANCES=1: the depth rule prices verify rows by the drafts' chances; unset or blank is 1)" },
+     .{ .name = "TF_INKLING2_TAIL_MERGE", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: a prompt pass that would leave a last pass under the tiled expert kernels' rows takes one grid step instead; the tail rows' bits change; unset or blank is 0)" },
+     .{ .name = "TF_INKLING2_DSPARK_CALIB", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: verify grants price a draft by its p's measured landing rate, Phase 13C's table, not p; unset or blank is 0)" },
++    .{ .name = "TF_INKLING2_EXL3_DEC_SWAP", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: tf_exl3_grouped_dec_1's grid takes the column block on x and the item on y, the same work and sums a CTA; unset or blank is 0)" },
+     .{ .name = "TF_INKLING2_MOE_PIPE", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: at two ranks a prompt call's experts exchange runs in row chunks beside their slot combines, the same bits; unset or blank is 0)" },
+     .{ .name = "TF_INKLING2_ROW_REDUCE", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: a prompt call's ordered TP reduce gives each rank whole rows, no column split or join, the same bits; unset or blank is 1)" },
+     .{ .name = "TF_INKLING2_ROUTER_TILES2", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: prompt rows' router and conv-tap row dots take tf_ink2_rowdot_tiles2, the same bits; unset or blank is 1)" },
+-- 
+2.43.0
+

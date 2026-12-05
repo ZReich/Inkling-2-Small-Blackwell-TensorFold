@@ -1,0 +1,45 @@
+name: Inkling-2-Small Blackwell CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Endpoint verifier self-test
+        run: python scripts/verify_endpoint.py --self-test
+      - name: Patch hygiene, privacy & Python syntax audit
+        run: |
+          python - << 'PY'
+          import pathlib, re, sys
+          root = pathlib.Path(".")
+          patches = sorted((root / "patches").glob("*.patch"))
+          assert len(patches) == 99, f"Expected 99 unified patches (0001..0099), found {len(patches)}"
+          priv = re.compile(r"/home/zreich|C:\\\\Users\\\\Zach|C:/Users/Zach|:8890\b|:8888\b|\b100\.\d{1,3}\.\d{1,3}\.\d{1,3}\b|\b192\.168\.\d{1,3}\.\d{1,3}\b", re.I)
+          errs = []
+          for p in patches:
+              raw = p.read_bytes()
+              if b"\r\n" in raw:
+                  errs.append(f"CRLF in {p}")
+          for p in root.rglob("*"):
+              if ".git" in p.parts or not p.is_file(): continue
+              if p.suffix.lower() not in {".md", ".py", ".sh", ".json", ".patch", ".svg", ".yml", ".yaml", ""}: continue
+              if p.name == "ci.yml": continue
+              txt = p.read_text(encoding="utf-8", errors="replace")
+              m = priv.search(txt)
+              if m:
+                  errs.append(f"Privacy leak in {p}: {m.group(0)!r}")
+          if errs:
+              print("\n".join(errs), file=sys.stderr)
+              sys.exit(1)
+          print(f"OK: {len(patches)} pure-LF patches verified, 0 privacy leaks.")
+          PY
+      - name: Compile-check Python scripts
+        run: python -m compileall -q scripts rtx-pro-6000

@@ -1,0 +1,353 @@
+From e2d21fe77ee1a7a4567041163aa9427862cf9b15 Mon Sep 17 00:00:00 2001
+From: MiaAI-Lab <MiaAI-Lab@users.noreply.github.com>
+Date: Sat, 28 Nov 2026 13:46:43 +0200
+Subject: [PATCH] 0008: support EXL3 mcg-codebook routed experts with BF16
+ dense weights at TP4
+
+0xSero/Inkling-2-Small-EXL3-4bpw quantizes only the routed experts (EXL3, mcg codebook, 4.0 bpw, out_scales
+always); attention, embed, unembed, norms, convs and routers stay the source's BF16. Load that hybrid:
+
+- exl3.admit returns the codebook: mul1 packs still need exllamav3 1.x; mcg is admitted without a version.
+- exl3.group reads the .mul1 or .mcg marker and checks its magic (0x83DCD12D / 0xCBAC1FED); a layer's experts
+  must share one codebook, which the grouped layer launches (tf_exl3_grouped_1 for mcg). Dense EXL3 stays mul1.
+- Weights.bf16_dense (ModelOpt, or EXL3 attention stored as .weight BF16) picks the BF16 attention, head, FP8
+  attention copies and cuBLASLt prompt projections; is_modelopt now means ModelOpt experts only.
+- Weights.units(): EXL3 experts cut in 128-column blocks (TP4: 640/640/512/512), a BF16 head in 16-row blocks.
+- experts.run takes mcg layers; the 64-column wide kernel stays mul1-only, so mcg keeps 16-member items.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ zig/src/families/inkling2/engine.zig       |  7 +--
+ zig/src/families/inkling2/exl3.zig         | 53 ++++++++++++++++------
+ zig/src/families/inkling2/experts.zig      | 14 ++++--
+ zig/src/families/inkling2/native.zig       |  2 +-
+ zig/src/families/inkling2/pack_weights.zig | 41 +++++++++++------
+ 5 files changed, 80 insertions(+), 37 deletions(-)
+
+diff --git a/zig/src/families/inkling2/engine.zig b/zig/src/families/inkling2/engine.zig
+index ce0f31d..3ad326b 100644
+--- a/zig/src/families/inkling2/engine.zig
++++ b/zig/src/families/inkling2/engine.zig
+@@ -138,6 +138,8 @@ pub const Engine = struct {
+                     std.log.info("inkling2: TF_INKLING2_PREFILL_TC=1, prompt experts on the block-scaled FP4 mma (lossy)", .{});
+                 } else |err| std.log.warn("inkling2: TF_INKLING2_PREFILL_TC=1 but the sm_12xa experts did not load ({s}); exact prompt experts", .{@errorName(err)});
+             }
++        }
++        if (e.w.bf16_dense) { // ModelOpt, or EXL3 routed experts beside the source's BF16 dense weights
+             if (try @import("sys").environment.read(bool, "TF_INKLING2_ATTN_FP8", false)) {
+                 try e.w.quantizeAttention(&e.m.ops, stream);
+                 std.log.info("inkling2: TF_INKLING2_ATTN_FP8=1, decode rows read e4m3 q, gate and o (lossy)", .{});
+@@ -167,9 +169,8 @@ pub const Engine = struct {
+         errdefer e.smp.deinit();
+         e.spans = try gpa.alloc(shard.Span, world);
+         errdefer gpa.free(e.spans);
+-        const iu: usize = if (e.w.is_modelopt) 32 else 128;
+-        const vu: usize = if (e.w.is_modelopt) 16 else 128;
+-        for (e.spans, 0..) |*sp, q| sp.* = (try shard.Share.ofUnits(&e.c, e.w.padded_vocab, iu, vu, q, world)).vocab;
++        const u = e.w.units();
++        for (e.spans, 0..) |*sp, q| sp.* = (try shard.Share.ofUnits(&e.c, e.w.padded_vocab, u[0], u[1], q, world)).vocab;
+         e.graphs = .init(gpa, e.gengine.engine(), .{});
+         errdefer e.graphs.deinit();
+         e.graphs.name = "inkling2 decode";
+diff --git a/zig/src/families/inkling2/exl3.zig b/zig/src/families/inkling2/exl3.zig
+index 5b4c805..75bf3d9 100644
+--- a/zig/src/families/inkling2/exl3.zig
++++ b/zig/src/families/inkling2/exl3.zig
+@@ -1,4 +1,5 @@
+-//! Inkling 2's EXL3 tensors (exllamav3 1.x, mul1, an inkling2 architecture added to it): rank cuts, grouped experts.
++//! Inkling 2's EXL3 tensors: a whole exllamav3 1.x pack on mul1 (an inkling2 architecture added to it), or a
++//! checkpoint whose routed experts alone are EXL3 on mcg beside BF16 dense weights. Rank cuts, grouped experts.
+ const std = @import("std");
+ const cuda = @import("cuda");
+ const core = @import("core");
+@@ -7,8 +8,11 @@ const experts_run = @import("experts.zig");
+ 
+ const Tensor = core.checkpoint.Tensor;
+ 
+-/// The mul1 codebook marker's value.
++/// The codebook markers' values: each stored projection names its codebook by one of these i32 scalars.
+ const mul1_magic: u32 = 0x83DCD12D;
++const mcg_magic: u32 = 0xCBAC1FED;
++
++pub const Codebook = cuda.exl3.Codebook;
+ 
+ /// What a rank takes of a projection: all of it, its output columns, or its input rows (each a multiple of 128).
+ pub const Cut = union(enum) { whole, cols: shard.Span, rows: shard.Span };
+@@ -21,8 +25,10 @@ pub const Sink = struct {
+     stream: cuda.Stream,
+ };
+ 
+-/// config.json's quantization_config: EXL3 from exllamav3 1.x on mul1 (each tensor's width is checked as it loads).
+-pub fn admit(gpa: std.mem.Allocator, config_json: []const u8) !void {
++/// config.json's quantization_config, before a tensor is read: EXL3 from exllamav3 1.x on mul1 (a whole pack), or on
++/// mcg (routed experts only, every other tensor the source's; pack_weights checks that the dense tensors are BF16).
++/// Each tensor's width and codebook marker are checked as it loads.
++pub fn admit(gpa: std.mem.Allocator, config_json: []const u8) !Codebook {
+     const doc = try std.json.parseFromSlice(std.json.Value, gpa, config_json, .{});
+     defer doc.deinit();
+     if (doc.value != .object) return error.NotExl3;
+@@ -31,17 +37,22 @@ pub fn admit(gpa: std.mem.Allocator, config_json: []const u8) !void {
+     const method = q.object.get("quant_method") orelse return error.NotExl3;
+     if (method != .string or !std.mem.eql(u8, method.string, "exl3")) return error.NotExl3;
+     const book = q.object.get("codebook") orelse return error.UnsupportedExl3;
+-    if (book != .string or !std.mem.eql(u8, book.string, "mul1")) return error.UnsupportedExl3;
++    if (book != .string) return error.UnsupportedExl3;
++    if (std.mem.eql(u8, book.string, "mcg")) return .mcg;
++    if (!std.mem.eql(u8, book.string, "mul1")) return error.UnsupportedExl3;
+     const version = q.object.get("version") orelse return error.UnsupportedExl3;
+     if (version != .string or !std.mem.startsWith(u8, version.string, "1.")) return error.UnsupportedExl3;
++    return .mul1;
+ }
+ 
+-/// One stored projection's tensors, checked: trellis [k/16][n/16][16 * bits] i16, the mul1 marker, fp16 suh and svh.
++/// One stored projection's tensors, checked: trellis [k/16][n/16][16 * bits] i16, the mul1 or mcg marker, fp16 suh
++/// and svh.
+ pub const Group = struct {
+     trellis: Tensor,
+     suh: Tensor,
+     svh: Tensor,
+     halves: u32,
++    codebook: Codebook = .mul1,
+ 
+     fn tile(g: Group) usize {
+         return g.halves * 16;
+@@ -57,12 +68,14 @@ pub fn group(ck: *core.Checkpoint, base: []const u8, n: usize, k: usize) !Group
+     }
+     const halves = t.dim(2) / 8;
+     if (halves < 2 or halves > 16) return error.UnsupportedExl3;
+-    const marker = try ck.get(try std.fmt.bufPrint(&buf, "{s}.mul1", .{base}));
+-    if (marker.dtype != .i32 or marker.bytes.len != 4 or std.mem.readInt(u32, marker.bytes[0..4], .little) != mul1_magic) return error.UnsupportedExl3;
++    const book: Codebook = if (ck.has(try std.fmt.bufPrint(&buf, "{s}.mul1", .{base}))) .mul1 else .mcg;
++    const marker = try ck.get(try std.fmt.bufPrint(&buf, "{s}.{s}", .{ base, @tagName(book) }));
++    const magic: u32 = if (book == .mul1) mul1_magic else mcg_magic;
++    if (marker.dtype != .i32 or marker.bytes.len != 4 or std.mem.readInt(u32, marker.bytes[0..4], .little) != magic) return error.UnsupportedExl3;
+     const suh = try ck.get(try std.fmt.bufPrint(&buf, "{s}.suh", .{base}));
+     const svh = try ck.get(try std.fmt.bufPrint(&buf, "{s}.svh", .{base}));
+     if (!suh.is(.f16, &.{k}) or !svh.is(.f16, &.{n})) return error.UnexpectedInkling2Tensor;
+-    return .{ .trellis = t, .suh = suh, .svh = svh, .halves = @intCast(halves) };
++    return .{ .trellis = t, .suh = suh, .svh = svh, .halves = @intCast(halves), .codebook = book };
+ }
+ 
+ /// The cut's shape (k, n) and, appended to `out`, its trellis words, suh and svh in the stored layout.
+@@ -97,7 +110,8 @@ pub fn cut(gpa: std.mem.Allocator, g: Group, n: usize, k: usize, c: Cut, out: *s
+ /// The stored [n][k] projection under `base`, cut to the rank, on the device for cuda.exl3.Dense.
+ pub fn linear(gpa: std.mem.Allocator, ck: *core.Checkpoint, sink: Sink, base: []const u8, n: usize, k: usize, c: Cut) !cuda.exl3.Weight {
+     const g = try group(ck, base, n, k);
+-    if (cuda.exl3.variantIndex(g.halves, .mul1, 4) == null) return error.UnsupportedExl3;
++    // the dense EXL3 projections are validated on mul1 only (an mcg checkpoint keeps its dense weights BF16)
++    if (g.codebook != .mul1 or cuda.exl3.variantIndex(g.halves, .mul1, 4) == null) return error.UnsupportedExl3;
+     var tr: std.ArrayList(u8) = .empty;
+     defer tr.deinit(gpa);
+     var su: std.ArrayList(u8) = .empty;
+@@ -124,7 +138,8 @@ pub fn linear(gpa: std.mem.Allocator, ck: *core.Checkpoint, sink: Sink, base: []
+ /// A layer's routed experts on the device and the least and most half-bit widths among their tensors.
+ pub const Experts = struct { layer: cuda.exl3_experts.Layer, bits: experts_run.Bits };
+ 
+-/// Layer `i`'s routed experts as one grouped EXL3 layer: gate and up by the rank's columns, down by its rows.
++/// Layer `i`'s routed experts as one grouped EXL3 layer: gate and up by the rank's columns, down by its rows. Every
++/// expert tensor of the layer must be on the same codebook (mul1 or mcg), the one the grouped kernel launches.
+ pub fn experts(gpa: std.mem.Allocator, ck: *core.Checkpoint, sink: Sink, prefix: []const u8, i: u32, count: usize, d: usize, inter: usize, span: shard.Span) !Experts {
+     const mods = [3][]const u8{ "gate_proj", "up_proj", "down_proj" };
+     var ptrs: [3]u64 = undefined;
+@@ -133,6 +148,7 @@ pub fn experts(gpa: std.mem.Allocator, ck: *core.Checkpoint, sink: Sink, prefix:
+     var svh: [3]u64 = undefined;
+     var base_buf: [160]u8 = undefined;
+     var bits: experts_run.Bits = .{ .lo = 16, .hi = 0 };
++    var book: ?Codebook = null;
+     for (mods, 0..) |mod, m| {
+         const down = m == 2;
+         const n = if (down) d else inter;
+@@ -150,6 +166,11 @@ pub fn experts(gpa: std.mem.Allocator, ck: *core.Checkpoint, sink: Sink, prefix:
+         for (0..count) |e| {
+             const base = try std.fmt.bufPrint(&base_buf, "{s}layers.{d}.mlp.experts.{d}.{s}", .{ prefix, i, e, mod });
+             const g = try group(ck, base, n, k);
++            if (book) |b| if (b != g.codebook) {
++                std.log.err("inkling2: {s} is on {s}, layer {d}'s other experts on {s}", .{ base, @tagName(g.codebook), i, @tagName(b) });
++                return error.UnsupportedExl3;
++            };
++            book = g.codebook;
+             at[e] = tr.items.len;
+             widths[e] = @intCast(g.halves);
+             bits = .{ .lo = @min(bits.lo, g.halves), .hi = @max(bits.hi, g.halves) };
+@@ -181,14 +202,16 @@ pub fn experts(gpa: std.mem.Allocator, ck: *core.Checkpoint, sink: Sink, prefix:
+         .experts = count,
+         .dims = d,
+         .width = span.len(),
+-        .codebook = .mul1,
++        .codebook = book orelse return error.UnexpectedInkling2Tensor,
+     } };
+ }
+ 
+-test "exl3: admit takes exllamav3 1.x on mul1 and refuses other codebooks, versions and formats" {
++test "exl3: admit takes exllamav3 1.x on mul1, mcg experts, and refuses other codebooks, versions and formats" {
+     const a = std.testing.allocator;
+-    try admit(a, "{\"quantization_config\":{\"quant_method\":\"exl3\",\"version\":\"1.6.6\",\"codebook\":\"mul1\"}}");
+-    try std.testing.expectError(error.UnsupportedExl3, admit(a, "{\"quantization_config\":{\"quant_method\":\"exl3\",\"version\":\"1.6.6\",\"codebook\":\"mcg\"}}"));
++    try std.testing.expectEqual(Codebook.mul1, try admit(a, "{\"quantization_config\":{\"quant_method\":\"exl3\",\"version\":\"1.6.6\",\"codebook\":\"mul1\"}}"));
++    // 0xSero/Inkling-2-Small-EXL3-4bpw: routed experts on mcg, no version, the dense tensors the source's BF16
++    try std.testing.expectEqual(Codebook.mcg, try admit(a, "{\"quantization_config\":{\"quant_method\":\"exl3\",\"bits\":4.0,\"head_bits\":16,\"codebook\":\"mcg\",\"out_scales\":\"always\"}}"));
++    try std.testing.expectError(error.UnsupportedExl3, admit(a, "{\"quantization_config\":{\"quant_method\":\"exl3\",\"version\":\"1.6.6\",\"codebook\":\"3inst\"}}"));
+     try std.testing.expectError(error.UnsupportedExl3, admit(a, "{\"quantization_config\":{\"quant_method\":\"exl3\",\"version\":\"0.9\",\"codebook\":\"mul1\"}}"));
+     try std.testing.expectError(error.NotExl3, admit(a, "{\"text_config\":{}}"));
+ }
+diff --git a/zig/src/families/inkling2/experts.zig b/zig/src/families/inkling2/experts.zig
+index b610def..0c95058 100644
+--- a/zig/src/families/inkling2/experts.zig
++++ b/zig/src/families/inkling2/experts.zig
+@@ -11,7 +11,8 @@ pub const Caps = struct { gate: f32, up: f32 };
+ /// The least and most half-bit widths (k2) among a layer's expert tensors, as the loader read them.
+ pub const Bits = struct { lo: u32, hi: u32 };
+ 
+-/// Calls of at least this many rows take 32-member items on core's wide kernel (64 columns a block).
++/// Calls of at least this many rows take 32-member items on core's wide kernel (64 columns a block, mul1 only; mcg
++/// layers keep 16-member items on the 128-column grouped kernel at every row count).
+ pub const wide_from = 512;
+ 
+ /// Core's experts module and the plan kernels of the shared experts image.
+@@ -66,12 +67,12 @@ fn planAt(l: ex.Layer, sc: ex.Scratch) grouped.Plan {
+ /// exl3_experts.Experts.runWith on core's item plan, with the softcaps as act_mode 3.
+ pub fn run(e: *const Kernels, s: cuda.Stream, l: ex.Layer, caps: Caps, bits: Bits, x: u64, x_stride: usize, x_dtype: ex.DType, pick: u64, wts: u64, rows: usize, out: u64, sc: ex.Scratch) !void {
+     if (rows < 1 or rows > sc.rows or sc.slots < 1 or sc.slots > 32) return error.BadExperts;
+-    if (l.experts < 1 or l.experts > 512 or l.codebook != .mul1 or l.gu_stride != 0) return error.BadExperts;
++    if (l.experts < 1 or l.experts > 512 or (l.codebook != .mul1 and l.codebook != .mcg) or l.gu_stride != 0) return error.BadExperts;
+     if (bits.lo < 2 or bits.hi > 16 or bits.lo > bits.hi) return error.BadExpertBits; // core decodes 1 to 8 bits
+     var c = l;
+     c.act_mode = 3;
+     c.caps = .{ caps.gate, caps.up };
+-    const it: ex.Items = .{ .router = &e.router, .plan = planAt(l, sc), .tile = if (rows >= wide_from) 32 else 16 };
++    const it: ex.Items = .{ .router = &e.router, .plan = planAt(l, sc), .tile = if (rows >= wide_from and l.codebook == .mul1) 32 else 16 };
+     try e.main.runWith(s, c, x, x_stride, x_dtype, pick, wts, rows, out, sc, 0, it);
+ }
+ 
+@@ -80,6 +81,11 @@ test "experts: Inkling's expert shapes have built tiles (gate/up 4608 -> 2304 wh
+     try std.testing.expectEqual(@as(u32, 4), try ex.plan(4608, 1152, true));
+     _ = try ex.plan(2304, 4608, false);
+     _ = try ex.plan(1152, 4608, false);
++    // TP=4 in 128-column blocks: 18 blocks as 5, 5, 4, 4 (640, 640, 512, 512 columns)
++    for ([_]usize{ 640, 512 }) |w| {
++        try std.testing.expectEqual(@as(u32, 4), try ex.plan(4608, w, true));
++        _ = try ex.plan(w, 4608, false);
++    }
+     // the wide kernel's 64 columns and the rows kernel's 128 divide a rank's 1152 and the 4608 width
+     try std.testing.expect(1152 % 128 == 0 and 4608 % 128 == 0);
+ }
+@@ -122,6 +128,6 @@ test "experts: run refuses a call or layer its kernels do not take, before any l
+     const caps: Caps = .{ .gate = 0, .up = 0 };
+     const four: Bits = .{ .lo = 8, .hi = 8 };
+     try std.testing.expectError(error.BadExperts, run(undefined, undefined, l, caps, four, 0, 0, .f16, 0, 0, 5, 0, sc));
+-    l.codebook = .mcg;
++    l.codebook = .inst3;
+     try std.testing.expectError(error.BadExperts, run(undefined, undefined, l, caps, four, 0, 0, .f16, 0, 0, 4, 0, sc));
+ }
+diff --git a/zig/src/families/inkling2/native.zig b/zig/src/families/inkling2/native.zig
+index c0d9b6f..8072593 100644
+--- a/zig/src/families/inkling2/native.zig
++++ b/zig/src/families/inkling2/native.zig
+@@ -305,7 +305,7 @@ pub fn explain(_: ?*anyopaque, err: anyerror) ?[]const u8 {
+         error.NoCommId => "Inkling 2's ranks meet over NCCL: set NCCL_COMM_ID to rank 0's address:port on both hosts",
+         error.UnexpectedInkling2Tensor => "a tensor is not stored as the Inkling 2 EXL3 pack stores it (the log names it)",
+         error.NotExl3 => "Inkling 2 on CUDA reads EXL3 packs: config.json needs a quantization_config with quant_method exl3",
+-        error.UnsupportedExl3 => "this EXL3 pack is not from exllamav3 1.x on the mul1 codebook, the only form validated here",
++        error.UnsupportedExl3 => "this EXL3 checkpoint is neither an exllamav3 1.x pack on mul1 nor mcg routed experts beside BF16 dense weights, the forms validated here",
+         error.CheckpointBytesDiffer => "the two ranks' packs or settings differ: copy the same pack to both hosts and start both alike",
+         error.NoVision => "images need --vision on both ranks (rank 0 runs the tower from the pack's vision.safetensors)",
+         error.ImagePlaceholders => "the prompt's image placeholders do not match its pictures",
+diff --git a/zig/src/families/inkling2/pack_weights.zig b/zig/src/families/inkling2/pack_weights.zig
+index 4799deb..230a01f 100644
+--- a/zig/src/families/inkling2/pack_weights.zig
++++ b/zig/src/families/inkling2/pack_weights.zig
+@@ -1,4 +1,5 @@
+-//! One TP rank's Inkling 2 weights from an EXL3 pack or a ModelOpt NVFP4/MXFP8 checkpoint.
++//! One TP rank's Inkling 2 weights from an EXL3 pack, a ModelOpt NVFP4/MXFP8 checkpoint, or BF16 dense weights with
++//! EXL3 mcg routed experts (0xSero/Inkling-2-Small-EXL3-4bpw).
+ const std = @import("std");
+ const cuda = @import("cuda");
+ const core = @import("core");
+@@ -76,7 +77,8 @@ pub const Weights = struct {
+     d: *const cuda.Driver,
+     config: cfg.Config,
+     share: shard.Share,
+-    is_modelopt: bool = false,
++    is_modelopt: bool = false, // ModelOpt NVFP4/MXFP8 routed experts (else EXL3)
++    bf16_dense: bool = false, // attention projections and head BF16: ModelOpt, or EXL3 experts alone
+     padded_vocab: usize = 0,
+     embed: u64 = 0, // bf16 [vocab][hidden], whole on every rank
+     embed_norm: u64 = 0,
+@@ -87,6 +89,12 @@ pub const Weights = struct {
+     buffers: std.ArrayList(cuda.DeviceBuffer) = .empty,
+     bytes: u64 = 0,
+ 
++    /// The block units a rank's expert columns and head rows are cut in: EXL3 experts take 128-column blocks (core's
++    /// grouped tiles), ModelOpt 32; a BF16 head 16 rows (201,024 is no multiple of 128), an EXL3 head 128.
++    pub fn units(w: *const Weights) [2]usize {
++        return .{ if (w.is_modelopt) 32 else 128, if (w.bf16_dense) 16 else 128 };
++    }
++
+     pub fn deinit(w: *Weights) void {
+         for (w.buffers.items) |*b| b.free();
+         w.buffers.deinit(w.gpa);
+@@ -183,7 +191,7 @@ const Loader = struct {
+     }
+ 
+     fn lin(L: *Loader, i: u32, name: []const u8, n: usize, k: usize, c: exl3.Cut) !Linear {
+-        if (!L.w.is_modelopt) {
++        if (!L.w.bf16_dense) {
+             var b: [128]u8 = undefined;
+             return .{ .exl3 = try exl3.linear(L.gpa, L.ck, L.sink, try std.fmt.bufPrint(&b, prefix ++ "layers.{d}.attn.{s}", .{ i, name }), n, k, c) };
+         }
+@@ -348,28 +356,33 @@ const Loader = struct {
+ 
+ /// The rank's weights of `layers`, the embedding whole, its vocabulary's head rows.
+ pub fn load(gpa: std.mem.Allocator, io: std.Io, d: *const cuda.Driver, dense: *cuda.exl3.Dense, stream: cuda.Stream, dir: []const u8, c: cfg.Config, rank: usize, world: usize) !Weights {
+-    const is_modelopt = blk: {
++    const book: ?exl3.Codebook = blk: {
+         const path = try std.fs.path.join(gpa, &.{ dir, "config.json" });
+         defer gpa.free(path);
+         const bytes = try std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(1 << 22));
+         defer gpa.free(bytes);
+-        if (isModeloptConfig(gpa, bytes)) break :blk true;
+-        try exl3.admit(gpa, bytes); // exllamav3 1.x on mul1, before a tensor is read
+-        break :blk false;
++        if (isModeloptConfig(gpa, bytes)) break :blk null;
++        break :blk try exl3.admit(gpa, bytes); // exllamav3 1.x on mul1, or mcg experts, before a tensor is read
+     };
++    const is_modelopt = book == null;
+     var ck = try core.Checkpoint.openModel(gpa, io, dir);
+     defer core.checkpoint.cache.close(&ck);
+-    const padded: usize = if (is_modelopt) c.vocab else blk: {
++    // An EXL3 checkpoint whose attention is stored as BF16 .weight tensors quantized its routed experts alone
++    const bf16_dense = is_modelopt or ck.has(prefix ++ "layers.0.attn.wq_du.weight");
++    if (book == .mcg and !bf16_dense) {
++        std.log.err("inkling2: an mcg EXL3 checkpoint needs BF16 dense weights (no {s}layers.0.attn.wq_du.weight)", .{prefix});
++        return error.UnsupportedExl3;
++    }
++    if (!is_modelopt) std.log.info("inkling2: EXL3 {s} routed experts, {s} dense weights", .{ @tagName(book.?), if (bf16_dense) "BF16" else "EXL3" });
++    const padded: usize = if (bf16_dense) c.vocab else blk: {
+         const head_svh = try ck.get(prefix ++ "unembed.svh");
+         const p = head_svh.dim(0);
+         if (p < c.vocab or p % 128 != 0) return error.UnexpectedInkling2Tensor;
+         break :blk p;
+     };
+-    const share = if (is_modelopt)
+-        try shard.Share.ofUnits(&c, padded, 32, 16, rank, world)
+-    else
+-        try shard.Share.of(&c, padded, rank, world);
+-    var w: Weights = .{ .gpa = gpa, .d = d, .config = c, .share = share, .is_modelopt = is_modelopt, .padded_vocab = padded };
++    var w: Weights = .{ .gpa = gpa, .d = d, .config = c, .share = undefined, .is_modelopt = is_modelopt, .bf16_dense = bf16_dense, .padded_vocab = padded };
++    const u = w.units();
++    w.share = try shard.Share.ofUnits(&c, padded, u[0], u[1], rank, world);
+     errdefer w.deinit();
+     var L: Loader = .{ .gpa = gpa, .w = &w, .ck = &ck, .sink = .{ .ctx = &w, .put = Weights.put, .dense = dense, .stream = stream } };
+     w.layers = try gpa.alloc(Layer, c.layers);
+@@ -382,7 +395,7 @@ pub fn load(gpa: std.mem.Allocator, io: std.Io, d: *const cuda.Driver, dense: *c
+     w.norm = try L.vector("norm.weight", .{}, .bf16, c.hidden);
+     w.out_query = try L.vector("attn_res.output_query", .{}, .f32, c.hidden);
+     const v = w.share.vocab;
+-    if (is_modelopt) {
++    if (bf16_dense) {
+         const head_t = try L.expect("unembed.weight", .{}, .bf16, &.{ padded, c.hidden });
+         w.head = .{ .bf16 = .{ .ptr = try L.rows(head_t, v.lo, v.hi), .n = @intCast(v.len()), .k = c.hidden } };
+     } else {
+-- 
+2.43.0
+

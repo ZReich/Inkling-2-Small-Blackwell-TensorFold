@@ -1,0 +1,371 @@
+From ced2a30294a49259cc81490f79d72d6bb645c00a Mon Sep 17 00:00:00 2001
+From: MiaAI-Lab <MiaAI-Lab@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 15:48:10 +0200
+Subject: [PATCH] 0013: inkling2-small reclaim dead prompt VRAM (one-row prompt
+ logits, expert scratch carved a call)
+
+Two buffers of the 2,048-row prompt scratch (bp) were sized for cases no call reaches. Bit-exact: no kernel and
+no launch shape changes, only where three buffers sit.
+
+- Prompt logits: a prompt chunk draws from its last row alone (last_logits), yet bp.logits held 2,048 rows of the
+  rank's vocabulary. Shape.logit_rows = 1 for bp; the head writes the kept rows from row 0 and prefillChunk draws
+  row 0. The decode buffers (bd) keep a row a shared row. A call whose kept rows outgrow the buffer refuses
+  (Inkling2Logits) before any launch. TP=2: 2,047 x 100,512 x 4 = 822,992,256 bytes a rank.
+- EXL3 expert scratch (experts.Scratch): one plan region, then a body carved again for each call at the call's
+  own pairs. Lifetimes, in stream order on one stream, every call: rot_in writes xg | xu, gate/up reads them and
+  writes xd (tiled) or z (grouped), then down writes y (tiled, reading xd) or down_combine writes y (grouped,
+  reading z). So the slot rows y (P x D x 4 bytes, exactly xg + xu) take xg | xu's bytes on both paths; no kernel
+  reads xg or xu after y is first written. z, the grouped kernels' K-split partials, is carved past xd only for
+  a grouped call, and is sized for the most rows a grouped call takes: 767 when TF_INKLING2_EXL3_FAST is on and
+  every layer is promptable (uniform 2/3/4-bit mcg, the tiled kernels from 768 rows), else every row. run()
+  refuses a grouped call past that (BadExperts). Core's ids/count/members are not carved: the item plan stands
+  in for them, so core never reads them. Decode graphs capture the same addresses for the same row count.
+- TP=2 rank (D 4608, I 1152, 384 experts, top-8): bp's expert scratch 1,249,029,120 -> 353,606,912 bytes
+  (-895,422,208); bd's 128-row scratch -19,072,768 (y and the unused ids/members). With the logits:
+  1,737,487,232 bytes (1.618 GiB) a rank, both ranks alike. Checked by the new experts host tests (every row
+  count 1..2048 carves inside the scratch, y over xg|xu apart from xd and z).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ zig/src/families/inkling2/engine.zig  |   5 +-
+ zig/src/families/inkling2/experts.zig | 153 ++++++++++++++++++++++----
+ zig/src/families/inkling2/forward.zig |  28 +++--
+ 3 files changed, 155 insertions(+), 31 deletions(-)
+
+diff --git a/zig/src/families/inkling2/engine.zig b/zig/src/families/inkling2/engine.zig
+index d474411..c648925 100644
+--- a/zig/src/families/inkling2/engine.zig
++++ b/zig/src/families/inkling2/engine.zig
+@@ -117,7 +117,8 @@ pub const Engine = struct {
+         errdefer e.w.deinit();
+         const heads = e.w.share.heads.len();
+         const kv = e.w.share.kv.len();
+-        e.shape_p = .{ .rows = prompt_rows, .context = o.capacity, .heads = heads, .kv = kv, .kv8 = o.kv8, .kv4 = o.kv4 };
++        // a prompt chunk keeps its last row's logits alone (last_logits), at row 0
++        e.shape_p = .{ .rows = prompt_rows, .context = o.capacity, .heads = heads, .kv = kv, .logit_rows = 1, .kv8 = o.kv8, .kv4 = o.kv4 };
+         e.shape_d = .{ .rows = shared_rows, .context = o.capacity, .heads = heads, .kv = kv, .ring_rows = prompt_rows, .kv8 = o.kv8, .kv4 = o.kv4 };
+         errdefer {
+             for (e.parts.items) |*b| b.free();
+@@ -413,7 +414,7 @@ pub const Engine = struct {
+         }
+         if (end < ids.len) return null;
+         var t: [1]u32 = undefined;
+-        try e.draw(&e.bp, n - 1, 1, ids.len, e.seqs[e.slot].sampling, &t);
++        try e.draw(&e.bp, 0, 1, ids.len, e.seqs[e.slot].sampling, &t); // the last row's logits sit at row 0
+         return t[0];
+     }
+ 
+diff --git a/zig/src/families/inkling2/experts.zig b/zig/src/families/inkling2/experts.zig
+index 1bc3c0a..b1bb7b2 100644
+--- a/zig/src/families/inkling2/experts.zig
++++ b/zig/src/families/inkling2/experts.zig
+@@ -67,7 +67,7 @@ pub const Kernels = struct {
+         errdefer main.unload();
+         var mod = try cuda.Module.load(d, cuda.kernels.experts);
+         errdefer mod.unload();
+-        const fast = if (try @import("sys").environment.read(bool, "TF_INKLING2_EXL3_FAST", true)) try Fast.resolve(main.mod) else null;
++        const fast = if (try fastFromEnv()) try Fast.resolve(main.mod) else null;
+         return .{ .main = main, .mod = mod, .router = try grouped.Router.resolve(mod), .fast = fast };
+     }
+ 
+@@ -81,23 +81,76 @@ fn align256(n: usize) usize {
+     return (n + 255) / 256 * 256;
+ }
+ 
+-/// The plan's buffers past core's scratch: members, items, counts, then the wide plan's rank and hist.
++/// The plan's buffers: members, items, counts, then the wide plan's rank and hist.
+ fn planSizes(l: ex.Layer, rows: usize, slots: usize) [5]usize {
+     const p = rows * slots;
+     const hist = if (p > grouped.small) (p + grouped.small - 1) / grouped.small * (l.experts + 1) else 1;
+     return .{ p * 4, grouped.maxItems(p, l.experts + 1, 16) * 12, 8, p * 4, hist * 4 };
+ }
+ 
+-/// Core's scratch, then the item plan.
+-pub fn scratchBytes(l: ex.Layer, rows: usize, slots: usize) !usize {
+-    var n = try ex.scratchBytes(l, rows, slots);
++fn planBytes(l: ex.Layer, rows: usize, slots: usize) usize {
++    var n: usize = 0;
+     for (planSizes(l, rows, slots)) |b| n += align256(b);
+     return n;
+ }
+ 
+-/// Where the plan sits in scratch laid out by ex.scratch over scratchBytes().
+-fn planAt(l: ex.Layer, sc: ex.Scratch) grouped.Plan {
+-    var at = sc.members + align256(@min(sc.rows * sc.slots, l.experts) * sc.rows * 4);
++/// One Buffers' expert scratch, carved again for each call at the call's own pairs (patch 0013).
++/// Every call writes, in stream order: xg and xu (rot_in), then xd (gate/up), then y or z, then out. The slot rows
++/// y take xg|xu's bytes (P * D * 4 = both): on the tiled kernels down writes y after gate/up last read xg and xu,
++/// and on the grouped kernels down_combine writes y from z, long after gate/up. z (the grouped kernels' K-split
++/// partials) is only carved for a grouped call, past xd, and is sized for the most rows a grouped call takes.
++pub const Scratch = struct {
++    plan: u64, // the item plan for `rows` rows (planSizes)
++    body: u64, // the call's xg | xu (y over both), xd, then z on the grouped kernels
++    rows: usize, // the most rows a call takes
++    slots: usize, // slots a row, at most 32
++    grouped_rows: usize, // the most rows a call takes on the grouped kernels (z holds those partials)
++};
++
++/// The grouped kernels' K-split partials of one pair, in fp32 elements (core's z).
++fn zPair(l: ex.Layer) !usize {
++    const g_sk = try ex.plan(l.dims, l.width, true);
++    const d_sk = try ex.plan(l.width, l.dims, false);
++    return @max(2 * g_sk * l.width, d_sk * l.dims);
++}
++
++/// A call's body bytes at `pairs` pairs: xg | xu (y over them), xd, and z when the call takes the grouped kernels.
++fn bodyBytes(l: ex.Layer, pairs: usize, with_z: bool) !usize {
++    var n = 2 * align256(pairs * l.dims * 2) + align256(pairs * l.width * 2);
++    if (with_z) n += align256(try zPair(l) * pairs * 4);
++    return n;
++}
++
++/// TF_INKLING2_EXL3_FAST (default 1): the fast mcg kernels; Kernels.load and Buffers.init read it alike.
++pub fn fastFromEnv() !bool {
++    return @import("sys").environment.read(bool, "TF_INKLING2_EXL3_FAST", true);
++}
++
++/// The most rows a call of up to `rows` rows takes on the grouped kernels: under the tiled kernels' first rows when
++/// `fast` and every layer (one expert layer each) is promptable from there, else every row.
++pub fn groupedRows(layers: []const ex.Layer, fast: bool, rows: usize) usize {
++    if (!fast or rows < prompt_from) return rows;
++    for (layers) |l| if (!promptable(l, prompt_from)) return rows;
++    return prompt_from - 1;
++}
++
++/// Bytes for calls of up to `rows` rows of `slots` slots, `grouped_rows` of them at most on the grouped kernels.
++pub fn scratchBytes(l: ex.Layer, rows: usize, slots: usize, grouped_rows: usize) !usize {
++    if (grouped_rows > rows) return error.BadExperts;
++    const tiled = if (grouped_rows < rows) try bodyBytes(l, rows * slots, false) else 0;
++    return planBytes(l, rows, slots) + @max(tiled, try bodyBytes(l, grouped_rows * slots, true));
++}
++
++/// The scratch over one allocation of scratchBytes() at `base`.
++pub fn scratch(base: u64, l: ex.Layer, rows: usize, slots: usize, grouped_rows: usize) !Scratch {
++    if (grouped_rows > rows or slots < 1 or slots > 32) return error.BadExperts;
++    _ = try zPair(l); // the tiles exist
++    return .{ .plan = base, .body = base + planBytes(l, rows, slots), .rows = rows, .slots = slots, .grouped_rows = grouped_rows };
++}
++
++/// Where the plan sits in the scratch.
++fn planAt(l: ex.Layer, sc: Scratch) grouped.Plan {
++    var at = sc.plan;
+     var ptr: [5]u64 = undefined;
+     for (&ptr, planSizes(l, sc.rows, sc.slots)) |*q, b| {
+         q.* = at;
+@@ -106,16 +159,30 @@ fn planAt(l: ex.Layer, sc: ex.Scratch) grouped.Plan {
+     return .{ .members = ptr[0], .items = ptr[1], .counts = ptr[2], .rank = ptr[3], .hist = ptr[4] };
+ }
+ 
++/// Core's buffers for a call of `rows` rows: xg, xu, xd and y (over xg|xu), z only on the grouped kernels.
++/// ids, count and members stay 0: the item plan (planAt) stands in for them, so core never reads them.
++fn carve(l: ex.Layer, sc: Scratch, rows: usize, with_z: bool) !ex.Scratch {
++    const p = rows * sc.slots;
++    const xg = sc.body;
++    const xu = xg + align256(p * l.dims * 2);
++    const xd = xu + align256(p * l.dims * 2);
++    const z = if (with_z) xd + align256(p * l.width * 2) else 0;
++    if (with_z) _ = try zPair(l);
++    return .{ .xg = xg, .xu = xu, .xd = xd, .z = z, .y = xg, .ids = 0, .count = 0, .members = 0, .rows = sc.rows, .slots = sc.slots };
++}
++
+ /// exl3_experts.Experts.runWith on core's item plan, with the softcaps as act_mode 3.
+-pub fn run(e: *const Kernels, s: cuda.Stream, l: ex.Layer, caps: Caps, bits: Bits, x: u64, x_stride: usize, x_dtype: ex.DType, pick: u64, wts: u64, rows: usize, out: u64, sc: ex.Scratch) !void {
++pub fn run(e: *const Kernels, s: cuda.Stream, l: ex.Layer, caps: Caps, bits: Bits, x: u64, x_stride: usize, x_dtype: ex.DType, pick: u64, wts: u64, rows: usize, out: u64, sc: Scratch) !void {
+     if (rows < 1 or rows > sc.rows or sc.slots < 1 or sc.slots > 32) return error.BadExperts;
+     if (l.experts < 1 or l.experts > 512 or (l.codebook != .mul1 and l.codebook != .mcg) or l.gu_stride != 0) return error.BadExperts;
+     if (bits.lo < 2 or bits.hi > 16 or bits.lo > bits.hi) return error.BadExpertBits; // core decodes 1 to 8 bits
+     var c = l;
+     c.act_mode = 3;
+     c.caps = .{ caps.gate, caps.up };
+-    if (e.fast) |f| if (promptable(l, rows) and x_dtype == .bf16 and sc.y != 0 and wts != 0) return runPrompt(e, f, s, c, x, x_stride, pick, wts, rows, out, sc);
+-    var it: ex.Items = .{ .router = &e.router, .plan = planAt(l, sc), .tile = if (rows >= wide_from and l.codebook == .mul1) 32 else 16 };
++    const p = planAt(l, sc);
++    if (e.fast) |f| if (promptable(l, rows) and x_dtype == .bf16 and wts != 0) return runPrompt(e, f, s, c, x, x_stride, pick, wts, rows, out, try carve(l, sc, rows, false), p);
++    if (rows > sc.grouped_rows) return error.BadExperts; // z holds no more rows' partials
++    var it: ex.Items = .{ .router = &e.router, .plan = p, .tile = if (rows >= wide_from and l.codebook == .mul1) 32 else 16 };
+     // below the prompt kernels' rows only: at 1,024 rows and up full 16-member items read twice the activations a
+     // weight tile on 64 columns, and core's 128-column kernel is ahead
+     if (e.fast) |f| if (l.codebook == .mcg and rows < prompt_from) {
+@@ -123,7 +190,7 @@ pub fn run(e: *const Kernels, s: cuda.Stream, l: ex.Layer, caps: Caps, bits: Bit
+         // one row: core's 128-column kernel measured ahead on 3- and 4-bit downs after a 2-bit gate/up
+         if (rows > 1) it.dn = .{ .f = f.dec, .cols = 64 };
+     };
+-    try e.main.runWith(s, c, x, x_stride, x_dtype, pick, wts, rows, out, sc, 0, it);
++    try e.main.runWith(s, c, x, x_stride, x_dtype, pick, wts, rows, out, try carve(l, sc, rows, true), 0, it);
+ }
+ 
+ fn go(f: cuda.Function, s: cuda.Stream, grid: [3]usize, threads: u32, values: anytype) !void {
+@@ -137,12 +204,12 @@ fn int(n: usize) i32 {
+ }
+ 
+ /// A prompt call on the tiled kernels: 64-member items, gate/up with the softcaps and the rotation into down's inputs,
+-/// down into the slot rows (scratch y), then the routing-weighted sum of each row's slots (down_combine's order).
+-fn runPrompt(e: *const Kernels, f: Fast, s: cuda.Stream, l: ex.Layer, x: u64, x_stride: usize, pick: u64, wts: u64, rows: usize, out: u64, sc: ex.Scratch) !void {
++/// down into the slot rows (scratch y, over xg|xu: gate/up has read both), then the routing-weighted sum of each
++/// row's slots (down_combine's order).
++fn runPrompt(e: *const Kernels, f: Fast, s: cuda.Stream, l: ex.Layer, x: u64, x_stride: usize, pick: u64, wts: u64, rows: usize, out: u64, sc: ex.Scratch, p: grouped.Plan) !void {
+     const slots = sc.slots;
+     const pairs = rows * slots;
+     const count = l.experts + 1; // standard mode's skip id, as core's runWith routes
+-    const p = planAt(l, sc);
+     const items = grouped.maxItems(pairs, count, prompt_tile);
+     if (items > grouped.maxItems(pairs, count, 16)) return error.BadExperts; // the plan holds 16-member items' worth
+     try e.router.route(s, pick, pairs, count, prompt_tile, p);
+@@ -166,19 +233,61 @@ test "experts: Inkling's expert shapes have built tiles (gate/up 4608 -> 2304 wh
+     try std.testing.expect(1152 % 128 == 0 and 4608 % 128 == 0);
+ }
+ 
+-test "experts: the item plan sits past core's scratch and holds a 2,048-row call's items" {
++test "experts: the item plan comes first and holds a 2,048-row call's items" {
+     var l = std.mem.zeroes(ex.Layer);
+     l.experts = 384;
+     l.dims = 4608;
+     l.width = 1152;
+     l.codebook = .mul1;
+-    const bytes = try scratchBytes(l, 2048, 8);
+-    const sc = try ex.scratch(0, l, 2048, 8);
++    const bytes = try scratchBytes(l, 2048, 8, 2048);
++    const sc = try scratch(0, l, 2048, 8, 2048);
+     const pl = planAt(l, sc);
+-    try std.testing.expectEqual(@as(u64, try ex.scratchBytes(l, 2048, 8)), pl.members);
++    try std.testing.expectEqual(@as(u64, 0), pl.members);
+     try std.testing.expect(pl.items - pl.members >= 16384 * 4);
+     try std.testing.expect(pl.counts - pl.items >= (16384 / 16 + 385) * 12);
+-    try std.testing.expect(pl.hist + 16 * 385 * 4 <= bytes);
++    try std.testing.expect(pl.hist + 16 * 385 * 4 <= sc.body);
++    try std.testing.expect(sc.body <= bytes);
++}
++
++test "experts: a call's carve: y over xg|xu, xd and z past them, inside the scratch at every row count" {
++    var l = std.mem.zeroes(ex.Layer);
++    l.experts = 384;
++    l.dims = 4608;
++    l.width = 1152; // TP=2's rank
++    l.codebook = .mcg;
++    l.uniform_k2_gu = 4;
++    l.uniform_k2_d = 6;
++    const layers = [_]ex.Layer{ l, l };
++    try std.testing.expectEqual(@as(usize, prompt_from - 1), groupedRows(&layers, true, 2048));
++    try std.testing.expectEqual(@as(usize, 2048), groupedRows(&layers, false, 2048));
++    try std.testing.expectEqual(@as(usize, 128), groupedRows(&layers, true, 128));
++    var odd = l;
++    odd.uniform_k2_d = 0; // one layer off the tiled kernels: every row may take the grouped ones
++    try std.testing.expectEqual(@as(usize, 2048), groupedRows(&[_]ex.Layer{ l, odd }, true, 2048));
++    for ([_][2]usize{ .{ 2048, prompt_from - 1 }, .{ 2048, 2048 }, .{ 128, 128 } }) |rg| {
++        const bytes = try scratchBytes(l, rg[0], 8, rg[1]);
++        const sc = try scratch(0, l, rg[0], 8, rg[1]);
++        var rows: usize = 1;
++        while (rows <= rg[0]) : (rows += 1) {
++            for ([_]bool{ false, true }) |z| {
++                // the tiled kernels' calls (no z), and the grouped kernels' up to grouped_rows (run refuses more)
++                if (if (z) rows > rg[1] else !promptable(l, rows)) continue;
++                const c = try carve(l, sc, rows, z);
++                const p = rows * 8;
++                try std.testing.expectEqual(c.xg, c.y);
++                try std.testing.expect(c.y + p * l.dims * 4 <= c.xd); // y within xg|xu, apart from xd
++                try std.testing.expect(c.xu >= c.xg + p * l.dims * 2 and c.xd >= c.xu + p * l.dims * 2);
++                if (z) try std.testing.expect(c.z >= c.xd + p * l.width * 2);
++                const end = if (z) c.z + (try zPair(l)) * p * 4 else c.xd + p * l.width * 2;
++                try std.testing.expect(c.xg >= planAt(l, sc).hist and end <= bytes);
++            }
++        }
++    }
++    // TP=2 rank: the 2,048-row scratch, the grouped kernels to 767 rows, against core's scratch (y and z apart)
++    const before = try ex.scratchBytes(l, 2048, 8) + planBytes(l, 2048, 8);
++    try std.testing.expectEqual(@as(usize, 1_249_029_120), before);
++    try std.testing.expectEqual(@as(usize, 353_606_912), try scratchBytes(l, 2048, 8, prompt_from - 1));
++    try std.testing.expectEqual(@as(usize, 1_249_029_120 - 353_606_912), before - try scratchBytes(l, 2048, 8, prompt_from - 1));
+ }
+ 
+ test "experts: the tiled prompt kernels take uniform 2-, 3- and 4-bit mcg layers from 768 rows" {
+@@ -214,7 +323,7 @@ test "experts: run refuses expert widths outside core's 1 to 8 bits on the host"
+     l.dims = 4608;
+     l.width = 1152;
+     l.codebook = .mul1;
+-    const sc = try ex.scratch(0, l, 4, 8);
++    const sc = try scratch(0, l, 4, 8, 4);
+     const caps: Caps = .{ .gate = 0, .up = 0 };
+     for ([_]Bits{ .{ .lo = 1, .hi = 8 }, .{ .lo = 2, .hi = 17 }, .{ .lo = 6, .hi = 4 } }) |b| {
+         try std.testing.expectError(error.BadExpertBits, run(undefined, undefined, l, caps, b, 0, 0, .f16, 0, 0, 4, 0, sc));
+@@ -227,7 +336,7 @@ test "experts: run refuses a call or layer its kernels do not take, before any l
+     l.dims = 4608;
+     l.width = 1152;
+     l.codebook = .mul1;
+-    const sc = try ex.scratch(0, l, 4, 8);
++    const sc = try scratch(0, l, 4, 8, 4);
+     const caps: Caps = .{ .gate = 0, .up = 0 };
+     const four: Bits = .{ .lo = 8, .hi = 8 };
+     try std.testing.expectError(error.BadExperts, run(undefined, undefined, l, caps, four, 0, 0, .f16, 0, 0, 5, 0, sc));
+diff --git a/zig/src/families/inkling2/forward.zig b/zig/src/families/inkling2/forward.zig
+index 355f3dc..4e77f0e 100644
+--- a/zig/src/families/inkling2/forward.zig
++++ b/zig/src/families/inkling2/forward.zig
+@@ -233,6 +233,7 @@ pub const Shape = struct {
+     heads: usize, // the rank's query heads
+     kv: usize, // the rank's key heads
+     ring_rows: usize = 0, // rows a call may write into a sliding ring (0: rows)
++    logit_rows: usize = 0, // rows of logits a call keeps (0: rows); 1 for prompt chunks, whose head is their last row's
+     kv8: bool = false, // --kv-cache fp8: e4m3 codes + fp32 scales
+     kv4: bool = false, // --kv-cache int4: H-rotated int4 codes + fp16 scales a 32-dim group (inkling2/kv4.cuh)
+ 
+@@ -403,9 +404,9 @@ pub const Buffers = struct {
+     wts: u64 = 0,
+     moe: u64 = 0,
+     gathered: u64 = 0, // fp32 [world][rows][hidden]: every rank's partial of a site (world > 1)
+-    exs: cuda.exl3_experts.Scratch = undefined,
++    exs: experts.Scratch = undefined,
+     moe_modelopt_scratch: u64 = 0,
+-    logits: Buf, // fp32 [rows][padded vocab of the rank]
++    logits: Buf, // fp32 [logit rows][padded vocab of the rank]: a call's head rows from row 0
+ 
+     /// Scratch for `s.rows` rows; `shared` partials, else its own for every row at the shape's context.
+     pub fn init(gpa: std.mem.Allocator, d: *const cuda.Driver, w: *const weights.Weights, s: Shape, shared: ?Partials) !Buffers {
+@@ -453,10 +454,20 @@ pub const Buffers = struct {
+         b.moe = try A(&b, d, n * h * 4);
+         if (w.share.world > 1) b.gathered = try A(&b, d, w.share.world * n * h * 4);
+         switch (w.layers[0].experts) {
+-            .exl3 => |ex| b.exs = try cuda.exl3_experts.scratch(try A(&b, d, try experts.scratchBytes(ex.layer, @min(n, expert_rows), c.topk)), ex.layer, @min(n, expert_rows), c.topk),
++            .exl3 => |ex| {
++                const er = @min(n, expert_rows);
++                var ls: std.ArrayList(cuda.exl3_experts.Layer) = .empty;
++                defer ls.deinit(gpa);
++                for (w.layers) |l| switch (l.experts) {
++                    .exl3 => |y| try ls.append(gpa, y.layer),
++                    .modelopt => return error.Inkling2MixedExperts,
++                };
++                const gr = experts.groupedRows(ls.items, try experts.fastFromEnv(), er);
++                b.exs = try experts.scratch(try A(&b, d, try experts.scratchBytes(ex.layer, er, c.topk, gr)), ex.layer, er, c.topk, gr);
++            },
+             .modelopt => b.moe_modelopt_scratch = try A(&b, d, try modelopt.scratchBytes(@min(n, expert_rows), c.topk, h, w.share.inter.len())),
+         }
+-        b.logits = try Buf.alloc(d, n * w.share.vocab.len() * 4);
++        b.logits = try Buf.alloc(d, (if (s.logit_rows > 0) @min(s.logit_rows, n) else n) * w.share.vocab.len() * 4);
+         return b;
+     }
+ 
+@@ -692,7 +703,8 @@ pub const Forward = struct {
+         try cuda.launch.launch(f.m.mtp.tap, .{ .grid = .{ .x = @intCast(n) }, .block = .{ .x = 256 } }, f.stream, &a);
+     }
+ 
+-    /// Each item's ids at its stream's next positions through every layer; the rows' logits land in b.logits.
++    /// Each item's ids at its stream's next positions through every layer; the rows' logits land in b.logits (the
++    /// last row's alone at row 0 for last_logits).
+     pub fn run(f: Forward, st: *State, items: []const Item) !void {
+         const p = try f.stage(st, items);
+         try f.launch(st, p);
+@@ -903,8 +915,10 @@ pub const Forward = struct {
+         if (f.skip_logits) return; // the taps only: nothing draws from this call's rows
+         const nv = f.w.share.vocab.len();
+         const hr: usize = if (f.last_logits) n - 1 else 0; // rows before hr keep no logits
+-        try f.dense(f.w.head, b.normed + hr * h * 2, n - hr, b.logits.ptr + hr * nv * 4, .f32);
+-        try ops.softcap(k, s, b.logits.ptr + hr * nv * 4, (n - hr) * nv, c.logit_softcap);
++        // the kept rows' logits from row 0 (a prompt chunk's last row at row 0: its buffer holds one row)
++        if ((n - hr) * nv * 4 > b.logits.len) return error.Inkling2Logits;
++        try f.dense(f.w.head, b.normed + hr * h * 2, n - hr, b.logits.ptr, .f32);
++        try ops.softcap(k, s, b.logits.ptr, (n - hr) * nv, c.logit_softcap);
+     }
+ };
+ 
+-- 
+2.43.0
+

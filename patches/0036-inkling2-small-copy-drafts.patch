@@ -1,0 +1,66 @@
+From dceaef3f4b9d3aead83f1e219714d0caed8e95aa Mon Sep 17 00:00:00 2001
+From: MiaAI-Lab <MiaAI-Lab@users.noreply.github.com>
+Date: Tue, 1 Dec 2026 00:29:48 +0200
+Subject: [PATCH] 0036: inkling2-small TF_INKLING2_COPY_DRAFTS: verified
+ context copies, priced, with DSpark's copy_first
+
+Opt-in (default 0): Inkling's lanes take core's context copies with copy_guard (a copy competes with the stream's
+own plain rounds), and DSpark sets copy_first (a copy ahead takes the round; no hold for it). The target verifies
+every copied token.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ zig/src/families/inkling2/dspark.zig | 2 +-
+ zig/src/families/inkling2/lanes.zig  | 6 +++++-
+ zig/src/platform/environment.zig     | 1 +
+ 3 files changed, 7 insertions(+), 2 deletions(-)
+
+diff --git a/zig/src/families/inkling2/dspark.zig b/zig/src/families/inkling2/dspark.zig
+index ac2ed5b..c48a8b3 100644
+--- a/zig/src/families/inkling2/dspark.zig
++++ b/zig/src/families/inkling2/dspark.zig
+@@ -775,7 +775,7 @@ pub const Drafter = struct {
+ 
+     fn factsFn(ptr: *anyopaque) dr.Facts {
+         const x = self(ptr);
+-        return .{ .depth = depth, .step_ms = x.step_ms, .fixed_block = true, .plain_guard = true, .batched = true, .stream_bytes = x.streamBytes(), .chances = x.grant };
++        return .{ .depth = depth, .step_ms = x.step_ms, .fixed_block = true, .plain_guard = true, .batched = true, .stream_bytes = x.streamBytes(), .chances = x.grant, .copy_first = @import("sys").environment.read(bool, "TF_INKLING2_COPY_DRAFTS", false) catch false };
+     }
+ 
+     fn openFn(ptr: *anyopaque, s: *Stream) anyerror!void {
+diff --git a/zig/src/families/inkling2/lanes.zig b/zig/src/families/inkling2/lanes.zig
+index 6c1dc8c..303c21d 100644
+--- a/zig/src/families/inkling2/lanes.zig
++++ b/zig/src/families/inkling2/lanes.zig
+@@ -74,11 +74,15 @@ pub const Lanes = struct {
+         _ = self;
+         const lone = costs.read("TF_INKLING2_LONE_COSTS", &costs.lone);
+         const shared = costs.read("TF_INKLING2_SHARED_COSTS", &costs.shared);
++        // TF_INKLING2_COPY_DRAFTS (opt-in): core's verified context copies, priced against the stream's own plain
++        // rounds; the target verifies every copied token, so greedy output keeps its bits
++        const copies = @import("sys").environment.read(bool, "TF_INKLING2_COPY_DRAFTS", false) catch false;
+         return .{
+             .window_costs = lone,
+             .window_costs_lone = lone.len > 0,
+             .shared_costs = shared,
+-            .copy_drafts = false,
++            .copy_drafts = copies,
++            .copy_guard = copies,
+             .exact_width = max_rows,
+             .gpu_tokens = false,
+             .speculate = false,
+diff --git a/zig/src/platform/environment.zig b/zig/src/platform/environment.zig
+index c437000..b06f736 100644
+--- a/zig/src/platform/environment.zig
++++ b/zig/src/platform/environment.zig
+@@ -214,6 +214,7 @@ pub const rules = [_]Rule{
+     .{ .name = "TF_INKLING2_EXL3_TAIL_CORE", .scope = .inkling2, .kind = .u32, .forms = "0 to 3 (bit 1: grouped prompt calls above 16 rows run gate/up on core's 128-column tf_exl3_grouped_1, bit 2: down; the same z; unset or blank is 0)" },
+     .{ .name = "TF_INKLING2_EXL3_DEC_SWAP", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: tf_exl3_grouped_dec_1's grid takes the column block on x and the item on y, the same work and sums a CTA; unset or blank is 0)" },
+     .{ .name = "TF_INKLING2_MOE_HALF", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: at two ranks a prompt call's experts swap runs whole on the side stream beside the slot combine of the rank's own rows, the same bits; unset or blank is 0)" },
++    .{ .name = "TF_INKLING2_COPY_DRAFTS", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: verified context copies of the stream's history, priced against its plain rounds; a copy ahead takes the round and DSpark holds no drafts for it; greedy output keeps its bits; unset or blank is 0)" },
+     .{ .name = "TF_INKLING2_MOE_PIPE", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: at two ranks a prompt call's experts exchange runs in row chunks beside their slot combines, the same bits; unset or blank is 0)" },
+     .{ .name = "TF_INKLING2_ROW_REDUCE", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: a prompt call's ordered TP reduce gives each rank whole rows, no column split or join, the same bits; unset or blank is 1)" },
+     .{ .name = "TF_INKLING2_ROUTER_TILES2", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: prompt rows' router and conv-tap row dots take tf_ink2_rowdot_tiles2, the same bits; unset or blank is 1)" },
+-- 
+2.43.0
+

@@ -1,0 +1,487 @@
+From d254ccb3a39f6952577fde02e92917a2634deb2f Mon Sep 17 00:00:00 2001
+From: MiaAI-Lab <MiaAI-Lab@users.noreply.github.com>
+Date: Tue, 1 Dec 2026 15:48:54 +0200
+Subject: [PATCH] 0069: DSpark FP8 E4M3 paged global KV (-0.97 GiB/rank, 2x
+ long-ctx BW), restore phi8 default, warm-up timeBlock
+
+---
+ zig/kernels/cuda/inkling2/mtp.cu     | 278 +++++++++++++++++++++++++++
+ zig/src/families/inkling2/dspark.zig |  74 ++++---
+ 2 files changed, 329 insertions(+), 23 deletions(-)
+
+diff --git a/zig/kernels/cuda/inkling2/mtp.cu b/zig/kernels/cuda/inkling2/mtp.cu
+index 2245abc..d37063c 100644
+--- a/zig/kernels/cuda/inkling2/mtp.cu
++++ b/zig/kernels/cuda/inkling2/mtp.cu
+@@ -218,6 +218,8 @@ struct AttnArgs {
+     const int* pt;
+     int max_pages;
+     int slot;
++    const float* ksc;
++    const float* vsc;
+ };
+ 
+ // A block's rows against keys [lo, hi], unmasked (the block sees itself whole); a 1,024-key chunk and a key head a
+@@ -1643,3 +1645,279 @@ tf_ink2s_vocab4_pick(const uint16_t* __restrict__ base, long long base_stride,
+         }
+     }
+ }
++
++
++// ---- DSpark FP8 E4M3 Paged Global KV Cache (Layer 2: 2x less VRAM & 2x less long-ctx DRAM traffic) ---------------
++
++namespace ink2s_fp8kv {
++__device__ __forceinline__ float blockMaxAbs128(float v, float* sh) {
++    float a = fabsf(v);
++#pragma unroll
++    for (int m = 16; m >= 1; m >>= 1) a = fmaxf(a, __shfl_xor_sync(0xffffffffu, a, m));
++    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
++    if (lane == 0) sh[warp] = a;
++    __syncthreads();
++    if (warp == 0) {
++        a = lane < 4 ? sh[lane] : 0.0f;
++#pragma unroll
++        for (int m = 2; m >= 1; m >>= 1) a = fmaxf(a, __shfl_xor_sync(0xffffffffu, a, m));
++        if (lane == 0) sh[0] = a;
++    }
++    __syncthreads();
++    return sh[0];
++}
++
++__device__ __forceinline__ uint4 deq8_fp8_to_bf16(uint2 raw, float sc) {
++    uint32_t out[4];
++#pragma unroll
++    for (int i = 0; i < 4; ++i) {
++        const uint16_t pair = static_cast<uint16_t>(((i < 2 ? raw.x : raw.y) >> (16 * (i & 1))) & 0xffffu);
++        const __half2_raw h = __nv_cvt_fp8x2_to_halfraw2(static_cast<__nv_fp8x2_storage_t>(pair), __NV_E4M3);
++        const float f0 = __half2float(__half(__half_raw{h.x})) * sc;
++        const float f1 = __half2float(__half(__half_raw{h.y})) * sc;
++        out[i] = ink2s_tc::pack_bf2(f0, f1);
++    }
++    return make_uint4(out[0], out[1], out[2], out[3]);
++}
++}  // namespace ink2s_fp8kv
++
++extern "C" __global__ void __launch_bounds__(128) tf_ink2s_ctx_kv_fp8(
++    const uint16_t* __restrict__ k, const uint16_t* __restrict__ v, int ld, const uint16_t* __restrict__ w,
++    uint8_t* __restrict__ kc, uint8_t* __restrict__ vc, float* __restrict__ ksc, float* __restrict__ vsc,
++    int kvw, int base, int ring, float eps, float theta, const int* __restrict__ pt, int max_pages, int slot) {
++    using namespace ink2s;
++    __shared__ float sh[32];
++    __shared__ float y[kD];
++    const int row = blockIdx.x, h = blockIdx.y, d = threadIdx.x;
++    const int hk = kvw / kD;
++    const size_t src = static_cast<size_t>(row) * ld + h * kD + d;
++    const float x = bf(k[src]);
++    const float r = rsqrtf(blockSum(x * x, sh) / kD + eps);
++    y[d] = bfr(x * r * bf(w[d]));
++    __syncthreads();
++    const int pos = base + row;
++    const float a = angle(d, pos, theta), cs = cosf(a), sn = sinf(a);
++    const float ko = d < 64 ? y[d] * cs - y[d + 64] * sn : y[d - 64] * sn + y[d] * cs;
++    const float vo = bf(v[src]);
++    const float kamax = ink2s_fp8kv::blockMaxAbs128(ko, sh);
++    const float vamax = ink2s_fp8kv::blockMaxAbs128(vo, sh);
++    const float ks = kamax > 0.0f ? kamax * (1.0f / 448.0f) : 1.0f;
++    const float vs = vamax > 0.0f ? vamax * (1.0f / 448.0f) : 1.0f;
++    const int ppos = pt ? pt[slot * max_pages + (pos >> 10)] * kChunk + (pos & (kChunk - 1)) : (pos % ring);
++    const size_t at = static_cast<size_t>(ppos) * kvw + h * kD + d;
++    kc[at] = __nv_fp8_e4m3(ko / ks).__x;
++    vc[at] = __nv_fp8_e4m3(vo / vs).__x;
++    if (d == 0) {
++        const size_t sat = static_cast<size_t>(ppos) * hk + h;
++        ksc[sat] = ks;
++        vsc[sat] = vs;
++    }
++}
++
++extern "C" __global__ void __launch_bounds__(128) tf_ink2s_block_qkv_fp8(
++    const uint16_t* __restrict__ qkv, int ld, const uint16_t* __restrict__ qw, const uint16_t* __restrict__ kw,
++    uint16_t* __restrict__ qo, uint8_t* __restrict__ kc, uint8_t* __restrict__ vc, float* __restrict__ ksc,
++    float* __restrict__ vsc, int hq, int hk, int anchor, int ring, float eps, float theta,
++    const int* __restrict__ pt, int max_pages, int slot) {
++    using namespace ink2s;
++    __shared__ float sh[32];
++    __shared__ float y[kD];
++    const int row = blockIdx.x, h = blockIdx.y, d = threadIdx.x;
++    const bool isq = h < hq;
++    const int j = isq ? h : h - hq;
++    const uint16_t* x = qkv + static_cast<size_t>(row) * ld;
++    const float v0 = bf(x[h * kD + d]);
++    const float r = rsqrtf(blockSum(v0 * v0, sh) / kD + eps);
++    y[d] = bfr(v0 * r * bf((isq ? qw : kw)[d]));
++    __syncthreads();
++    const int pos = anchor + row;
++    const float a = angle(d, pos, theta), cs = cosf(a), sn = sinf(a);
++    const float ko = d < 64 ? y[d] * cs - y[d + 64] * sn : y[d - 64] * sn + y[d] * cs;
++    if (isq) {
++        qo[(static_cast<size_t>(row) * hq + j) * kD + d] = tobf(ko);
++        return;
++    }
++    const float vo = bf(x[(hq + hk + j) * kD + d]);
++    const float kamax = ink2s_fp8kv::blockMaxAbs128(ko, sh);
++    const float vamax = ink2s_fp8kv::blockMaxAbs128(vo, sh);
++    const float ks = kamax > 0.0f ? kamax * (1.0f / 448.0f) : 1.0f;
++    const float vs = vamax > 0.0f ? vamax * (1.0f / 448.0f) : 1.0f;
++    const int ppos = pt ? pt[slot * max_pages + (pos >> 10)] * kChunk + (pos & (kChunk - 1)) : (pos % ring);
++    const size_t at = (static_cast<size_t>(ppos) * hk + j) * kD + d;
++    kc[at] = __nv_fp8_e4m3(ko / ks).__x;
++    vc[at] = __nv_fp8_e4m3(vo / vs).__x;
++    if (d == 0) {
++        const size_t sat = static_cast<size_t>(ppos) * hk + j;
++        ksc[sat] = ks;
++        vsc[sat] = vs;
++    }
++}
++
++extern "C" __global__ void __launch_bounds__(96, 3) tf_ink2s_attn_tc_fp8(AttnArgs a) {
++    using namespace ink2s_tc;
++    constexpr int D = ink2s::kD;
++    constexpr int KT = 32;
++    constexpr int D8 = D / 8;
++    constexpr int NT = KT / 8;
++    __shared__ __align__(16) uint4 sk[KT][D8];
++    __shared__ __align__(16) uint4 sv[KT][D8];
++
++    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, tid = threadIdx.x;
++    const int g = lane >> 2, t = lane & 3;
++    const int j = blockIdx.y, c = a.c0 + blockIdx.x;
++    const int grp = a.hq / a.hk, nq = a.T * grp, nqt = a.T * a.hq;
++    const int k0 = max(a.lo, c * ink2s::kChunk), k1 = min(a.hi + 1, (c + 1) * ink2s::kChunk);
++    const int pbase = a.pt ? a.pt[a.slot * a.max_pages + c] * ink2s::kChunk : -1;
++    const uint8_t* kc8 = reinterpret_cast<const uint8_t*>(a.kc);
++    const uint8_t* vc8 = reinterpret_cast<const uint8_t*>(a.vc);
++
++    uint32_t qr[8][4];
++    const int q0 = warp * 16 + g;
++    const int q1 = warp * 16 + 8 + g;
++    const uint16_t* qp0 = q0 < nq ? a.q + (static_cast<size_t>(q0 / grp) * a.hq + j * grp + q0 % grp) * D : nullptr;
++    const uint16_t* qp1 = q1 < nq ? a.q + (static_cast<size_t>(q1 / grp) * a.hq + j * grp + q1 % grp) * D : nullptr;
++#pragma unroll
++    for (int k = 0; k < 8; ++k) {
++        const int c0 = k * 16 + 2 * t;
++        const int c1 = c0 + 8;
++        qr[k][0] = qp0 ? *reinterpret_cast<const uint32_t*>(qp0 + c0) : 0u;
++        qr[k][1] = qp1 ? *reinterpret_cast<const uint32_t*>(qp1 + c0) : 0u;
++        qr[k][2] = qp0 ? *reinterpret_cast<const uint32_t*>(qp0 + c1) : 0u;
++        qr[k][3] = qp1 ? *reinterpret_cast<const uint32_t*>(qp1 + c1) : 0u;
++    }
++
++    float o[16][4];
++#pragma unroll
++    for (int i = 0; i < 16; ++i) o[i][0] = o[i][1] = o[i][2] = o[i][3] = 0.0f;
++    float m0 = -INFINITY, m1 = -INFINITY, l0 = 0.0f, l1 = 0.0f;
++
++    auto load_kv_fp8 = [&](uint4 (&dst)[KT][D8], const uint8_t* base, const float* sc_base, int kt, int nk) {
++        for (int idx = tid; idx < KT * D8; idx += 96) {
++            const int kk = idx >> 4, c8 = idx & 15;
++            const bool ok = kk < nk;
++            uint4 val = make_uint4(0u, 0u, 0u, 0u);
++            if (ok) {
++                const int r = pbase >= 0 ? pbase + ((kt + kk) & (ink2s::kChunk - 1)) : (kt + kk) % a.ring;
++                const size_t hrow = static_cast<size_t>(r) * a.hk + j;
++                const uint2 raw = __ldg(reinterpret_cast<const uint2*>(base + hrow * D + c8 * 8));
++                const float sc = __ldg(sc_base + hrow);
++                val = ink2s_fp8kv::deq8_fp8_to_bf16(raw, sc);
++            }
++            dst[kk][swz8(kk, c8)] = val;
++        }
++    };
++
++    for (int kt = k0; kt < k1; kt += KT) {
++        const int nk = min(KT, k1 - kt);
++        load_kv_fp8(sk, kc8, a.ksc, kt, nk);
++        load_kv_fp8(sv, vc8, a.vsc, kt, nk);
++        __syncthreads();
++
++        float s[NT][4];
++#pragma unroll
++        for (int n = 0; n < NT; ++n) s[n][0] = s[n][1] = s[n][2] = s[n][3] = 0.0f;
++
++#pragma unroll
++        for (int k = 0; k < 8; ++k) {
++            const int c8 = 2 * k + ((lane >> 4) & 1);
++#pragma unroll
++            for (int np = 0; np < NT; np += 2) {
++                const int row = np * 8 + (lane & 15);
++                uint32_t b0, b1, b2, b3;
++                ldmatrix4(b0, b1, b2, b3, smem_addr(&sk[row][swz8(row, c8)]));
++                mma16816(s[np],     qr[k][0], qr[k][1], qr[k][2], qr[k][3], b0, b2);
++                mma16816(s[np + 1], qr[k][0], qr[k][1], qr[k][2], qr[k][3], b1, b3);
++            }
++        }
++
++        float nm0 = m0, nm1 = m1;
++        if (nk == KT) {
++#pragma unroll
++            for (int n = 0; n < NT; ++n) {
++                s[n][0] *= a.scale; s[n][1] *= a.scale; s[n][2] *= a.scale; s[n][3] *= a.scale;
++                nm0 = fmaxf(nm0, fmaxf(s[n][0], s[n][1]));
++                nm1 = fmaxf(nm1, fmaxf(s[n][2], s[n][3]));
++            }
++        } else {
++#pragma unroll
++            for (int n = 0; n < NT; ++n) {
++                const int c0 = n * 8 + 2 * t;
++                s[n][0] = (c0 < nk) ? s[n][0] * a.scale : -INFINITY;
++                s[n][1] = (c0 + 1 < nk) ? s[n][1] * a.scale : -INFINITY;
++                s[n][2] = (c0 < nk) ? s[n][2] * a.scale : -INFINITY;
++                s[n][3] = (c0 + 1 < nk) ? s[n][3] * a.scale : -INFINITY;
++                nm0 = fmaxf(nm0, fmaxf(s[n][0], s[n][1]));
++                nm1 = fmaxf(nm1, fmaxf(s[n][2], s[n][3]));
++            }
++        }
++        nm0 = fmaxf(nm0, __shfl_xor_sync(0xffffffffu, nm0, 1));
++        nm0 = fmaxf(nm0, __shfl_xor_sync(0xffffffffu, nm0, 2));
++        nm1 = fmaxf(nm1, __shfl_xor_sync(0xffffffffu, nm1, 1));
++        nm1 = fmaxf(nm1, __shfl_xor_sync(0xffffffffu, nm1, 2));
++
++        const float al0 = expf(m0 - nm0), al1 = expf(m1 - nm1);
++        m0 = nm0; m1 = nm1;
++        l0 *= al0; l1 *= al1;
++#pragma unroll
++        for (int i = 0; i < 16; ++i) {
++            o[i][0] *= al0; o[i][1] *= al0;
++            o[i][2] *= al1; o[i][3] *= al1;
++        }
++
++        uint32_t pr[NT / 2][4];
++        float ps0 = 0.0f, ps1 = 0.0f;
++#pragma unroll
++        for (int np = 0; np < NT; np += 2) {
++            const float e00 = expf(s[np][0] - m0), e01 = expf(s[np][1] - m0);
++            const float e02 = expf(s[np][2] - m1), e03 = expf(s[np][3] - m1);
++            const float e10 = expf(s[np + 1][0] - m0), e11 = expf(s[np + 1][1] - m0);
++            const float e12 = expf(s[np + 1][2] - m1), e13 = expf(s[np + 1][3] - m1);
++            ps0 += e00 + e01 + e10 + e11;
++            ps1 += e02 + e03 + e12 + e13;
++            pr[np >> 1][0] = pack_bf2(e00, e01);
++            pr[np >> 1][1] = pack_bf2(e02, e03);
++            pr[np >> 1][2] = pack_bf2(e10, e11);
++            pr[np >> 1][3] = pack_bf2(e12, e13);
++        }
++        ps0 += __shfl_xor_sync(0xffffffffu, ps0, 1);
++        ps0 += __shfl_xor_sync(0xffffffffu, ps0, 2);
++        ps1 += __shfl_xor_sync(0xffffffffu, ps1, 1);
++        ps1 += __shfl_xor_sync(0xffffffffu, ps1, 2);
++        l0 += ps0; l1 += ps1;
++
++#pragma unroll
++        for (int kp = 0; kp < NT / 2; ++kp) {
++            const int vrow = kp * 16 + (lane & 15);
++#pragma unroll
++            for (int nd = 0; nd < 16; nd += 2) {
++                const int c8 = nd + ((lane >> 4) & 1);
++                uint32_t b0, b1, b2, b3;
++                ldmatrix4t(b0, b1, b2, b3, smem_addr(&sv[vrow][swz8(vrow, c8)]));
++                mma16816(o[nd],     pr[kp][0], pr[kp][1], pr[kp][2], pr[kp][3], b0, b1);
++                mma16816(o[nd + 1], pr[kp][0], pr[kp][1], pr[kp][2], pr[kp][3], b2, b3);
++            }
++        }
++        __syncthreads();
++    }
++
++    if (q0 < nq) {
++        const size_t rh0 = static_cast<size_t>(blockIdx.x) * nqt + (q0 / grp) * a.hq + j * grp + q0 % grp;
++        float* dst0 = a.po + rh0 * D;
++#pragma unroll
++        for (int nd = 0; nd < 16; ++nd) {
++            dst0[nd * 8 + 2 * t]     = o[nd][0];
++            dst0[nd * 8 + 2 * t + 1] = o[nd][1];
++        }
++        if (t == 0) { a.pml[rh0 * 2] = m0; a.pml[rh0 * 2 + 1] = l0; }
++    }
++    if (q1 < nq) {
++        const size_t rh1 = static_cast<size_t>(blockIdx.x) * nqt + (q1 / grp) * a.hq + j * grp + q1 % grp;
++        float* dst1 = a.po + rh1 * D;
++#pragma unroll
++        for (int nd = 0; nd < 16; ++nd) {
++            dst1[nd * 8 + 2 * t]     = o[nd][2];
++            dst1[nd * 8 + 2 * t + 1] = o[nd][3];
++        }
++        if (t == 0) { a.pml[rh1 * 2] = m1; a.pml[rh1 * 2 + 1] = l1; }
++    }
++}
+diff --git a/zig/src/families/inkling2/dspark.zig b/zig/src/families/inkling2/dspark.zig
+index 8747b4f..3d8e3a9 100644
+--- a/zig/src/families/inkling2/dspark.zig
++++ b/zig/src/families/inkling2/dspark.zig
+@@ -168,7 +168,10 @@ const Kernels = struct {
+     phi8: cuda.Function,
+     vocab8: cuda.Function,
+     vocab8_pick: cuda.Function, // fused vocab8 + pick_part + lse_part (no x.logits DRAM traffic)
+-    vocab4_pick: cuda.Function, // fused group-128 INT4 phi + pick_part + lse_part (TF_INKLING2_DSPARK_Q4)
++    vocab4_pick: cuda.Function, // fused group-128 INT4 phi + pick_part + lse_part (opt-in)
++    ctx_kv_fp8: cuda.Function,
++    block_qkv_fp8: cuda.Function,
++    attn_tc_fp8: cuda.Function,
+     resnorm_parts: cuda.Function,
+     resnorm_parts_c: ?cuda.Function = null, // TF_INKLING2_RESNORM_PARTS_C: P 2, C 4608, s kept in registers
+     pick_local: cuda.Function,
+@@ -198,6 +201,9 @@ const Kernels = struct {
+         k.vocab8 = try mod.function("tf_ink2s_vocab8");
+         k.vocab8_pick = try mod.function("tf_ink2s_vocab8_pick");
+         k.vocab4_pick = try mod.function("tf_ink2s_vocab4_pick");
++        k.ctx_kv_fp8 = try mod.function("tf_ink2s_ctx_kv_fp8");
++        k.block_qkv_fp8 = try mod.function("tf_ink2s_block_qkv_fp8");
++        k.attn_tc_fp8 = try mod.function("tf_ink2s_attn_tc_fp8");
+         k.resnorm_parts = try mod.function("tf_ink2s_resnorm_parts");
+         k.kappa_f = if (try @import("sys").environment.read(bool, "TF_INKLING2_KAPPA_FIXED", true)) try mod.function("tf_ink2s_kappa_r7") else null;
+         k.resnorm_parts_c = if (try @import("sys").environment.read(bool, "TF_INKLING2_RESNORM_PARTS_C", true)) try mod.function("tf_ink2s_resnorm_parts_c") else null;
+@@ -227,6 +233,8 @@ const AttnArgs = extern struct {
+     pt: u64 = 0,
+     max_pages: i32 = 0,
+     slot: i32 = 0,
++    ksc: u64 = 0,
++    vsc: u64 = 0,
+ };
+ 
+ /// One stream's draft state: its rings, the newest f row and the last walk.
+@@ -322,6 +330,9 @@ pub const Drafter = struct {
+     max_pages: usize = 0,
+     global_k_pool: u64 = 0,
+     global_v_pool: u64 = 0,
++    global_ks_pool: u64 = 0,
++    global_vs_pool: u64 = 0,
++    global_kv_fp8: bool = false,
+     pt_slots: usize = 0,
+     page_table_host: []i32 = &.{},
+     page_table_dev: ?DeviceBuffer = null,
+@@ -740,22 +751,9 @@ pub const Drafter = struct {
+         try x.s.synchronize();
+     }
+ 
+-    /// phi as group-128 INT4 (when q4) or e4m3 rows at amax / 448 each, for the walk (draft logits alone).
++    /// phi as e4m3 rows at amax / 448 each, for the walk (draft logits alone; keeps full draft acceptance on prose).
+     fn fp8Phi(x: *Drafter) !void {
+         const V = x.nv;
+-        if (x.q4 and rank % 128 == 0) {
+-            const ng = rank / 128;
+-            x.phi8 = try x.alloc(V * (rank / 2));
+-            x.phi_scales = try x.alloc(V * ng * 4);
+-            x.weight_bytes += V * (rank / 2 + ng * 4);
+-            x.phi_q4 = true;
+-            var a: cuda.Args = .{};
+-            for ([_]u64{ x.phi, x.phi8, x.phi_scales }) |v| a.add(v);
+-            a.add(@as(i32, @intCast(V)));
+-            a.add(@as(i32, @intCast(rank)));
+-            try go(x.k.q4_quant_bf16, x.s, .{ .x = @intCast((V * ng + 7) / 8) }, 256, &a);
+-            return;
+-        }
+         x.phi8 = try x.alloc(V * rank);
+         x.phi_scales = try x.alloc(V * 4);
+         x.weight_bytes += V * (rank + 4);
+@@ -817,13 +815,25 @@ pub const Drafter = struct {
+         const kvw = x.part.kv.len() * head_dim;
+         if (x.pool_pages > 0) {
+             if (x.global_k_pool == 0) {
+-                const pool_bytes = x.pool_pages * chunk * kvw * 2;
+-                x.global_k_pool = try x.slotAlloc(pool_bytes);
+-                x.global_v_pool = try x.slotAlloc(pool_bytes);
++                const hk = x.part.kv.len();
++                x.global_kv_fp8 = x.k.attn_tc != null and block * (x.part.heads.len() / hk) <= 48;
++                if (x.global_kv_fp8) {
++                    const code_bytes = x.pool_pages * chunk * kvw;
++                    const scale_bytes = x.pool_pages * chunk * hk * 4;
++                    x.global_k_pool = try x.slotAlloc(code_bytes);
++                    x.global_v_pool = try x.slotAlloc(code_bytes);
++                    x.global_ks_pool = try x.slotAlloc(scale_bytes);
++                    x.global_vs_pool = try x.slotAlloc(scale_bytes);
++                    std.log.info("Inkling 2 Small DSpark: paged global FP8 KV pool: {d} tokens ({d} pages x {d}, {d:.2} GiB)", .{ x.pool_pages * chunk, x.pool_pages, chunk, @as(f64, @floatFromInt(2 * (code_bytes + scale_bytes))) / (1 << 30) });
++                } else {
++                    const pool_bytes = x.pool_pages * chunk * kvw * 2;
++                    x.global_k_pool = try x.slotAlloc(pool_bytes);
++                    x.global_v_pool = try x.slotAlloc(pool_bytes);
++                    std.log.info("Inkling 2 Small DSpark: paged global BF16 KV pool: {d} tokens ({d} pages x {d}, {d:.2} GiB)", .{ x.pool_pages * chunk, x.pool_pages, chunk, @as(f64, @floatFromInt(2 * pool_bytes)) / (1 << 30) });
++                }
+                 x.page_free = try x.gpa.alloc(bool, x.pool_pages);
+                 @memset(x.page_free, true);
+                 x.free_pages = x.pool_pages;
+-                std.log.info("Inkling 2 Small DSpark: paged global BF16 KV pool: {d} tokens ({d} pages x {d}, {d:.2} GiB)", .{ x.pool_pages * chunk, x.pool_pages, chunk, @as(f64, @floatFromInt(2 * pool_bytes)) / (1 << 30) });
+             }
+             if (streams > x.pt_slots) {
+                 const new_host = try x.gpa.alloc(i32, streams * x.max_pages);
+@@ -932,6 +942,12 @@ pub const Drafter = struct {
+         try cuda.copy_source.enqueue(x.d, sl.walk, std.mem.sliceAsBytes(&zero), x.s);
+         var items: [max_batch]BatchItem = undefined;
+         for (&items) |*it| it.* = .{ .l = &l, .sl = sl, .anchor = 0, .n = depth, .pending = 0 };
++        // Warm up before timing so cold L2/driver init doesn't inflate batch_ms[0]
++        for (0..2) |_| {
++            try x.encodeBatch(items[0..1]);
++            try x.walkBatch(items[0..1]);
++        }
++        try x.s.synchronize();
+         for (0..max_batch) |b| {
+             x.batch_ms[b] = try x.timed(io, items[0 .. b + 1], .both);
+             x.hold_costs[b] = .{ .streams = @intCast(b + 1), .depth = depth, .ms = x.batch_ms[b] };
+@@ -1090,10 +1106,15 @@ pub const Drafter = struct {
+             if (global_only and i != global_layer) continue;
+             try x.matmul(x.c + i * rows * H * 2, rows, l.ctx, x.kv, true);
+             const paged = i == global_layer and x.pool_pages > 0;
++            const fp8_kv = paged and x.global_kv_fp8;
+             var b: cuda.Args = .{};
+             for ([_]u64{ x.kv, x.kv + kvw * 2 }) |v| b.add(v);
+             b.add(@as(i32, @intCast(2 * kvw)));
+             for ([_]u64{ l.k_norm_ctx, sl.k[i], sl.v[i] }) |v| b.add(v);
++            if (fp8_kv) {
++                b.add(x.global_ks_pool);
++                b.add(x.global_vs_pool);
++            }
+             b.add(@as(i32, @intCast(kvw)));
+             b.add(@as(i32, @intCast(start)));
+             b.add(@as(i32, @intCast(sl.rings[i])));
+@@ -1102,7 +1123,7 @@ pub const Drafter = struct {
+             b.add(if (paged) x.page_table_dev.?.ptr else @as(u64, 0));
+             b.add(@as(i32, if (paged) @intCast(x.max_pages) else 0));
+             b.add(@as(i32, if (paged) @intCast(slot_idx) else 0));
+-            try go(x.k.ctx_kv, x.s, .{ .x = @intCast(rows), .y = @intCast(hk) }, head_dim, &b);
++            try go(if (fp8_kv) x.k.ctx_kv_fp8 else x.k.ctx_kv, x.s, .{ .x = @intCast(rows), .y = @intCast(hk) }, head_dim, &b);
+         }
+     }
+ 
+@@ -1329,6 +1350,7 @@ pub const Drafter = struct {
+         for (x.layers, 0..) |ly, i| {
+             try x.matmul(x.x, T, ly.qkv, x.qkv, true);
+             const paged = i == global_layer and x.pool_pages > 0;
++            const fp8_kv = paged and x.global_kv_fp8;
+             for (items, 0..) |it, b| {
+                 const anchor = it.anchor;
+                 const hi: usize = @intCast(anchor + block - 1);
+@@ -1339,6 +1361,10 @@ pub const Drafter = struct {
+                 bq.add(x.qkv + b * block * ld * 2);
+                 bq.add(@as(i32, @intCast(ld)));
+                 for ([_]u64{ ly.q_norm, ly.k_norm, x.q + b * block * qw * 2, it.sl.k[i], it.sl.v[i] }) |v| bq.add(v);
++                if (fp8_kv) {
++                    bq.add(x.global_ks_pool);
++                    bq.add(x.global_vs_pool);
++                }
+                 bq.add(@as(i32, @intCast(hq)));
+                 bq.add(@as(i32, @intCast(hk)));
+                 bq.add(@as(i32, @intCast(anchor)));
+@@ -1348,18 +1374,20 @@ pub const Drafter = struct {
+                 bq.add(pt_ptr);
+                 bq.add(mp);
+                 bq.add(sl_id);
+-                try go(x.k.block_qkv, x.s, .{ .x = block, .y = @intCast(hq + hk) }, head_dim, &bq);
++                try go(if (fp8_kv) x.k.block_qkv_fp8 else x.k.block_qkv, x.s, .{ .x = block, .y = @intCast(hq + hk) }, head_dim, &bq);
+                 // keys: the committed context (a sliding layer's last window of it) and the block itself
+                 const local = i != global_layer;
+                 var lo: usize = @intCast(it.l.from);
+                 if (local and anchor > window) lo = @max(lo, @as(usize, @intCast(anchor)) - window);
+                 const c0 = lo / chunk;
+                 const nc = hi / chunk - c0 + 1;
+-                const aa: AttnArgs = .{ .q = x.q + b * block * qw * 2, .kc = it.sl.k[i], .vc = it.sl.v[i], .po = x.po, .pml = x.pml, .T = block, .hq = @intCast(hq), .hk = @intCast(hk), .ring = @intCast(it.sl.rings[i]), .lo = @intCast(lo), .hi = @intCast(hi), .c0 = @intCast(c0), .scale = 1.0 / @sqrt(@as(f32, head_dim)), .pt = pt_ptr, .max_pages = mp, .slot = sl_id };
++                const aa: AttnArgs = .{ .q = x.q + b * block * qw * 2, .kc = it.sl.k[i], .vc = it.sl.v[i], .po = x.po, .pml = x.pml, .T = block, .hq = @intCast(hq), .hk = @intCast(hk), .ring = @intCast(it.sl.rings[i]), .lo = @intCast(lo), .hi = @intCast(hi), .c0 = @intCast(c0), .scale = 1.0 / @sqrt(@as(f32, head_dim)), .pt = pt_ptr, .max_pages = mp, .slot = sl_id, .ksc = if (fp8_kv) x.global_ks_pool else 0, .vsc = if (fp8_kv) x.global_vs_pool else 0 };
+                 var c: cuda.Args = .{};
+                 c.add(aa);
+                 // TF_INKLING2_DSPARK_ATTN_TC: Tensor Core hold attention for <= 48 query rows a key head (6x-13x faster)
+-                if (x.k.attn_tc) |ftc| if (block * (hq / hk) <= 48) {
++                if (fp8_kv) {
++                    try go(x.k.attn_tc_fp8, x.s, .{ .x = @intCast(nc), .y = @intCast(hk) }, 96, &c);
++                } else if (x.k.attn_tc) |ftc| if (block * (hq / hk) <= 48) {
+                     try go(ftc, x.s, .{ .x = @intCast(nc), .y = @intCast(hk) }, 96, &c);
+                 } else {
+                     const af = if (x.k.attn_f) |f| (if (block * (hq / hk) == 48) f else x.k.attn) else x.k.attn;
+-- 
+2.43.0
+

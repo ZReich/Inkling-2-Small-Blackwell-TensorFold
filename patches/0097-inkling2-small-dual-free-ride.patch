@@ -1,0 +1,102 @@
+From 27c92a12a4e166144f1d870e1bdd21bffca45c84 Mon Sep 17 00:00:00 2001
+From: Zach Reichert <ZReich@users.noreply.github.com>
+Date: Fri, 4 Dec 2026 23:04:59 +0000
+Subject: [PATCH] inkling2: add anchor-protected dual-threshold FREE_RIDE
+ (EXP-116)
+
+---
+ zig/src/families/inkling2/engine.zig  |  2 +-
+ zig/src/families/inkling2/forward.zig |  3 ++-
+ zig/src/families/inkling2/ops.zig     | 13 ++++++++++---
+ zig/src/platform/environment.zig      |  2 ++
+ 4 files changed, 15 insertions(+), 5 deletions(-)
+
+diff --git a/zig/src/families/inkling2/engine.zig b/zig/src/families/inkling2/engine.zig
+index 85ddae5..de293eb 100644
+--- a/zig/src/families/inkling2/engine.zig
++++ b/zig/src/families/inkling2/engine.zig
+@@ -127,7 +127,7 @@ pub const Engine = struct {
+         std.log.info("inkling2: TF_INKLING2_PDL={d}: decode kernels {s}", .{ @intFromBool(lp.pdl), if (lp.pdl) "launch dependent (griddepcontrol, the same bits)" else "launch plain" });
+         if (lp.l2_stage) std.log.info("inkling2: TF_INKLING2_L2_STAGE=1: decode stages each layer's 8-bit o and its router into L2 from the side stream (hints, the same bits)", .{});
+         std.log.info("inkling2: TF_INKLING2_MOE_PIPE={d}: {s}", .{ @intFromBool(e.m.ops.moe_pipe), if (e.m.ops.moe_pipe) "prompt experts exchanges run in row chunks beside their slot combines (the same bits)" else "prompt experts exchanges follow their slot combines" });
+-        if (e.m.ops.free_ride_on) std.log.info("inkling2: TF_INKLING2_FREE_RIDE=1: batch-aware singleton tail pruning (k_min={d}, p_core={d}%, renorm={d}, b1={d})", .{ e.m.ops.free_ride_kmin, @as(u32, @intFromFloat(@round(e.m.ops.free_ride_pcore * 100.0))), @intFromBool(e.m.ops.free_ride_renorm), @intFromBool(e.m.ops.free_ride_b1) });
++        if (e.m.ops.free_ride_on) std.log.info("inkling2: TF_INKLING2_FREE_RIDE=1: batch-aware singleton tail pruning (k_min={d}, p_core={d}%, g_kmin={d}, g_pcore={d}%, renorm={d}, b1={d})", .{ e.m.ops.free_ride_kmin, @as(u32, @intFromFloat(@round(e.m.ops.free_ride_pcore * 100.0))), e.m.ops.free_ride_gkmin, @as(u32, @intFromFloat(@round(e.m.ops.free_ride_gpcore * 100.0))), @intFromBool(e.m.ops.free_ride_renorm), @intFromBool(e.m.ops.free_ride_b1) });
+         if (e.m.ops.prefill_moe_skip_tiera > 0) {
+             const mid: u32 = switch (e.m.ops.prefill_moe_skip_tiera) { 1 => 50, 2 => 55, else => 60 };
+             std.log.info("inkling2: TF_INKLING2_PREFILL_MOE_SKIP_TIERA={d} (EXP-069): global-boundary-protected Tier-A skip (40/{d}/45/30%, 0% global, rows>=256)", .{ e.m.ops.prefill_moe_skip_tiera, mid });
+diff --git a/zig/src/families/inkling2/forward.zig b/zig/src/families/inkling2/forward.zig
+index f0ee3cb..e9e9764 100644
+--- a/zig/src/families/inkling2/forward.zig
++++ b/zig/src/families/inkling2/forward.zig
+@@ -1499,7 +1499,8 @@ pub const Forward = struct {
+                 try ops.topk(k, s, b.scores, l.bias, b.pick, b.wts, n, c.experts, c.topk, c.route_scale);
+             }
+             if (f.decode and (n >= 2 or k.free_ride_b1) and k.free_ride_on and l.experts == .exl3) {
+-                try ops.freeRide(k, s, b.pick, b.wts, n, c.experts, c.topk);
++                const is_anchor = global or i == 0 or i + 1 == f.w.layers.len;
++                try ops.freeRide(k, s, b.pick, b.wts, n, c.experts, c.topk, is_anchor);
+             } else if (!f.decode and n >= 256 and l.experts == .exl3) {
+                 const spct = ops.prefillSkipPct(k, i, global, f.w.layers.len);
+                 if (spct > 0) try ops.prefillMoeSkip(k, s, b.normed, b.scores, b.pick, b.wts, n, h, c.experts, c.topk, spct);
+diff --git a/zig/src/families/inkling2/ops.zig b/zig/src/families/inkling2/ops.zig
+index 40371e8..4f1412b 100644
+--- a/zig/src/families/inkling2/ops.zig
++++ b/zig/src/families/inkling2/ops.zig
+@@ -112,6 +112,8 @@ pub const Kernels = struct {
+     free_ride_on: bool, // TF_INKLING2_FREE_RIDE (default 0)
+     free_ride_kmin: i32, // TF_INKLING2_FREE_RIDE_KMIN (default 3)
+     free_ride_pcore: f32, // TF_INKLING2_FREE_RIDE_PCORE / 100.0 (default 80 -> 0.80)
++    free_ride_gkmin: i32, // TF_INKLING2_FREE_RIDE_GKMIN (0: same as kmin)
++    free_ride_gpcore: f32, // TF_INKLING2_FREE_RIDE_GPCORE / 100.0 (0: same as pcore)
+     free_ride_renorm: bool, // TF_INKLING2_FREE_RIDE_RENORM (default 0: leave kept weights untouched, EXP-030)
+     free_ride_b1: bool, // TF_INKLING2_FREE_RIDE_B1 (default 0: rows>=2 only; 1: also prune n==1 tail)
+     row_norm_sq: cuda.Function, // tf_ink2_row_norm_sq: EXP-042-Norm per-row squared L2 norm
+@@ -208,6 +210,8 @@ pub const Kernels = struct {
+             .free_ride_on = try @import("sys").environment.read(bool, "TF_INKLING2_FREE_RIDE", false),
+             .free_ride_kmin = @intCast(@min(@as(u32, 16), try @import("sys").environment.read(u32, "TF_INKLING2_FREE_RIDE_KMIN", 3))),
+             .free_ride_pcore = @as(f32, @floatFromInt(@min(@as(u32, 100), try @import("sys").environment.read(u32, "TF_INKLING2_FREE_RIDE_PCORE", 80)))) / 100.0,
++            .free_ride_gkmin = @intCast(@min(@as(u32, 16), try @import("sys").environment.read(u32, "TF_INKLING2_FREE_RIDE_GKMIN", 0))),
++            .free_ride_gpcore = @as(f32, @floatFromInt(@min(@as(u32, 100), try @import("sys").environment.read(u32, "TF_INKLING2_FREE_RIDE_GPCORE", 0)))) / 100.0,
+             .free_ride_renorm = try @import("sys").environment.read(bool, "TF_INKLING2_FREE_RIDE_RENORM", false),
+             .free_ride_b1 = try @import("sys").environment.read(bool, "TF_INKLING2_FREE_RIDE_B1", false),
+             .row_norm_sq = try mod.function("tf_ink2_row_norm_sq"),
+@@ -581,17 +585,20 @@ pub fn route(k: *const Kernels, s: cuda.Stream, x: u64, w: u64, scores: u64, bia
+ }
+ 
+ /// EXP-010 FREE-RIDE-MOE: prune singleton tail experts on decode verify batches (rows >= 2) and renormalize weights.
+-pub fn freeRide(k: *const Kernels, s: cuda.Stream, pick: u64, wts: u64, rows: usize, experts: usize, top: usize) !void {
++pub fn freeRide(k: *const Kernels, s: cuda.Stream, pick: u64, wts: u64, rows: usize, experts: usize, top: usize, anchor: bool) !void {
+     const min_rows: usize = if (k.free_ride_b1) 1 else 2;
+     if (!k.free_ride_on or rows < min_rows or rows > 256 or experts > 512 or top > 16) return;
++    const km = if (anchor and k.free_ride_gkmin > 0) k.free_ride_gkmin else k.free_ride_kmin;
++    const pc = if (anchor and k.free_ride_gpcore > 0.0) k.free_ride_gpcore else k.free_ride_pcore;
++    if (km >= @as(i32, @intCast(top)) and pc >= 1.0) return;
+     var a: cuda.Args = .{};
+     a.add(pick);
+     a.add(wts);
+     a.add(int(rows));
+     a.add(int(experts));
+     a.add(int(top));
+-    a.add(k.free_ride_kmin);
+-    a.add(k.free_ride_pcore);
++    a.add(km);
++    a.add(pc);
+     a.add(@as(i32, @intFromBool(k.free_ride_renorm)));
+     try goDep(k, k.free_ride, s, .{ .x = 1 }, 256, &a);
+ }
+diff --git a/zig/src/platform/environment.zig b/zig/src/platform/environment.zig
+index 63c7084..5d18ab1 100644
+--- a/zig/src/platform/environment.zig
++++ b/zig/src/platform/environment.zig
+@@ -256,6 +256,8 @@ pub const rules = [_]Rule{
+     .{ .name = "TF_INKLING2_FREE_RIDE", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: EXP-010 batch-aware singleton tail pruning on decode verify rows>=2; unset or blank is 0)" },
+     .{ .name = "TF_INKLING2_FREE_RIDE_KMIN", .scope = .inkling2, .kind = .u32, .forms = "1 to 16: minimum top-ranked experts kept per token under TF_INKLING2_FREE_RIDE=1; unset or blank is 3" },
+     .{ .name = "TF_INKLING2_FREE_RIDE_PCORE", .scope = .inkling2, .kind = .u32, .forms = "0 to 100: cumulative routing mass percent floor for singleton retention under TF_INKLING2_FREE_RIDE=1; unset or blank is 80" },
++    .{ .name = "TF_INKLING2_FREE_RIDE_GKMIN", .scope = .inkling2, .kind = .u32, .forms = "0 to 16: EXP-116 anchor-layer (global + L0 + last) k_min override under TF_INKLING2_FREE_RIDE=1 (0: same as KMIN)" },
++    .{ .name = "TF_INKLING2_FREE_RIDE_GPCORE", .scope = .inkling2, .kind = .u32, .forms = "0 to 100: EXP-116 anchor-layer (global + L0 + last) p_core% override under TF_INKLING2_FREE_RIDE=1 (0: same as PCORE)" },
+     .{ .name = "TF_INKLING2_FREE_RIDE_RENORM", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (0: leave kept router weights untouched [EXP-030, default]; 1: renormalize kept weights to original sum)" },
+     .{ .name = "TF_INKLING2_FREE_RIDE_B1", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (0: decode verify rows>=2 only [default]; 1: also prune low-mass tail on B=1 undrafted decode)" },
+     .{ .name = "TF_INKLING2_PREFILL_MOE_SKIP", .scope = .inkling2, .kind = .u32, .forms = "0 to 50: percent of middle-layer long-prefill (>=256 rows) MoE tokens skipped by lowest ||x||_2 (EXP-042-Norm); unset or blank is 0" },
+-- 
+2.43.0
+

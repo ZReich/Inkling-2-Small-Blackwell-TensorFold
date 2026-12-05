@@ -1,0 +1,221 @@
+From 1da67705e777ec2fab2e5b601602c95c3bd7a01e Mon Sep 17 00:00:00 2001
+From: MiaAI-Lab <MiaAI-Lab@users.noreply.github.com>
+Date: Tue, 1 Dec 2026 01:25:11 +0200
+Subject: [PATCH] 0037: inkling2-small TF_INKLING2_DOWN_FUSE: the tiled down
+ sums each row's slots in its epilogue
+
+Opt-in (default 0). tf_exl3_prompt_down{_k4,_k6,}_fuse: after a warp writes its members' 256-column slices, lanes
+0..7 count their pairs in cnt[row][cb] (acq_rel adds after the warp's stores and barrier); the warp that completes a
+row's 8 slots sums them as tf_exl3_slots_combine does (fmaf(w, y, acc) from +0 in slot order) and writes the row's
+fp32 slice. Skip-item pairs count without writing. Counters past xd, cleared each call. Same bits as down +
+combine (tools/down_fuse: 72/72 byte-equal at 768/2,048/4,096 rows, down K2 6/8, uniform/skewed/skip picks).
+
+The scheme follows MiaAI-Lab GLM-5.3-DERISKED-Cyber-DGX-Sparks-TensorFold patch 0208 (TF_GLM_PF_DOWN_FUSE), which
+follows Matt Mastracci's fused expert combine in kindlingai/gr8 (GR8_PF_WT_FUSE, MIT); written fresh for these
+kernels' fp32 slot rows.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ zig/kernels/cuda/exl3_experts.cu      | 113 ++++++++++++++++++++++++++
+ zig/src/families/inkling2/experts.zig |  27 ++++++
+ zig/src/platform/environment.zig      |   1 +
+ 3 files changed, 141 insertions(+)
+
+diff --git a/zig/kernels/cuda/exl3_experts.cu b/zig/kernels/cuda/exl3_experts.cu
+index e52e7cd..ca129d6 100644
+--- a/zig/kernels/cuda/exl3_experts.cu
++++ b/zig/kernels/cuda/exl3_experts.cu
+@@ -601,3 +601,116 @@ extern "C" __global__ void tf_exl3_experts_rot_rows(const RotRowsArgs a) {
+ #pragma unroll
+     for (int j = 0; j < 4; ++j) o[j] = __float2half_rn(v[j] * HAD_SCALE);
+ }
++
++// TF_INKLING2_DOWN_FUSE: the tiled down with tf_exl3_slots_combine folded into its epilogue. After a warp has written
++// its 8 members' 256-column slices (members warp + 8 l of the item, both 32-member halves), each of lanes 0..7 counts
++// its pair in cnt[row][cb]; the warp whose count completes a row's 8 slots sums them as tf_exl3_slots_combine does
++// (fmaf(w, y, acc) from +0 over the slots in order) and writes the row's fp32 slice of out. Pairs of a skip item count
++// without writing (their y rows are read as the combine would read them). Integer counters and the same order: the bits
++// of down + combine. Memory order: the slot stores, __threadfence + __syncwarp, an acq_rel add a counting lane; the
++// completing lane's view reaches the loading lanes through __syncwarp + __threadfence, and the loads go to the L2.
++// The launch is 1-D: every item of `band` column blocks before the next band, so a row's slots meet in the L2 sooner.
++// The scheme follows MiaAI-Lab GLM-5.3-DERISKED-Cyber patch 0208 (TF_GLM_PF_DOWN_FUSE), after Matt Mastracci's fused
++// expert combine (kindlingai/gr8 GR8_PF_WT_FUSE, MIT); written for these kernels' fp32 slot rows.
++struct DownFuse {
++    int* cnt;           // int32 [rows][D / 256], zero at launch
++    const float* wts;   // fp32 [rows][8]
++    float* out;         // fp32 [rows][D]
++    int band, items;    // column blocks a band; the launch's items (its grid holds (D / 256) * items blocks)
++};
++constexpr int FUSE_SLOTS = 8;
++static_assert(TPM == TNW * FUSE_SLOTS, "a warp's members of an item: one a lane of lanes 0..7");
++
++__device__ __forceinline__ void down_fuse_arrive(const DownFuse& f, const float* y, int D, const int* rows_sh, int cnt, int cb,
++        int warp, int lane) {
++    __threadfence();
++    __syncwarp();
++    const int j = warp + TNW * lane;
++    int row = -1;
++    bool done = false;
++    if (lane < FUSE_SLOTS && j < cnt) {
++        row = rows_sh[j] / FUSE_SLOTS;
++        unsigned old;
++        asm volatile("atom.acq_rel.gpu.global.add.u32 %0, [%1], 1;" : "=r"(old) : "l"(f.cnt + (size_t)row * (D >> 8) + cb) : "memory");
++        done = old == FUSE_SLOTS - 1;
++    }
++    unsigned todo = __ballot_sync(0xffffffffu, done);
++    if (!todo) return;
++    __syncwarp();
++    __threadfence();
++    while (todo) {
++        const int l = __ffs(todo) - 1;
++        todo &= todo - 1;
++        const int r = __shfl_sync(0xffffffffu, row, l);
++        const float* yr = y + (size_t)r * FUSE_SLOTS * D;
++        const float* w = f.wts + (size_t)r * FUSE_SLOTS;
++#pragma unroll
++        for (int blk = 0; blk < 2; ++blk) {
++            const int n = cb * 256 + blk * 128 + 4 * lane;
++            float a[4] = {0.f, 0.f, 0.f, 0.f};
++#pragma unroll
++            for (int q = 0; q < FUSE_SLOTS; ++q) {
++                const float wq = w[q];
++                const float4 u = __ldcg(reinterpret_cast<const float4*>(yr + (size_t)q * D + n));
++                a[0] = fmaf(wq, u.x, a[0]);
++                a[1] = fmaf(wq, u.y, a[1]);
++                a[2] = fmaf(wq, u.z, a[2]);
++                a[3] = fmaf(wq, u.w, a[3]);
++            }
++            *reinterpret_cast<float4*>(f.out + (size_t)r * D + n) = make_float4(a[0], a[1], a[2], a[3]);
++        }
++    }
++}
++
++// prompt_down's main loop and epilogue, then down_fuse_arrive; (cb, item) from a 1-D launch in band order.
++template <int K2>
++__device__ __forceinline__ void prompt_down_fuse(const half* __restrict__ Xd, const uint64_t* __restrict__ Td,
++        const int* __restrict__ items, const int* __restrict__ counts, const int* __restrict__ members, const half* __restrict__ svh_d,
++        float* __restrict__ y, int K, int D, int skip, const DownFuse f) {
++    __shared__ __align__(16) unsigned char smem_raw[tsmem_bytes<K2>()];
++    __shared__ int rows_sh[TPM];
++    const int per = f.band * f.items, at = (int)blockIdx.x % per;
++    const int cb = (int)blockIdx.x / per * f.band + at % f.band, item = at / f.band;
++    if (item >= counts[0]) return;
++    const int e = items[3 * item];
++    const int first = items[3 * item + 1], cnt = items[3 * item + 2];
++    if (threadIdx.x < TPM) rows_sh[threadIdx.x] = (int)threadIdx.x < cnt ? members[first + threadIdx.x] : -1;
++    __syncthreads();
++    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
++    if (e != skip) {
++        float acc[TMT][TNB][4];
++        tmain<1, TPM, K2>(Xd, Xd, Td, Td, rows_sh, cnt, e, K, D >> 4, cb, 1, reinterpret_cast<half*>(smem_raw), acc);
++        float* Ed = reinterpret_cast<float*>(smem_raw);
++        for (int hf = 0; hf < 2 && hf * TPH < cnt; ++hf) {
++            if (hf) __syncthreads();
++            tspill(Ed, DN_ES, warp * TMT * 16, acc, hf);
++            __syncthreads();
++            for (int i = warp; i < TPH && hf * TPH + i < cnt; i += TNW) {
++                const int p = rows_sh[hf * TPH + i];
++#pragma unroll
++                for (int blk = 0; blk < 2; ++blk) {
++                    const int n = cb * 256 + blk * 128 + 4 * lane;
++                    float v[4];
++#pragma unroll
++                    for (int j = 0; j < 4; ++j) v[j] = Ed[(size_t)i * DN_ES + blk * 128 + 4 * lane + j];
++                    fwht128(v, lane);
++                    float* o = y + (size_t)p * D + n;
++#pragma unroll
++                    for (int j = 0; j < 4; ++j) o[j] = v[j] * HAD_SCALE * __half2float(svh_d[(size_t)e * D + n + j]);
++                }
++            }
++        }
++    }
++    down_fuse_arrive(f, y, D, rows_sh, cnt, cb, warp, lane);
++}
++
++#define TF_EXL3_PROMPT_DOWN_FUSE(NAME_, K2_)                                                                                       \
++    extern "C" __global__ void __launch_bounds__(256, 2) NAME_(const half* __restrict__ Xd, const uint64_t* __restrict__ Td,      \
++            const int* __restrict__ items, const int* __restrict__ counts, const int* __restrict__ members,                        \
++            const half* __restrict__ svh_d, float* __restrict__ y, int K, int D, int skip, const DownFuse f) {                    \
++        prompt_down_fuse<K2_>(Xd, Td, items, counts, members, svh_d, y, K, D, skip, f);                                            \
++    }
++TF_EXL3_PROMPT_DOWN_FUSE(tf_exl3_prompt_down_k4_fuse, 4)
++TF_EXL3_PROMPT_DOWN_FUSE(tf_exl3_prompt_down_k6_fuse, 6)
++TF_EXL3_PROMPT_DOWN_FUSE(tf_exl3_prompt_down_fuse, 8)
++#undef TF_EXL3_PROMPT_DOWN_FUSE
+diff --git a/zig/src/families/inkling2/experts.zig b/zig/src/families/inkling2/experts.zig
+index fa9e265..d7ad98f 100644
+--- a/zig/src/families/inkling2/experts.zig
++++ b/zig/src/families/inkling2/experts.zig
+@@ -39,6 +39,7 @@ const Fast = struct {
+     combine: cuda.Function, // tf_exl3_slots_combine: the routing-weighted sum of a row's slot outputs
+     wide: ?Wide = null, // TF_INKLING2_EXL3_PROMPT_128
+     rot_rows: ?cuda.Function = null, // TF_INKLING2_EXL3_SHARED_IN (default 1): tf_exl3_experts_rot_rows
++    dn_fuse: ?[3]cuda.Function = null, // TF_INKLING2_DOWN_FUSE: dn with tf_exl3_slots_combine in its epilogue
+ 
+     fn resolve(m: cuda.Module) !Fast {
+         return .{
+@@ -50,6 +51,7 @@ const Fast = struct {
+             .combine = try m.function("tf_exl3_slots_combine"),
+             .wide = if (try @import("sys").environment.read(bool, "TF_INKLING2_EXL3_PROMPT_128", false)) try Wide.resolve(m) else null,
+             .rot_rows = if (try @import("sys").environment.read(bool, "TF_INKLING2_EXL3_SHARED_IN", true)) try m.function("tf_exl3_experts_rot_rows") else null,
++            .dn_fuse = if (try fuseFromEnv()) .{ try m.function("tf_exl3_prompt_down_k4_fuse"), try m.function("tf_exl3_prompt_down_k6_fuse"), try m.function("tf_exl3_prompt_down_fuse") } else null,
+         };
+     }
+ };
+@@ -163,9 +165,25 @@ fn zPair(l: ex.Layer) !usize {
+ fn bodyBytes(l: ex.Layer, pairs: usize, with_z: bool) !usize {
+     var n = 2 * align256(pairs * l.dims * 2) + align256(pairs * l.width * 2);
+     if (with_z) n += align256(try zPair(l) * pairs * 4);
++    if (!with_z and fuseFromEnv() catch false) n += fuseBytes(l, pairs);
+     return n;
+ }
+ 
++/// TF_INKLING2_DOWN_FUSE (opt-in): a tiled call's down sums each row's slots in its epilogue (completion counters a
++/// (row, 256-column block), the combine's order and bits; after MiaAI-Lab GLM-5.3-DERISKED-Cyber 0208 and Matt
++/// Mastracci's fused expert combine). Kernels.load and the scratch sizing read it alike.
++pub fn fuseFromEnv() !bool {
++    return @import("sys").environment.read(bool, "TF_INKLING2_DOWN_FUSE", false);
++}
++
++/// The fused down's counters past a tiled call's xd: int32 a (row, 256-column block), sized on pairs (rows at most).
++fn fuseBytes(l: ex.Layer, pairs: usize) usize {
++    return align256(pairs * (l.dims / 256) * 4);
++}
++
++/// tf_exl3_prompt_down*_fuse's DownFuse (exl3_experts.cu).
++const DownFuse = extern struct { cnt: u64, wts: u64, out: u64, band: i32, items: i32 };
++
+ /// TF_INKLING2_EXL3_FAST (default 1): the fast mcg kernels; Kernels.load and Buffers.init read it alike.
+ pub fn fastFromEnv() !bool {
+     return @import("sys").environment.read(bool, "TF_INKLING2_EXL3_FAST", true);
+@@ -318,6 +336,15 @@ fn runPromptWith(e: *const Kernels, f: Fast, s: cuda.Stream, l: ex.Layer, x: u64
+     const dn_f = if (wide) |w| w.dn[kd] else f.dn[kd];
+     const threads: u32 = if (wide != null) 512 else 256;
+     try goShared(gu_f, s, .{ l.width / 128, items, 1 }, threads, if (wide) |w| w.smem[kg] else 0, .{ sc.xg, if (shared) sc.xg else sc.xu, l.gate, l.up, p.items, p.counts, p.members, l.svh_g, l.svh_u, l.suh_d, sc.xd, int(l.dims), int(l.width), @as(i32, if (shared) @intCast(slots) else 1), l.limit, l.act_mode, int(l.experts), l.caps[0], l.caps[1] });
++    if (f.dn_fuse) |fz| if (combine and wide == null and slots == 8 and l.dims % 256 == 0) {
++        // TF_INKLING2_DOWN_FUSE: zeroed counters past xd, then the down with the combine in its epilogue
++        const cbs = l.dims / 256;
++        const cnt = sc.xd + align256(pairs * l.width * 2);
++        try s.d.check(s.d.api.cuMemsetD32Async(cnt, 0, rows * cbs, s.handle), "cuMemsetD32Async");
++        const df: DownFuse = .{ .cnt = cnt, .wts = wts, .out = out, .band = @intCast(cbs), .items = @intCast(items) };
++        try go(fz[kd], s, .{ cbs * items, 1, 1 }, threads, .{ sc.xd, l.down, p.items, p.counts, p.members, l.svh_d, sc.y, int(l.width), int(l.dims), int(l.experts), df });
++        return;
++    };
+     try goShared(dn_f, s, .{ l.dims / 256, items, 1 }, threads, if (wide) |w| w.smem[kd] else 0, .{ sc.xd, l.down, p.items, p.counts, p.members, l.svh_d, sc.y, int(l.width), int(l.dims), int(l.experts) });
+     if (combine) try go(f.combine, s, .{ rows, l.dims / 128, 1 }, 32, .{ sc.y, wts, out, int(l.dims), int(slots) });
+ }
+diff --git a/zig/src/platform/environment.zig b/zig/src/platform/environment.zig
+index b06f736..80af134 100644
+--- a/zig/src/platform/environment.zig
++++ b/zig/src/platform/environment.zig
+@@ -215,6 +215,7 @@ pub const rules = [_]Rule{
+     .{ .name = "TF_INKLING2_EXL3_DEC_SWAP", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: tf_exl3_grouped_dec_1's grid takes the column block on x and the item on y, the same work and sums a CTA; unset or blank is 0)" },
+     .{ .name = "TF_INKLING2_MOE_HALF", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: at two ranks a prompt call's experts swap runs whole on the side stream beside the slot combine of the rank's own rows, the same bits; unset or blank is 0)" },
+     .{ .name = "TF_INKLING2_COPY_DRAFTS", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: verified context copies of the stream's history, priced against its plain rounds; a copy ahead takes the round and DSpark holds no drafts for it; greedy output keeps its bits; unset or blank is 0)" },
++    .{ .name = "TF_INKLING2_DOWN_FUSE", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: a tiled prompt experts call's down sums each row's 8 slots in its epilogue, completion counters a row and 256-column block, tf_exl3_slots_combine's order; the same bits; unset or blank is 0)" },
+     .{ .name = "TF_INKLING2_MOE_PIPE", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: at two ranks a prompt call's experts exchange runs in row chunks beside their slot combines, the same bits; unset or blank is 0)" },
+     .{ .name = "TF_INKLING2_ROW_REDUCE", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: a prompt call's ordered TP reduce gives each rank whole rows, no column split or join, the same bits; unset or blank is 1)" },
+     .{ .name = "TF_INKLING2_ROUTER_TILES2", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: prompt rows' router and conv-tap row dots take tf_ink2_rowdot_tiles2, the same bits; unset or blank is 1)" },
+-- 
+2.43.0
+

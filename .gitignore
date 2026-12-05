@@ -1,0 +1,7 @@
+__pycache__/
+*.py[cod]
+*.log
+*.tar.gz
+.DS_Store
+models/
+_stage_tmp/

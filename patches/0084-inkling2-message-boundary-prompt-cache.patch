@@ -1,0 +1,90 @@
+From 7e0d24134cad6d53d3741f71ed21eb69f483381c Mon Sep 17 00:00:00 2001
+From: MiaAI-Lab <MiaAI-Lab@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 08:57:00 +0200
+Subject: [PATCH] 0084: enable message-boundary prompt caching and
+ shared-prefix forking for Inkling 2 (snap_cut_invariant + snap_fork)
+
+---
+ zig/src/families/inkling2/engine.zig | 11 ++++++-----
+ zig/src/families/inkling2/follow.zig |  2 +-
+ zig/src/families/inkling2/lanes.zig  |  4 ++--
+ zig/src/families/inkling2/native.zig |  5 +++--
+ 4 files changed, 12 insertions(+), 10 deletions(-)
+
+diff --git a/zig/src/families/inkling2/engine.zig b/zig/src/families/inkling2/engine.zig
+index 6dca6b5..39dae28 100644
+--- a/zig/src/families/inkling2/engine.zig
++++ b/zig/src/families/inkling2/engine.zig
+@@ -413,7 +413,7 @@ pub const Engine = struct {
+     pub fn prefillChunk(e: *Engine, ids: []const u32, start: usize, rows: usize) !?u32 {
+         const st = &e.st.?;
+         if (ids.len == 0 or ids.len + window_rows >= e.capacity) return error.PromptTooLong;
+-        if (start >= ids.len or start % prompt_rows != 0 or rows == 0 or rows > e.pass_rows) return error.BadChunk;
++        if (start >= ids.len or rows == 0 or rows > e.pass_rows) return error.BadChunk;
+         if (start == 0) try st.clearSlot(&e.c, e.d, e.slot, e.stream) else if (start != st.pos[e.slot]) return error.BadChunk;
+         e.states.overwrite(e.slot, start); // states on this slot past `start` lose their rows to this pass
+         const end = @min(ids.len, start + rows);
+@@ -709,10 +709,11 @@ fn passRows(w: *const weights.Weights) !usize {
+ /// The rows a prompt pass at `at` takes: two grid steps when the engine takes them and no mark in `marks` (the
+ /// states the cache keeps) falls between, else one.
+ pub fn passAt(pass_rows: usize, at: usize, marks: []const u32) usize {
+-    if (pass_rows <= prompt_rows) return prompt_rows;
+-    const inner = at + prompt_rows;
+-    for (marks) |m| if (m == inner) return prompt_rows;
+-    return pass_rows;
++    var best: usize = pass_rows;
++    for (marks) |m| {
++        if (m > at and m - at < best) best = m - at;
++    }
++    return best;
+ }
+ 
+ /// TF_INKLING2_TAIL_MERGE: passAt's rows, except that when a two-step pass would leave a last pass of 1 to
+diff --git a/zig/src/families/inkling2/follow.zig b/zig/src/families/inkling2/follow.zig
+index 3e31bac..25977f0 100644
+--- a/zig/src/families/inkling2/follow.zig
++++ b/zig/src/families/inkling2/follow.zig
+@@ -240,7 +240,7 @@ pub const Leader = struct {
+         if (from) |id| {
+             const w = x.e.states.where(id) orelse return error.SnapshotStale;
+             if (w.at != start or w.slot != x.e.slot) return error.BadChunk;
+-        } else if (start % engine.prompt_rows != 0 or (start != 0 and start != x.e.pos())) return error.BadChunk;
++        } else if (start != 0 and start != x.e.pos()) return error.BadChunk;
+         try x.send(.{ .kind = @backingInt(Kind.chunk), .depth = @intCast(start), .a = ids.len, .seed = from orelse 0 }, part);
+         if (from) |id| try x.e.restoreState(id);
+         return x.e.prefillChunk(ids, start, rows);
+diff --git a/zig/src/families/inkling2/lanes.zig b/zig/src/families/inkling2/lanes.zig
+index 303c21d..c9b3a02 100644
+--- a/zig/src/families/inkling2/lanes.zig
++++ b/zig/src/families/inkling2/lanes.zig
+@@ -171,9 +171,9 @@ pub const Lanes = struct {
+         const saved = s.reuse.saved orelse return null;
+         const k: *const follow.Kept = @ptrCast(@alignCast(saved));
+         const w = self.x.e.states.where(k.id);
+-        if (k.at != s.reuse.at or k.at == 0 or k.at >= len or k.at % engine.prompt_rows != 0 or w == null or w.?.slot != slot) {
++        if (k.at != s.reuse.at or k.at == 0 or k.at >= len or w == null or w.?.slot != slot) {
+             s.reuse_failed = true;
+-            s.reuse_error = if (k.at == 0 or k.at >= len) error.SnapshotNotPrefix else if (k.at != s.reuse.at or k.at % engine.prompt_rows != 0) error.SnapshotOutOfStep else error.SnapshotStale;
++            s.reuse_error = if (k.at == 0 or k.at >= len) error.SnapshotNotPrefix else if (k.at != s.reuse.at) error.SnapshotOutOfStep else error.SnapshotStale;
+             return null;
+         }
+         s.cached = k.at;
+diff --git a/zig/src/families/inkling2/native.zig b/zig/src/families/inkling2/native.zig
+index f09a864..69d0586 100644
+--- a/zig/src/families/inkling2/native.zig
++++ b/zig/src/families/inkling2/native.zig
+@@ -19,8 +19,9 @@ pub const formats: []const []const u8 = &.{ "exl3", "modelopt-nvfp4", "modelopt-
+ pub const default_context: i64 = 1048576;
+ pub const max_segments: u32 = 1;
+ pub const prompt_rows: u32 = engine.prompt_rows;
+-/// Kept prompt states are taken where a prompt chunk starts.
+-pub const snap_grid: u32 = prompt_rows;
++/// Inkling 2 prompt passes are chunk-invariant: cache at exact message starts and shared-prefix forks.
++pub const snap_cut_invariant = true;
++pub const snap_fork = true;
+ pub const window_rows: u32 = engine.window_rows;
+ pub const explains_open = true;
+ /// --drafter: the checkpoint folder (its mtp.safetensors, DSpark) or the .safetensors file itself; rank 0 runs it.
+-- 
+2.43.0
+

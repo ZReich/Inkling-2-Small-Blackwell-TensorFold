@@ -1,0 +1,488 @@
+From 1695066fbb07c31486af29339bcaffc3f49db520 Mon Sep 17 00:00:00 2001
+From: Zach Reichert <ZReich@users.noreply.github.com>
+Date: Thu, 3 Dec 2026 22:28:57 +0000
+Subject: [PATCH] 0090: cuda: single-host 2-rank direct CUDA P2P IPC all-gather
+ & 1-round BF16 all-reduce (TF_P2P)
+
+---
+ zig/kernels/cuda/roce_gather.cu  | 155 +++++++++++++++++++++++++
+ zig/src/cuda/abi.zig             |   6 +
+ zig/src/cuda/p2p.zig             | 188 +++++++++++++++++++++++++++++++
+ zig/src/cuda/tp_group.zig        |  20 +++-
+ zig/src/platform/environment.zig |   1 +
+ 5 files changed, 366 insertions(+), 4 deletions(-)
+ create mode 100644 zig/src/cuda/p2p.zig
+
+diff --git a/zig/kernels/cuda/roce_gather.cu b/zig/kernels/cuda/roce_gather.cu
+index bf7e948..bf1c6df 100644
+--- a/zig/kernels/cuda/roce_gather.cu
++++ b/zig/kernels/cuda/roce_gather.cu
+@@ -274,3 +274,158 @@ extern "C" __global__ void __launch_bounds__(512) roce_allreduce_f32_to_bf16(
+         if (ld_relaxed_sys(ctrl + C_ERROR) == 0u) st_release_gpu(counters + K_EPOCH, seq);
+     }
+ }
++
++// ---- Single-host 2-rank direct CUDA P2P IPC all-gather & 1-round BF16 all-reduce (TF_P2P=1) ----
++// Zero NCCL, zero CPU proxy: direct GPU-to-GPU posted PCIe writes via cuIpcOpenMemHandle + sys-scope flag spin.
++// Graph-capture safe (epoch lives in GPU memory). Fixed rank0 + rank1 FP32 sum order -> bit-identical across ranks.
++namespace {
++
++constexpr int P2P_FLAG_STRIDE = 128;
++constexpr int P2P_K_EPOCH = 0, P2P_K_POISON = 1, P2P_K_CLASSES = 6;  // grid sizes 1, 2, 4, 8, 16, 32
++
++__device__ __forceinline__ void st_relaxed_sys4(uint4* p, uint4 v) {
++    asm volatile("st.relaxed.sys.global.v4.u32 [%0], {%1, %2, %3, %4};"
++                 ::"l"(p), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w) : "memory");
++}
++__device__ __forceinline__ void st_release_sys(uint32_t* p, uint32_t v) {
++    asm volatile("st.release.sys.global.u32 [%0], %1;" ::"l"(p), "r"(v) : "memory");
++}
++__device__ __forceinline__ uint32_t arrive_acq_rel(uint32_t* p) {
++    uint32_t old;
++    asm volatile("atom.acq_rel.gpu.global.add.u32 %0, [%1], 1;" : "=r"(old) : "l"(p) : "memory");
++    return old;
++}
++__device__ __forceinline__ uint4 sum_bf16x8_2rank(uint4 self_v, uint4 peer_v, int rank) {
++    float a[8], b[8];
++    bf16x8_to_f32(rank == 0 ? self_v : peer_v, a);
++    bf16x8_to_f32(rank == 0 ? peer_v : self_v, b);
++#pragma unroll
++    for (int k = 0; k < 8; ++k) a[k] += b[k];
++    return f32_to_bf16x8(a);
++}
++__device__ __forceinline__ void p2p_signal_and_wait(int tid, uint32_t seq, uint32_t slot, char* local_flags,
++                                                    char* peer_flags, uint32_t* stage, uint32_t* counters,
++                                                    uint32_t spin_limit) {
++    __syncthreads();
++    if (tid == 0) {
++        fence_sys();
++        if ((arrive_acq_rel(stage) + 1u) % gridDim.x == 0u) {
++            fence_sys();
++            uint32_t* pflag = reinterpret_cast<uint32_t*>(peer_flags + (long long)slot * P2P_FLAG_STRIDE);
++            st_release_sys(pflag, seq);
++        }
++        const uint32_t* lflag = reinterpret_cast<const uint32_t*>(local_flags + (long long)slot * P2P_FLAG_STRIDE);
++        uint32_t polls = 0;
++        while (ld_acquire_sys(lflag) != seq) {
++            if (++polls >= spin_limit) {
++                st_release_gpu(counters + P2P_K_POISON, seq);
++                break;
++            }
++            if (polls > 4096u) {
++#if __CUDA_ARCH__ >= 700
++                __nanosleep(64);
++#endif
++            }
++        }
++    }
++    __syncthreads();
++}
++__device__ __forceinline__ void p2p_finish(int tid, uint32_t seq, uint32_t* tail, uint32_t* counters) {
++    fence_gpu();
++    __syncthreads();
++    if (tid == 0 && (arrive_acq_rel(tail) + 1u) % gridDim.x == 0u) {
++        fence_gpu();
++        if (ld_relaxed_gpu(counters + P2P_K_POISON) == 0u) st_release_gpu(counters + P2P_K_EPOCH, seq);
++    }
++}
++
++}  // namespace
++
++extern "C" __global__ void __launch_bounds__(512) p2p_gather(
++    const uint4* __restrict__ in, uint4* __restrict__ out, int packs, int rank,
++    char* local_recv, char* local_send, char* local_flags, char* peer_recv, char* peer_flags,
++    long long slot_bytes, uint32_t* counters, int klass, uint32_t spin_limit) {
++    (void)local_send;
++    const int tid = threadIdx.x;
++    uint32_t* stage = counters + 2 + klass;
++    uint32_t* tail = counters + 2 + P2P_K_CLASSES + klass;
++    if (ld_relaxed_gpu(counters + P2P_K_POISON) != 0u) return;
++    const uint32_t seq = ld_relaxed_gpu(counters + P2P_K_EPOCH) + 1u;
++    const uint32_t slot = seq & 1u;
++    const int at = blockIdx.x * blockDim.x + tid, stride = gridDim.x * blockDim.x;
++
++    uint4* peer_slot = reinterpret_cast<uint4*>(peer_recv + (long long)slot * slot_bytes);
++    for (int i = at; i < packs; i += stride) st_relaxed_sys4(peer_slot + i, in[i]);
++
++    p2p_signal_and_wait(tid, seq, slot, local_flags, peer_flags, stage, counters, spin_limit);
++
++    if (ld_relaxed_gpu(counters + P2P_K_POISON) == 0u) {
++        uint4* own_out = out + (long long)rank * packs;
++        uint4* peer_out = out + (long long)(1 - rank) * packs;
++        const uint4* local_slot = reinterpret_cast<const uint4*>(local_recv + (long long)slot * slot_bytes);
++        const bool copy_self = (own_out != in);
++        for (int i = at; i < packs; i += stride) {
++            if (copy_self) own_out[i] = in[i];
++            peer_out[i] = ld_relaxed_sys4(local_slot + i);
++        }
++    }
++    p2p_finish(tid, seq, tail, counters);
++}
++
++extern "C" __global__ void __launch_bounds__(512) p2p_allreduce_bf16(
++    const uint4* __restrict__ in, uint4* __restrict__ out, int packs, int rank,
++    char* local_recv, char* local_send, char* local_flags, char* peer_recv, char* peer_flags,
++    long long slot_bytes, uint32_t* counters, int klass, uint32_t spin_limit) {
++    (void)local_send;
++    const int tid = threadIdx.x;
++    uint32_t* stage = counters + 2 + klass;
++    uint32_t* tail = counters + 2 + P2P_K_CLASSES + klass;
++    if (ld_relaxed_gpu(counters + P2P_K_POISON) != 0u) return;
++    const uint32_t seq = ld_relaxed_gpu(counters + P2P_K_EPOCH) + 1u;
++    const uint32_t slot = seq & 1u;
++    const int at = blockIdx.x * blockDim.x + tid, stride = gridDim.x * blockDim.x;
++
++    uint4* peer_slot = reinterpret_cast<uint4*>(peer_recv + (long long)slot * slot_bytes);
++    for (int i = at; i < packs; i += stride) st_relaxed_sys4(peer_slot + i, in[i]);
++
++    p2p_signal_and_wait(tid, seq, slot, local_flags, peer_flags, stage, counters, spin_limit);
++
++    if (ld_relaxed_gpu(counters + P2P_K_POISON) == 0u) {
++        const uint4* local_slot = reinterpret_cast<const uint4*>(local_recv + (long long)slot * slot_bytes);
++        for (int i = at; i < packs; i += stride) {
++            out[i] = sum_bf16x8_2rank(in[i], ld_relaxed_sys4(local_slot + i), rank);
++        }
++    }
++    p2p_finish(tid, seq, tail, counters);
++}
++
++extern "C" __global__ void __launch_bounds__(512) p2p_allreduce_f32_to_bf16(
++    const float4* __restrict__ in, uint4* __restrict__ out, int packs, int rank,
++    char* local_recv, char* local_send, char* local_flags, char* peer_recv, char* peer_flags,
++    long long slot_bytes, uint32_t* counters, int klass, uint32_t spin_limit) {
++    const int tid = threadIdx.x;
++    uint32_t* stage = counters + 2 + klass;
++    uint32_t* tail = counters + 2 + P2P_K_CLASSES + klass;
++    if (ld_relaxed_gpu(counters + P2P_K_POISON) != 0u) return;
++    const uint32_t seq = ld_relaxed_gpu(counters + P2P_K_EPOCH) + 1u;
++    const uint32_t slot = seq & 1u;
++    const int at = blockIdx.x * blockDim.x + tid, stride = gridDim.x * blockDim.x;
++
++    uint4* peer_slot = reinterpret_cast<uint4*>(peer_recv + (long long)slot * slot_bytes);
++    uint4* mine_slot = reinterpret_cast<uint4*>(local_send + (long long)slot * slot_bytes);
++    for (int i = at; i < packs; i += stride) {
++        const uint4 v = f32x8_to_bf16x8(in[2 * i], in[2 * i + 1]);
++        mine_slot[i] = v;
++        st_relaxed_sys4(peer_slot + i, v);
++    }
++
++    p2p_signal_and_wait(tid, seq, slot, local_flags, peer_flags, stage, counters, spin_limit);
++
++    if (ld_relaxed_gpu(counters + P2P_K_POISON) == 0u) {
++        const uint4* local_slot = reinterpret_cast<const uint4*>(local_recv + (long long)slot * slot_bytes);
++        for (int i = at; i < packs; i += stride) {
++            out[i] = sum_bf16x8_2rank(mine_slot[i], ld_relaxed_sys4(local_slot + i), rank);
++        }
++    }
++    p2p_finish(tid, seq, tail, counters);
++}
+diff --git a/zig/src/cuda/abi.zig b/zig/src/cuda/abi.zig
+index 4ee20c1..b0c7bec 100644
+--- a/zig/src/cuda/abi.zig
++++ b/zig/src/cuda/abi.zig
+@@ -71,6 +71,9 @@ pub const cluster_scheduling_spread: c_int = 1;
+ pub const Dim3 = extern struct { x: c_uint = 1, y: c_uint = 1, z: c_uint = 1 };
+ 
+ /// CUDA_MEMCPY2D for device addresses (type 2): `height` rows of `width` bytes, each side's rows its pitch apart.
++pub const IpcMemHandle = extern struct { reserved: [64]u8 };
++pub const ipc_mem_lazy_enable_peer_access: c_uint = 1;
++
+ pub const Memcpy2D = extern struct {
+     src_x: usize = 0,
+     src_y: usize = 0,
+@@ -189,6 +192,9 @@ pub const Api = struct {
+     cuMemGetInfo_v2: *const fn (*usize, *usize) callconv(.c) R,
+     cuMemAlloc_v2: *const fn (*DevicePtr, usize) callconv(.c) R,
+     cuMemFree_v2: *const fn (DevicePtr) callconv(.c) R,
++    cuIpcGetMemHandle: *const fn (*IpcMemHandle, DevicePtr) callconv(.c) R,
++    cuIpcOpenMemHandle_v2: *const fn (*DevicePtr, IpcMemHandle, c_uint) callconv(.c) R,
++    cuIpcCloseMemHandle: *const fn (DevicePtr) callconv(.c) R,
+     cuMemHostAlloc: *const fn (*Ptr, usize, c_uint) callconv(.c) R,
+     cuMemHostGetDevicePointer_v2: *const fn (*DevicePtr, Ptr, c_uint) callconv(.c) R,
+     cuMemFreeHost: *const fn (Ptr) callconv(.c) R,
+diff --git a/zig/src/cuda/p2p.zig b/zig/src/cuda/p2p.zig
+new file mode 100644
+index 0000000..e408054
+--- /dev/null
++++ b/zig/src/cuda/p2p.zig
+@@ -0,0 +1,188 @@
++//! Single-host 2-rank direct CUDA P2P IPC all-gather and 1-round BF16 all-reduce via cuIpcOpenMemHandle.
++
++const std = @import("std");
++const abi = @import("abi.zig");
++const Driver = @import("driver.zig").Driver;
++const memory = @import("memory.zig");
++const Module = @import("module.zig").Module;
++const Function = @import("module.zig").Function;
++const launch = @import("launch.zig");
++const tp_group = @import("tp_group.zig");
++const Stream = @import("stream.zig").Stream;
++const kernels = @import("kernels.zig");
++
++const threads = 512;
++const max_blocks = 32; // grid classes 1, 2, 4, 8, 16, 32 (up to 16,384 threads for full PCIe Gen5 prefill saturation)
++const classes = 6;
++const flag_stride = 128;
++const spin_limit: u32 = 200_000_000;
++
++pub const Error = error{ P2pTimedOut, Misaligned };
++
++/// TF_P2P for `world` ranks: default on at 2 ranks (single-host IPC probe decides if peers share a host); 0 disables.
++pub fn wanted(world: usize) bool {
++    if (world != 2) return false;
++    return @import("sys").environment.read(bool, "TF_P2P", true) catch true;
++}
++
++const Handshake = extern struct {
++    ok: u32,
++    _pad: u32 = 0,
++    cap: u64,
++    handle: abi.IpcMemHandle,
++};
++
++pub const Gather = struct {
++    gpa: std.mem.Allocator,
++    d: *const Driver,
++    rank: u32,
++    max_bytes: usize,
++    slot_bytes: usize,
++    local_buf: memory.DeviceBuffer,
++    peer_base: abi.DevicePtr,
++    counters: memory.DeviceBuffer,
++    module: Module,
++    f_gather: Function,
++    f_ar_bf16: Function,
++    f_ar_f32_bf16: Function,
++    gathers: u64 = 0,
++
++    pub fn init(gpa: std.mem.Allocator, d: *const Driver, group: *const tp_group.Group, s: Stream, want: bool, max_bytes: usize) !?*Gather {
++        if (!want or group.world != 2 or !kernels.available or max_bytes == 0) {
++            // Still participate in no-op if want is uniform; caller only invokes when world == 2.
++            return null;
++        }
++        const slot_bytes = std.mem.alignForward(usize, max_bytes, 4096);
++        const total_bytes = 4 * slot_bytes + 4 * flag_stride;
++        var local_buf = memory.DeviceBuffer.alloc(d, total_bytes) catch {
++            var all_h: [2]Handshake = undefined;
++            const bad: Handshake = .{ .ok = 0, .cap = 0, .handle = .{ .reserved = @splat(0) } };
++            try group.gather(Handshake, d, s, bad, &all_h);
++            return null;
++        };
++        errdefer local_buf.free();
++        try d.check(d.api.cuMemsetD8_v2(local_buf.ptr, 0, total_bytes), "cuMemsetD8_v2(p2p)");
++
++        var my_handle: abi.IpcMemHandle = .{ .reserved = @splat(0) };
++        const got_handle = d.api.cuIpcGetMemHandle(&my_handle, local_buf.ptr) == abi.success;
++        const mine: Handshake = .{
++            .ok = @intFromBool(got_handle),
++            .cap = @intCast(max_bytes),
++            .handle = my_handle,
++        };
++        var all_h: [2]Handshake = undefined;
++        try group.gather(Handshake, d, s, mine, &all_h);
++        if (all_h[0].ok == 0 or all_h[1].ok == 0) {
++            if (group.rank == 0) std.log.info("P2P IPC: handle export unavailable on a rank; keeping NCCL", .{});
++            local_buf.free();
++            return null;
++        }
++
++        const peer_rank: usize = 1 - group.rank;
++        var peer_base: abi.DevicePtr = 0;
++        const open_rc = d.api.cuIpcOpenMemHandle_v2(&peer_base, all_h[peer_rank].handle, abi.ipc_mem_lazy_enable_peer_access);
++        const opened: u32 = @intFromBool(open_rc == abi.success and peer_base != 0);
++        var all_open: [2]u32 = undefined;
++        try group.gather(u32, d, s, opened, &all_open);
++        if (all_open[0] == 0 or all_open[1] == 0) {
++            if (opened == 1) _ = d.api.cuIpcCloseMemHandle(peer_base);
++            if (group.rank == 0) std.log.info("P2P IPC: direct peer mapping unavailable (code {d}); keeping NCCL", .{open_rc});
++            local_buf.free();
++            return null;
++        }
++        errdefer _ = d.api.cuIpcCloseMemHandle(peer_base);
++
++        const counter_bytes = (2 + 2 * classes) * 4;
++        var counters = try memory.DeviceBuffer.alloc(d, counter_bytes);
++        errdefer counters.free();
++        try d.check(d.api.cuMemsetD8_v2(counters.ptr, 0, counter_bytes), "cuMemsetD8_v2(p2p_counters)");
++
++        var module = try Module.load(d, kernels.roce_gather);
++        errdefer module.unload();
++        const f_gather = try module.function("p2p_gather");
++        const f_ar_bf16 = try module.function("p2p_allreduce_bf16");
++        const f_ar_f32_bf16 = try module.function("p2p_allreduce_f32_to_bf16");
++
++        const agreed_cap: usize = @intCast(@min(all_h[0].cap, all_h[1].cap));
++        const g = try gpa.create(Gather);
++        g.* = .{
++            .gpa = gpa,
++            .d = d,
++            .rank = @intCast(group.rank),
++            .max_bytes = agreed_cap,
++            .slot_bytes = slot_bytes,
++            .local_buf = local_buf,
++            .peer_base = peer_base,
++            .counters = counters,
++            .module = module,
++            .f_gather = f_gather,
++            .f_ar_bf16 = f_ar_bf16,
++            .f_ar_f32_bf16 = f_ar_f32_bf16,
++        };
++        if (group.rank == 0) {
++            std.log.info("P2P IPC all-gather/all-reduce: 2 ranks, up to {d} KiB/rank ({d:.2} MiB buffer/rank, direct PCIe GPU-to-GPU, 1-round BF16)", .{
++                agreed_cap / 1024,
++                @as(f64, @floatFromInt(total_bytes)) / (1024.0 * 1024.0),
++            });
++        }
++        return g;
++    }
++
++    pub fn fits(g: *const Gather, bytes: usize) bool {
++        return bytes > 0 and bytes <= g.max_bytes and bytes % 16 == 0;
++    }
++
++    pub fn gather(g: *Gather, stream: abi.Stream, send: abi.DevicePtr, recv: abi.DevicePtr, bytes: usize) !void {
++        return g.launchOp(g.f_gather, stream, send, recv, bytes);
++    }
++
++    pub fn allReduceBf16(g: *Gather, stream: abi.Stream, in: abi.DevicePtr, out: abi.DevicePtr, bytes: usize) !void {
++        return g.launchOp(g.f_ar_bf16, stream, in, out, bytes);
++    }
++
++    pub fn allReduceF32ToBf16(g: *Gather, stream: abi.Stream, in: abi.DevicePtr, out: abi.DevicePtr, bf16_bytes: usize) !void {
++        return g.launchOp(g.f_ar_f32_bf16, stream, in, out, bf16_bytes);
++    }
++
++    fn launchOp(g: *Gather, func: Function, stream: abi.Stream, send: abi.DevicePtr, recv: abi.DevicePtr, bytes: usize) !void {
++        if (send % 16 != 0 or recv % 16 != 0) return error.Misaligned;
++        const packs = bytes / 16;
++        const need = @max(1, std.math.divCeil(usize, packs, 2 * threads) catch unreachable);
++        const grid: u32 = @intCast(@min(std.math.ceilPowerOfTwo(usize, need) catch max_blocks, max_blocks));
++        const klass: i32 = @intCast(std.math.log2_int(u32, grid));
++        const lbase = g.local_buf.ptr;
++        const pbase = g.peer_base;
++        const sb = g.slot_bytes;
++        var a: launch.Args = .{};
++        a.add(send);
++        a.add(recv);
++        a.add(@as(i32, @intCast(packs)));
++        a.add(@as(i32, @intCast(g.rank)));
++        a.add(lbase); // local_recv
++        a.add(lbase + 2 * sb); // local_send
++        a.add(lbase + 4 * sb); // local_flags
++        a.add(pbase); // peer_recv
++        a.add(pbase + 4 * sb); // peer_flags
++        a.add(@as(i64, @intCast(sb)));
++        a.add(g.counters.ptr);
++        a.add(klass);
++        a.add(spin_limit);
++        try launch.launch(func, .{ .grid = .{ .x = grid }, .block = .{ .x = threads } }, .{ .handle = stream, .d = g.d }, &a);
++        g.gathers += 1;
++    }
++
++    pub fn check(g: *Gather) !void {
++        if (g.gathers == 0) return;
++        var poison: u32 = 0;
++        try g.d.check(g.d.api.cuMemcpyDtoH_v2(&poison, g.counters.ptr + 4, 4), "cuMemcpyDtoH_v2(p2p_poison)");
++        if (poison != 0) return error.P2pTimedOut;
++    }
++
++    pub fn deinit(g: *Gather) void {
++        _ = g.d.api.cuIpcCloseMemHandle(g.peer_base);
++        g.local_buf.free();
++        g.counters.free();
++        g.module.unload();
++        g.gpa.destroy(g);
++    }
++};
+diff --git a/zig/src/cuda/tp_group.zig b/zig/src/cuda/tp_group.zig
+index d0d405f..3018d71 100644
+--- a/zig/src/cuda/tp_group.zig
++++ b/zig/src/cuda/tp_group.zig
+@@ -5,6 +5,7 @@ const driver = @import("driver.zig");
+ const stream_ = @import("stream.zig");
+ const memory = @import("memory.zig");
+ const roce = @import("roce.zig");
++const p2p_comm = @import("p2p.zig");
+ const p2p_report = @import("p2p_report.zig");
+ const abi = @import("abi.zig");
+ 
+@@ -27,6 +28,7 @@ pub const Group = struct {
+     world: usize,
+     aborted: std.atomic.Value(bool) = .init(false),
+     fast: ?*roce.Gather = null, // the ranks' small all-gathers by RoCE writes (openRoce), when every rank brought it up
++    p2p: ?*p2p_comm.Gather = null, // single-host 2-rank direct CUDA P2P IPC all-gather/all-reduce (TF_P2P)
+     multi: ?Multi = null, // three ranks or more: small all-gathers on a borrowed wire, set once every rank's probe agreed
+ 
+     /// Rank `rank` of `world` (NCCL opened at run time; NCCL_COMM_ID names rank 0's address, every rank the same).
+@@ -57,6 +59,8 @@ pub const Group = struct {
+     fn closeWires(g: *Group) void {
+         if (g.fast) |f| f.deinit();
+         g.fast = null;
++        if (g.p2p) |p| p.deinit();
++        g.p2p = null;
+         if (g.multi) |m| m.deinit(m.ctx);
+         g.multi = null;
+     }
+@@ -79,17 +83,22 @@ pub const Group = struct {
+             return;
+         }
+         g.fast = try roce.Gather.init(gpa, io, d, g, s, roce.wanted(g.world), max_bytes);
++        if (g.fast == null and g.world == 2 and g.p2p == null) {
++            g.p2p = try p2p_comm.Gather.init(gpa, d, g, s, p2p_comm.wanted(g.world), max_bytes);
++        }
+     }
+ 
+     /// A failed RoCE gather's error (its rows hold nothing valid): call it after a synchronize that reads a gather.
+     pub fn check(g: *const Group) !void {
+         if (g.fast) |f| try f.check();
++        if (g.p2p) |p| try p.check();
+         if (g.multi) |m| try m.check(m.ctx);
+     }
+ 
+     /// `bytes` at `mine` from every rank into `all` in rank order (world * bytes there), on `s`.
+     pub fn allGather(g: *const Group, s: Stream, mine: u64, all: u64, bytes: usize) !void {
+         if (g.fast) |f| if (f.fits(bytes)) return f.gather(s.handle, mine, all, bytes);
++        if (g.p2p) |p| if (p.fits(bytes)) return p.gather(s.handle, mine, all, bytes);
+         if (g.multi) |m| if (m.fits(m.ctx, bytes)) return m.gather(m.ctx, s.handle, mine, all, bytes);
+         try g.call(g.lib.api.ncclAllGather(mine, all, bytes, .u8, g.comm, s.handle), "ncclAllGather");
+     }
+@@ -97,17 +106,20 @@ pub const Group = struct {
+     /// Whether one-round BF16 RoCE all-reduce of `bf16_bytes` is available on this group.
+     pub fn canRoceAllReduce(g: *const Group, bf16_bytes: usize) bool {
+         if (g.fast) |f| return f.fits(bf16_bytes);
++        if (g.p2p) |p| return p.fits(bf16_bytes);
+         return false;
+     }
+ 
+-    /// One-round BF16 RoCE all-reduce of `bf16_bytes` from `in` into `out` (may alias), on `s`.
++    /// One-round BF16 all-reduce (RoCE or P2P IPC) of `bf16_bytes` from `in` into `out` (may alias), on `s`.
+     pub fn allReduceBf16(g: *const Group, s: Stream, in: u64, out: u64, bf16_bytes: usize) !void {
+-        return g.fast.?.allReduceBf16(s.handle, in, out, bf16_bytes);
++        if (g.fast) |f| return f.allReduceBf16(s.handle, in, out, bf16_bytes);
++        return g.p2p.?.allReduceBf16(s.handle, in, out, bf16_bytes);
+     }
+ 
+-    /// One-round FP32->BF16 RoCE all-reduce of `2 * bf16_bytes` FP32 at `in` into `bf16_bytes` BF16 at `out`, on `s`.
++    /// One-round FP32->BF16 all-reduce (RoCE or P2P IPC) of `in` into `bf16_bytes` BF16 at `out`, on `s`.
+     pub fn allReduceF32ToBf16(g: *const Group, s: Stream, in: u64, out: u64, bf16_bytes: usize) !void {
+-        return g.fast.?.allReduceF32ToBf16(s.handle, in, out, bf16_bytes);
++        if (g.fast) |f| return f.allReduceF32ToBf16(s.handle, in, out, bf16_bytes);
++        return g.p2p.?.allReduceF32ToBf16(s.handle, in, out, bf16_bytes);
+     }
+ 
+     /// A call's result: once the group is aborted, a failure ends as Aborted, not at lib.check's fatal stop.
+diff --git a/zig/src/platform/environment.zig b/zig/src/platform/environment.zig
+index aaa8642..d3c7e95 100644
+--- a/zig/src/platform/environment.zig
++++ b/zig/src/platform/environment.zig
+@@ -106,6 +106,7 @@ pub const rules = [_]Rule{
+     .{ .name = "TENSORFOLD_LFM2_KV_PAGES", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (unset leases pool pages)" },
+     .{ .name = "TENSORFOLD_LFM3_KV_PAGES", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (unset leases pool pages)" },
+     .{ .name = "TENSORFOLD_UNIFIED_HOST_COUNTS", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (an integrated GPU on Linux: 1 counts /proc/meminfo, 0 the CUDA pool)" },
++    .{ .name = "TF_P2P", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (1 at two ranks without RoCE: single-host direct CUDA P2P IPC all-gather & 1-round BF16 all-reduce via cuIpcOpenMemHandle; 0 keeps NCCL; unset or blank is 1)" },
+     .{ .name = "TF_ROCE_GID_INDEX", .scope = .cuda, .kind = .u32, .forms = "a whole GID index from 0 to 2147483647" },
+     .{ .name = "TF_ROCE_PIN", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (1 on Linux: pin the RoCE proxy thread to a highest-capacity CPU core at normal priority; unset or blank is 1)" },
+     .{ .name = "TF_ROCE_CPU", .scope = .cuda, .kind = .u32, .forms = "explicit Linux CPU index to pin the RoCE proxy thread to (overrides auto highest-capacity core selection)" },
+-- 
+2.43.0
+

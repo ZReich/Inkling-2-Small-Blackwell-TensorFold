@@ -1,0 +1,101 @@
+diff --git a/zig/kernels/cuda/inkling2/ops.cu b/zig/kernels/cuda/inkling2/ops.cu
+index 909493c..b2c394e 100644
+--- a/zig/kernels/cuda/inkling2/ops.cu
++++ b/zig/kernels/cuda/inkling2/ops.cu
+@@ -1492,10 +1492,10 @@ __device__ __forceinline__ void q8_mma16816(float (&d)[4], uint32_t a0, uint32_t
+ #endif
+ }
+ 
+-template <bool OUT_BF16>
++template <bool OUT_BF16, bool CAP = false>
+ __device__ __forceinline__ void q8TcCore(const uint16_t* __restrict__ x, const int8_t* __restrict__ W,
+                                          const float* __restrict__ scale, void* __restrict__ out,
+-                                         int rows, int J, int C, int c0) {
++                                         int rows, int J, int C, int c0, float cap = 0.0f) {
+     constexpr int WK = 8, NT = 2;
+     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+     const int g = lane >> 2, t = lane & 3;
+@@ -1566,6 +1566,8 @@ __device__ __forceinline__ void q8TcCore(const uint16_t* __restrict__ x, const i
+         for (int w = 1; w < WK; ++w) sum += red[w][r][col_local];
+         if constexpr (OUT_BF16)
+             static_cast<uint16_t*>(out)[static_cast<size_t>(r) * J + col] = tobf(sum);
++        else if constexpr (CAP)
++            static_cast<float*>(out)[static_cast<size_t>(r) * J + col] = tanhf(sum / cap) * cap;
+         else
+             static_cast<float*>(out)[static_cast<size_t>(r) * J + col] = sum;
+     }
+@@ -1587,7 +1589,16 @@ extern "C" __global__ void __launch_bounds__(256) tf_ink2_q8_tc_f32(const uint16
+                                                                     void* __restrict__ out,
+                                                                     int rows, int J, int C) {
+     tf_pdl::enter();
+-    q8TcCore<false>(x, W, scale, out, rows, J, C, static_cast<int>(blockIdx.x) * 16);
++    q8TcCore<false, false>(x, W, scale, out, rows, J, C, static_cast<int>(blockIdx.x) * 16);
++}
++
++extern "C" __global__ void __launch_bounds__(256) tf_ink2_q8_tc_f32_cap(const uint16_t* __restrict__ x,
++                                                                        const int8_t* __restrict__ W,
++                                                                        const float* __restrict__ scale,
++                                                                        void* __restrict__ out,
++                                                                        int rows, int J, int C, float cap) {
++    tf_pdl::enter();
++    q8TcCore<false, true>(x, W, scale, out, rows, J, C, static_cast<int>(blockIdx.x) * 16, cap);
+ }
+ 
+ extern "C" __global__ void __launch_bounds__(256) tf_ink2_q8_tc_set(const Q8Set a) {
+diff --git a/zig/src/families/inkling2/forward.zig b/zig/src/families/inkling2/forward.zig
+index 81d422b..0677212 100644
+--- a/zig/src/families/inkling2/forward.zig
++++ b/zig/src/families/inkling2/forward.zig
+@@ -1309,8 +1309,13 @@ pub const Forward = struct {
+         const hr: usize = if (f.last_logits) n - 1 else 0; // rows before hr keep no logits
+         // the kept rows' logits from row 0 (a prompt chunk's last row at row 0: its buffer holds one row)
+         if ((n - hr) * nv * 4 > b.logits.len) return error.Inkling2Logits;
+-        try f.dense(f.w.head, b.normed + hr * h * 2, n - hr, b.logits.ptr, .f32);
+-        try ops.softcap(k, s, b.logits.ptr, (n - hr) * nv, c.logit_softcap);
++        const n_head = n - hr;
++        if (k.q8_tc and n_head <= ops.fp8_rows_max and f.w.head == .q8) {
++            try ops.q8dotCap(k, s, b.normed + hr * h * 2, f.w.head.q8, b.logits.ptr, n_head, c.logit_softcap);
++        } else {
++            try f.dense(f.w.head, b.normed + hr * h * 2, n_head, b.logits.ptr, .f32);
++            try ops.softcap(k, s, b.logits.ptr, n_head * nv, c.logit_softcap);
++        }
+     }
+ };
+ 
+diff --git a/zig/src/families/inkling2/ops.zig b/zig/src/families/inkling2/ops.zig
+index f001705..73b10f7 100644
+--- a/zig/src/families/inkling2/ops.zig
++++ b/zig/src/families/inkling2/ops.zig
+@@ -97,6 +97,7 @@ pub const Kernels = struct {
+     q8_tc: bool, // TF_INKLING2_Q8_TC (default on, sm_80+): single-pass Tensor Core int8 GEMM for 1..16 rows
+     q8_tc_bf16: cuda.Function,
+     q8_tc_f32: cuda.Function,
++    q8_tc_f32_cap: cuda.Function,
+     q8_tc_set: cuda.Function,
+     q8_fixed: ?[12]cuda.Function = null, // TF_INKLING2_Q8_FIXED: r8_c2 at 5..8 rows, r16_c2 at 9..16, rows fixed
+     q8_dense_x: ?cuda.Function = null, // TF_INKLING2_Q8_DENSE_X: r4_c2 with full block rows on the fixed-count body
+@@ -172,6 +173,7 @@ pub const Kernels = struct {
+             .q8_tc = try @import("sys").environment.read(bool, "TF_INKLING2_Q8_TC", true) and try d.currentCapability() >= 80,
+             .q8_tc_bf16 = try mod.function("tf_ink2_q8_tc_bf16"),
+             .q8_tc_f32 = try mod.function("tf_ink2_q8_tc_f32"),
++            .q8_tc_f32_cap = try mod.function("tf_ink2_q8_tc_f32_cap"),
+             .q8_tc_set = try mod.function("tf_ink2_q8_tc_set"),
+             .q8_merge = try @import("sys").environment.read(bool, "TF_INKLING2_Q8_MERGE", true),
+             .route = try mod.function("tf_ink2_route"),
+@@ -386,6 +388,16 @@ pub fn q8TcSet(k: *const Kernels, s: cuda.Stream, rows: usize, calls: []const Q8
+     try goDep(k, k.q8_tc_set, s, .{ .x = blocks, .y = 1 }, 256, &a);
+ }
+ 
++/// Fused Q8 Tensor Core FP32 GEMM + logit softcap (tanh(x / cap) * cap) for 1..16 rows (eliminates tf_ink2_softcap).
++pub fn q8dotCap(k: *const Kernels, s: cuda.Stream, x: u64, w: Q8Linear, out: u64, rows: usize, cap: f32) !void {
++    if (rows == 0 or rows > fp8_rows_max or w.k % q8_group != 0) return error.Inkling2Fp8Rows;
++    var a: cuda.Args = .{};
++    for ([_]u64{ x, w.codes, w.scale, out }) |v| a.add(v);
++    for ([_]i32{ int(rows), int(w.n), int(w.k) }) |v| a.add(v);
++    a.add(cap);
++    try goDep(k, k.q8_tc_f32_cap, s, .{ .x = @intCast((w.n + 15) / 16), .y = 1 }, 256, &a);
++}
++
+ pub fn q8dot(k: *const Kernels, s: cuda.Stream, x: u64, w: Q8Linear, out: u64, rows: usize, out_bf16: bool, sigmoid: bool) !void {
+     if (rows == 0 or rows > fp8_rows_max or w.k % q8_group != 0) return error.Inkling2Fp8Rows;
+     if (k.q8_tc and !sigmoid) {

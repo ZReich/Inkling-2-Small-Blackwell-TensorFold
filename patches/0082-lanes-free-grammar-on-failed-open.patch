@@ -1,0 +1,51 @@
+From e86acb43a030e38c1c04b05c1bccc2df9cab64ce Mon Sep 17 00:00:00 2001
+From: MiaAI-Lab <MiaAI-Lab@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 08:51:08 +0200
+Subject: [PATCH] 0082: free reply grammar when stream fails to start (from GLM
+ 0093 / Mini 0017)
+
+---
+ zig/src/core/lane_stream.zig | 13 ++++++++-----
+ 1 file changed, 8 insertions(+), 5 deletions(-)
+
+diff --git a/zig/src/core/lane_stream.zig b/zig/src/core/lane_stream.zig
+index 962426a..b9c188c 100644
+--- a/zig/src/core/lane_stream.zig
++++ b/zig/src/core/lane_stream.zig
+@@ -32,6 +32,12 @@ pub fn open(h: *LaneHost, job: *Job) bool {
+         job.custom = ps.make(ps.ctx, h.gpa, r.prompt, r.eos) catch return !h.drop(job, "the drafter could not start");
+     } else job.proposer = lanes.SuffixLookup.init(h.gpa, .{ .min_match = h.min_match }) catch return !h.drop(job, "the drafter could not start");
+     const recall = recalls.reader(h, job);
++    // Ours until Stream.init succeeds: the stream only borrows it, and a stream that never starts never frees it.
++    const reply_grammar = if (r.structure) |st| h.constraint(st) catch |e| {
++        freeProposer(h, job);
++        recalls.release(job);
++        return !h.drop(job, if (e == error.OutOfMemory) "out of memory" else "the reply's grammar could not start (xgrammar)");
++    } else null;
+     job.stream = lanes.Stream.init(h.gpa, .{
+         .id = "request",
+         .prompt = r.prompt,
+@@ -60,11 +66,7 @@ pub fn open(h: *LaneHost, job: *Job) bool {
+         .history_len = r.history_len,
+         .shared_prefixes = r.shared_prefixes,
+         .reuse = reuse,
+-        .grammar = if (r.structure) |st| h.constraint(st) catch |e| {
+-            freeProposer(h, job);
+-            recalls.release(job);
+-            return !h.drop(job, if (e == error.OutOfMemory) "out of memory" else "the reply's grammar could not start (xgrammar)");
+-        } else null,
++        .grammar = reply_grammar,
+         .decode_spans = h.spans(r),
+         .decide = r.decide,
+         .untaught = r.untaught,
+@@ -75,6 +77,7 @@ pub fn open(h: *LaneHost, job: *Job) bool {
+     }) catch {
+         freeProposer(h, job);
+         recalls.release(job);
++        if (reply_grammar) |g| g.deinit(h.gpa);
+         return !h.drop(job, "out of memory");
+     };
+     job.started = true;
+-- 
+2.43.0
+

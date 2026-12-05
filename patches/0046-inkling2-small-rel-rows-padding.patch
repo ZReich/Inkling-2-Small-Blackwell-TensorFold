@@ -1,0 +1,41 @@
+From 9162f32f107514d94fb889e4a2ba002597cc11e2 Mon Sep 17 00:00:00 2001
+From: MiaAI-Lab <MiaAI-Lab@users.noreply.github.com>
+Date: Tue, 1 Dec 2026 05:23:43 +0200
+Subject: [PATCH] 0046: inkling2-small: conflict-free rel rows in
+ tf_ink2_attn_db4r's bias phase
+
+The fused bias phase (0031) reads rs[bp][j] for a warp's 16 query pairs at once; 16-half rows (8 words) put them in
+4 banks, a 4-way conflict. 18-half rows (9 words) put them in 16 banks. Layout only: the same values, FFMAs and bf16
+round. tools/wave2_exact rel (spark5): 14 of 14 checks byte-equal; attn_db4r at 4,096 rows 4,402 -> 4,160 us (@0),
+5,176 -> 4,917 us (@4096), 5,196 -> 4,902 us (ring wrap). Only tf_ink2_attn_db4r's SASS changes.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ zig/kernels/cuda/inkling2/attention.cu | 4 ++--
+ 1 file changed, 2 insertions(+), 2 deletions(-)
+
+diff --git a/zig/kernels/cuda/inkling2/attention.cu b/zig/kernels/cuda/inkling2/attention.cu
+index 254b010..978be46 100644
+--- a/zig/kernels/cuda/inkling2/attention.cu
++++ b/zig/kernels/cuda/inkling2/attention.cu
+@@ -355,7 +355,7 @@ __device__ __forceinline__ void attnTile(const uint16_t* q, const uint16_t* kc,
+                                          const __half* ksc4 = nullptr,
+                                          const __half* vsc4 = nullptr,
+                                          const uint16_t* rel = nullptr, const uint16_t* proj = nullptr,
+-                                         uint16_t (*rs)[kRel] = nullptr, uint16_t (*ps)[kRelSpan] = nullptr,
++                                         uint16_t (*rs)[kRel + 2] = nullptr, uint16_t (*ps)[kRelSpan] = nullptr,
+                                          uint16_t (*bs)[kKeys + 2] = nullptr) {
+     const int2 tile = tiles[blockIdx.x];
+     const Seg s = segs[tile.x];
+@@ -765,7 +765,7 @@ extern "C" __global__ void __launch_bounds__(128)
+     tf_pdl::enter();
+     __shared__ __align__(16) uint16_t ks[kKeys * kPad];
+     __shared__ __align__(16) uint16_t vs[kKeys * kPad];
+-    __shared__ uint16_t rs[kKeys][kRel];
++    __shared__ uint16_t rs[kKeys][kRel + 2];   // 9-word rows: a warp's 16 query pairs read 16 banks in the bias phase
+     __shared__ uint16_t ps[kRel][kRelSpan];
+     __shared__ uint16_t bs[kKeys][kKeys + 2];
+     attnTile<false, false, true, true, true>(q, kc, vc, tab, segs, tiles, part_o, part_ml, heads, kv_heads, ring, window,
+-- 
+2.43.0
+

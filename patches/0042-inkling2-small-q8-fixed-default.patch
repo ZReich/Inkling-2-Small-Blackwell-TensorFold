@@ -1,0 +1,43 @@
+From c9399635a2871a0b5e032a584ed8ed51e7464bd0 Mon Sep 17 00:00:00 2001
+From: MiaAI-Lab <MiaAI-Lab@users.noreply.github.com>
+Date: Tue, 1 Dec 2026 04:32:32 +0200
+Subject: [PATCH] 0042: inkling2-small: TF_INKLING2_Q8_FIXED defaults to 1
+
+One image (0001-0041), DRAFTS=1, two interleaved pairs off -> on: prose 35.91 -> 36.52 (+1.7%), code 47.37 ->
+48.05 (+1.4%), count 84.41 -> 86.06 (+2.0%), 2 streams 45.67 -> 46.70 (+2.3%). Token IDs equal.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ zig/src/families/inkling2/ops.zig | 2 +-
+ zig/src/platform/environment.zig  | 2 +-
+ 2 files changed, 2 insertions(+), 2 deletions(-)
+
+diff --git a/zig/src/families/inkling2/ops.zig b/zig/src/families/inkling2/ops.zig
+index 616fe28..3131e16 100644
+--- a/zig/src/families/inkling2/ops.zig
++++ b/zig/src/families/inkling2/ops.zig
+@@ -134,7 +134,7 @@ pub const Kernels = struct {
+             .fp8_rows = try mod.function("tf_ink2_fp8_rows"),
+             .q8_rows = try mod.function("tf_ink2_q8_rows"),
+             .q8_expand = try mod.function("tf_ink2_q8_expand"),
+-            .q8_fixed = if (try @import("sys").environment.read(bool, "TF_INKLING2_Q8_FIXED", false)) blk: {
++            .q8_fixed = if (try @import("sys").environment.read(bool, "TF_INKLING2_Q8_FIXED", true)) blk: {
+                 var f: [12]cuda.Function = undefined;
+                 inline for (0..4) |i| f[i] = try mod.function(std.fmt.comptimePrint("tf_ink2_q8dot_r8_c2_f{d}", .{i + 5}));
+                 inline for (0..8) |i| f[4 + i] = try mod.function(std.fmt.comptimePrint("tf_ink2_q8dot_r16_c2_f{d}", .{i + 9}));
+diff --git a/zig/src/platform/environment.zig b/zig/src/platform/environment.zig
+index baf292a..fe00d34 100644
+--- a/zig/src/platform/environment.zig
++++ b/zig/src/platform/environment.zig
+@@ -218,7 +218,7 @@ pub const rules = [_]Rule{
+     .{ .name = "TF_INKLING2_DOWN_FUSE", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: a tiled prompt experts call's down sums each row's 8 slots in its epilogue, completion counters a row and 256-column block, tf_exl3_slots_combine's order; the same bits; unset or blank is 1)" },
+     .{ .name = "TF_INKLING2_PROMPT_NB", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: the 64-member tiled prompt experts kernels with the item's 16-member block count fixed at compile time; the same bits; unset or blank is 1)" },
+     .{ .name = "TF_INKLING2_EXL3_NO_SLOT_ROWS", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: grouped expert calls with routing weights skip the dead fp32 slot-row stores of the down epilogue, tf_exl3_down_combine_nd; the same bits; unset or blank is 0)" },
+-    .{ .name = "TF_INKLING2_Q8_FIXED", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: head-sized int8 row dots at 5 to 16 rows take kernels with the row count fixed at compile time; the same bits; unset or blank is 0)" },
++    .{ .name = "TF_INKLING2_Q8_FIXED", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: head-sized int8 row dots at 5 to 16 rows take kernels with the row count fixed at compile time; the same bits; unset or blank is 1)" },
+     .{ .name = "TF_INKLING2_MOE_PIPE", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: at two ranks a prompt call's experts exchange runs in row chunks beside their slot combines, the same bits; unset or blank is 0)" },
+     .{ .name = "TF_INKLING2_ROW_REDUCE", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: a prompt call's ordered TP reduce gives each rank whole rows, no column split or join, the same bits; unset or blank is 1)" },
+     .{ .name = "TF_INKLING2_ROUTER_TILES2", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: prompt rows' router and conv-tap row dots take tf_ink2_rowdot_tiles2, the same bits; unset or blank is 1)" },
+-- 
+2.43.0
+

@@ -1,0 +1,512 @@
+From ec40b28529ad33b2c6244fdbb8e2d07056111570 Mon Sep 17 00:00:00 2001
+From: MiaAI-Lab <MiaAI-Lab@users.noreply.github.com>
+Date: Tue, 1 Dec 2026 19:00:42 +0200
+Subject: [PATCH] 0075: DSpark encodeBatch CUDA graph capture via EncodeMeta +
+ warm multi-batch timeBlock
+
+---
+ zig/kernels/cuda/inkling2/mtp.cu     | 148 ++++++++++++++++-
+ zig/src/families/inkling2/dspark.zig | 227 +++++++++++++++++++++++++--
+ zig/src/platform/environment.zig     |   1 +
+ 3 files changed, 364 insertions(+), 12 deletions(-)
+
+diff --git a/zig/kernels/cuda/inkling2/mtp.cu b/zig/kernels/cuda/inkling2/mtp.cu
+index c03954f..60a2dde 100644
+--- a/zig/kernels/cuda/inkling2/mtp.cu
++++ b/zig/kernels/cuda/inkling2/mtp.cu
+@@ -1169,7 +1169,7 @@ __device__ __forceinline__ void cp_wait() {
+ }
+ }  // namespace ink2s_tc
+ 
+-extern "C" __global__ void __launch_bounds__(96, 3) tf_ink2s_attn_tc(AttnArgs a) {
++__device__ __forceinline__ void attn_tc_impl(AttnArgs a) {
+     using namespace ink2s_tc;
+     constexpr int D = ink2s::kD;
+     constexpr int KT = 32;
+@@ -1341,6 +1341,10 @@ extern "C" __global__ void __launch_bounds__(96, 3) tf_ink2s_attn_tc(AttnArgs a)
+     }
+ }
+ 
++extern "C" __global__ void __launch_bounds__(96, 3) tf_ink2s_attn_tc(AttnArgs a) {
++    attn_tc_impl(a);
++}
++
+ // Fused DSpark vocab8 + pick_part + lse_part: computes softcapped logits over 1024-token chunks per block for up to
+ // 4 held streams without writing x.logits to DRAM, reducing each block's (best_val, best_id) into picks[st * parts + b]
+ // and (when sums != nullptr) online LSE denominator into sums[st * parts + b]. Grid (parts, 1), 256 threads (8 warps).
+@@ -1858,7 +1862,7 @@ extern "C" __global__ void __launch_bounds__(128) tf_ink2s_block_qkv_fp8(
+     }
+ }
+ 
+-extern "C" __global__ void __launch_bounds__(96, 3) tf_ink2s_attn_tc_fp8(AttnArgs a) {
++__device__ __forceinline__ void attn_tc_fp8_impl(AttnArgs a) {
+     using namespace ink2s_tc;
+     constexpr int D = ink2s::kD;
+     constexpr int KT = 32;
+@@ -2026,3 +2030,143 @@ extern "C" __global__ void __launch_bounds__(96, 3) tf_ink2s_attn_tc_fp8(AttnArg
+         if (t == 0) { a.pml[rh1 * 2] = m1; a.pml[rh1 * 2 + 1] = l1; }
+     }
+ }
++
++
++extern "C" __global__ void __launch_bounds__(96, 3) tf_ink2s_attn_tc_fp8(AttnArgs a) {
++    attn_tc_fp8_impl(a);
++}
++
++// ---- Wave A2a: metadata-driven DSpark encodeBatch kernels for CUDA graph capture ------------------------------------
++
++struct EncodeMeta {
++    uint64_t k[5];
++    uint64_t v[5];
++    int rings[5];
++    int anchor;
++    int slot;
++    int lo_local;
++    int lo_global;
++    int hi;
++    int c0_local;
++    int nc_local;
++    int c0_global;
++    int nc_global;
++    int _pad[2];
++};
++
++// Batched across B streams (grid.z = B), reading per-stream pointers & anchor from meta[blockIdx.z].
++extern "C" __global__ void __launch_bounds__(128) tf_ink2s_block_qkv_meta(
++    const uint16_t* __restrict__ qkv, int ld, const uint16_t* __restrict__ qw, const uint16_t* __restrict__ kw,
++    uint16_t* __restrict__ qo, int hq, int hk, int block_rows, float eps, float theta,
++    const int* __restrict__ pt, int max_pages, const EncodeMeta* __restrict__ meta, int layer) {
++    using namespace ink2s;
++    __shared__ float sh[32];
++    __shared__ float y[kD];
++    const int row = blockIdx.x, h = blockIdx.y, b = blockIdx.z, d = threadIdx.x;
++    const EncodeMeta& m = meta[b];
++    const bool isq = h < hq;
++    const int j = isq ? h : h - hq;
++    const uint16_t* x = qkv + (static_cast<size_t>(b) * block_rows + row) * ld;
++    const float v0 = bf(x[h * kD + d]);
++    const float r = rsqrtf(blockSum(v0 * v0, sh) / kD + eps);
++    y[d] = bfr(v0 * r * bf((isq ? qw : kw)[d]));
++    __syncthreads();
++    const int pos = m.anchor + row;
++    const float a = angle(d, pos, theta), cs = cosf(a), sn = sinf(a);
++    const float o = d < 64 ? y[d] * cs - y[d + 64] * sn : y[d - 64] * sn + y[d] * cs;
++    if (isq) {
++        qo[((static_cast<size_t>(b) * block_rows + row) * hq + j) * kD + d] = tobf(o);
++        return;
++    }
++    const int ppos = pt ? pt[m.slot * max_pages + (pos >> 10)] * kChunk + (pos & (kChunk - 1)) : (pos % m.rings[layer]);
++    const size_t at = (static_cast<size_t>(ppos) * hk + j) * kD + d;
++    reinterpret_cast<uint16_t*>(m.k[layer])[at] = tobf(o);
++    reinterpret_cast<uint16_t*>(m.v[layer])[at] = x[(hq + hk + j) * kD + d];
++}
++
++extern "C" __global__ void __launch_bounds__(128) tf_ink2s_block_qkv_fp8_meta(
++    const uint16_t* __restrict__ qkv, int ld, const uint16_t* __restrict__ qw, const uint16_t* __restrict__ kw,
++    uint16_t* __restrict__ qo, float* __restrict__ ksc, float* __restrict__ vsc, int hq, int hk, int block_rows,
++    float eps, float theta, const int* __restrict__ pt, int max_pages, const EncodeMeta* __restrict__ meta, int layer) {
++    using namespace ink2s;
++    __shared__ float sh[32];
++    __shared__ float y[kD];
++    const int row = blockIdx.x, h = blockIdx.y, b = blockIdx.z, d = threadIdx.x;
++    const EncodeMeta& m = meta[b];
++    const bool isq = h < hq;
++    const int j = isq ? h : h - hq;
++    const uint16_t* x = qkv + (static_cast<size_t>(b) * block_rows + row) * ld;
++    const float v0 = bf(x[h * kD + d]);
++    const float r = rsqrtf(blockSum(v0 * v0, sh) / kD + eps);
++    y[d] = bfr(v0 * r * bf((isq ? qw : kw)[d]));
++    __syncthreads();
++    const int pos = m.anchor + row;
++    const float a = angle(d, pos, theta), cs = cosf(a), sn = sinf(a);
++    const float ko = d < 64 ? y[d] * cs - y[d + 64] * sn : y[d - 64] * sn + y[d] * cs;
++    if (isq) {
++        qo[((static_cast<size_t>(b) * block_rows + row) * hq + j) * kD + d] = tobf(ko);
++        return;
++    }
++    const float vo = bf(x[(hq + hk + j) * kD + d]);
++    const float kamax = ink2s_fp8kv::blockMaxAbs128(ko, sh);
++    const float vamax = ink2s_fp8kv::blockMaxAbs128(vo, sh);
++    const float ks = kamax > 0.0f ? kamax * (1.0f / 448.0f) : 1.0f;
++    const float vs = vamax > 0.0f ? vamax * (1.0f / 448.0f) : 1.0f;
++    const int ppos = pt ? pt[m.slot * max_pages + (pos >> 10)] * kChunk + (pos & (kChunk - 1)) : (pos % m.rings[layer]);
++    const size_t at = (static_cast<size_t>(ppos) * hk + j) * kD + d;
++    reinterpret_cast<uint8_t*>(m.k[layer])[at] = __nv_fp8_e4m3(ko / ks).__x;
++    reinterpret_cast<uint8_t*>(m.v[layer])[at] = __nv_fp8_e4m3(vo / vs).__x;
++    if (d == 0) {
++        const size_t sat = static_cast<size_t>(ppos) * hk + j;
++        ksc[sat] = ks;
++        vsc[sat] = vs;
++    }
++}
++
++extern "C" __global__ void __launch_bounds__(96, 3) tf_ink2s_attn_tc_meta(
++    AttnArgs a, const EncodeMeta* __restrict__ meta, int b, int layer, int is_global) {
++    const EncodeMeta& m = meta[b];
++    const int nc = is_global ? m.nc_global : m.nc_local;
++    if (static_cast<int>(blockIdx.x) >= nc) return;
++    a.kc = reinterpret_cast<const uint16_t*>(m.k[layer]);
++    a.vc = reinterpret_cast<const uint16_t*>(m.v[layer]);
++    a.ring = m.rings[layer];
++    a.lo = is_global ? m.lo_global : m.lo_local;
++    a.hi = m.hi;
++    a.c0 = is_global ? m.c0_global : m.c0_local;
++    a.slot = m.slot;
++    attn_tc_impl(a);
++}
++
++extern "C" __global__ void __launch_bounds__(96, 3) tf_ink2s_attn_tc_fp8_meta(
++    AttnArgs a, const EncodeMeta* __restrict__ meta, int b, int layer) {
++    const EncodeMeta& m = meta[b];
++    if (static_cast<int>(blockIdx.x) >= m.nc_global) return;
++    a.kc = reinterpret_cast<const uint16_t*>(m.k[layer]);
++    a.vc = reinterpret_cast<const uint16_t*>(m.v[layer]);
++    a.ring = m.rings[layer];
++    a.lo = m.lo_global;
++    a.hi = m.hi;
++    a.c0 = m.c0_global;
++    a.slot = m.slot;
++    attn_tc_fp8_impl(a);
++}
++
++extern "C" __global__ void __launch_bounds__(128) tf_ink2s_merge_meta(
++    const float* __restrict__ po, const float* __restrict__ pml, int nqt, uint16_t* __restrict__ out,
++    const EncodeMeta* __restrict__ meta, int b, int is_global) {
++    using namespace ink2s;
++    const int chunks = is_global ? meta[b].nc_global : meta[b].nc_local;
++    const size_t rh = blockIdx.x;
++    const int d = threadIdx.x;
++    float mx = -INFINITY;
++    for (int c = 0; c < chunks; ++c) mx = fmaxf(mx, pml[(c * nqt + rh) * 2]);
++    float l = 0.0f, acc = 0.0f;
++    for (int c = 0; c < chunks; ++c) {
++        const float m = pml[(c * nqt + rh) * 2];
++        const float wt = m == -INFINITY ? 0.0f : expf(m - mx);
++        l += pml[(c * nqt + rh) * 2 + 1] * wt;
++        acc += po[(c * nqt + rh) * kD + d] * wt;
++    }
++    out[rh * kD + d] = tobf(acc / l);
++}
+diff --git a/zig/src/families/inkling2/dspark.zig b/zig/src/families/inkling2/dspark.zig
+index 8c5842f..72871f6 100644
+--- a/zig/src/families/inkling2/dspark.zig
++++ b/zig/src/families/inkling2/dspark.zig
+@@ -173,6 +173,11 @@ const Kernels = struct {
+     ctx_kv_fp8: cuda.Function,
+     block_qkv_fp8: cuda.Function,
+     attn_tc_fp8: cuda.Function,
++    block_qkv_meta: cuda.Function,
++    block_qkv_fp8_meta: cuda.Function,
++    attn_tc_meta: cuda.Function,
++    attn_tc_fp8_meta: cuda.Function,
++    merge_meta: cuda.Function,
+     resnorm_parts: cuda.Function,
+     resnorm_parts_c: ?cuda.Function = null, // TF_INKLING2_RESNORM_PARTS_C: P 2, C 4608, s kept in registers
+     pick_local: cuda.Function,
+@@ -205,6 +210,11 @@ const Kernels = struct {
+         k.ctx_kv_fp8 = try mod.function("tf_ink2s_ctx_kv_fp8");
+         k.block_qkv_fp8 = try mod.function("tf_ink2s_block_qkv_fp8");
+         k.attn_tc_fp8 = try mod.function("tf_ink2s_attn_tc_fp8");
++        k.block_qkv_meta = try mod.function("tf_ink2s_block_qkv_meta");
++        k.block_qkv_fp8_meta = try mod.function("tf_ink2s_block_qkv_fp8_meta");
++        k.attn_tc_meta = try mod.function("tf_ink2s_attn_tc_meta");
++        k.attn_tc_fp8_meta = try mod.function("tf_ink2s_attn_tc_fp8_meta");
++        k.merge_meta = try mod.function("tf_ink2s_merge_meta");
+         k.resnorm_parts = try mod.function("tf_ink2s_resnorm_parts");
+         k.kappa_f = if (try @import("sys").environment.read(bool, "TF_INKLING2_KAPPA_FIXED", true)) try mod.function("tf_ink2s_kappa_r7") else null;
+         k.kappa_batch = try mod.function("tf_ink2s_kappa_r7_batch");
+@@ -261,6 +271,22 @@ const LaneState = struct {
+ };
+ 
+ const WalkKey = struct { B: u8, n: u8 };
++const EncKey = struct { B: u8, lnc: u16, gnc: u16 };
++const EncodeMeta = extern struct {
++    k: [n_layers]u64,
++    v: [n_layers]u64,
++    rings: [n_layers]i32,
++    anchor: i32,
++    slot: i32,
++    lo_local: i32,
++    lo_global: i32,
++    hi: i32,
++    c0_local: i32,
++    nc_local: i32,
++    c0_global: i32,
++    nc_global: i32,
++    _pad: [2]i32 = .{ 0, 0 },
++};
+ 
+ pub const Drafter = struct {
+     gpa: std.mem.Allocator,
+@@ -358,6 +384,10 @@ pub const Drafter = struct {
+     walk_graph_on: bool = false,
+     walk_gengine: cuda.graph_cache.CudaEngine = undefined,
+     walk_graphs: cuda.graph_cache.Cache(WalkKey) = undefined,
++    enc_meta: u64 = 0,
++    enc_graph_on: bool = false,
++    enc_gengine: cuda.graph_cache.CudaEngine = undefined,
++    enc_graphs: cuda.graph_cache.Cache(EncKey) = undefined,
+ 
+     fn alloc(x: *Drafter, bytes: usize) !u64 {
+         var b = try DeviceBuffer.alloc(x.d, @max(bytes, 256));
+@@ -537,6 +567,10 @@ pub const Drafter = struct {
+         x.walk_gengine = .{ .d = e.d };
+         x.walk_graphs = .init(gpa, x.walk_gengine.engine(), .{});
+         x.walk_graphs.name = "dspark walk";
++        x.enc_graph_on = try @import("sys").environment.read(bool, "TF_INKLING2_DSPARK_ENCODE_GRAPH", true);
++        x.enc_gengine = .{ .d = e.d };
++        x.enc_graphs = .init(gpa, x.enc_gengine.engine(), .{});
++        x.enc_graphs.name = "dspark encode";
+         if (split) |sp| {
+             if (!x.fp8) return error.DSparkSplitFp8; // native.splitFor refuses this first
+             x.part = try Part.of(sp.rank, sp.world);
+@@ -706,6 +740,7 @@ pub const Drafter = struct {
+         x.pend = try x.alloc(max_batch * 4);
+         x.walks = try x.alloc(max_batch * 8);
+         x.newests = try x.alloc(max_batch * 8);
++        x.enc_meta = try x.alloc(max_batch * @sizeOf(EncodeMeta));
+         x.qkv = try x.alloc(M * (qw + 2 * kvw) * 2);
+         x.q = try x.alloc(M * qw * 2);
+         x.att = try x.alloc(M * qw * 2);
+@@ -777,6 +812,7 @@ pub const Drafter = struct {
+     }
+ 
+     pub fn deinit(x: *Drafter) void {
++        x.enc_graphs.deinit();
+         x.walk_graphs.deinit();
+         x.lanes.deinit(x.gpa);
+         if (x.page_table_dev) |*b| b.free();
+@@ -956,10 +992,12 @@ pub const Drafter = struct {
+         try cuda.copy_source.enqueue(x.d, sl.walk, std.mem.sliceAsBytes(&zero), x.s);
+         var items: [max_batch]BatchItem = undefined;
+         for (&items) |*it| it.* = .{ .l = &l, .sl = sl, .anchor = 0, .n = depth, .pending = 0 };
+-        // Warm up before timing so cold L2/driver init doesn't inflate batch_ms[0]
+-        for (0..2) |_| {
+-            try x.encodeBatch(items[0..1]);
+-            try x.walkBatch(items[0..1]);
++        // Warm up every batch size (B=1..max_batch) before timing so CUDA graphs and boost clocks are settled
++        for (0..max_batch) |b| {
++            for (0..2) |_| {
++                try x.encodeBatch(items[0 .. b + 1]);
++                try x.walkBatch(items[0 .. b + 1]);
++            }
+         }
+         try x.s.synchronize();
+         for (0..max_batch) |b| {
+@@ -1349,12 +1387,6 @@ pub const Drafter = struct {
+         try cuda.copy_source.enqueue(x.d, x.pend, std.mem.sliceAsBytes(pend[0..B]), x.s);
+         try cuda.copy_source.enqueue(x.d, x.walks, std.mem.sliceAsBytes(walks[0..B]), x.s);
+         try cuda.copy_source.enqueue(x.d, x.newests, std.mem.sliceAsBytes(newests[0..B]), x.s);
+-        try ops.embed(x.ops_k, x.s, x.pend, B, x.target.embed, x.target.embed_norm, x.anchor, H, x.eps);
+-        var a: cuda.Args = .{};
+-        for ([_]u64{ x.anchor, x.mask, x.x }) |v| a.add(v);
+-        a.add(@as(i32, H));
+-        try go(x.k.init_rows, x.s, .{ .x = @intCast(T) }, 256, &a);
+-        try x.resnorm(x.x, x.resid, x.layers[0].input_norm, x.resid, x.x, true, T);
+         const hq = x.part.heads.len();
+         const hk = x.part.kv.len();
+         const qw = hq * head_dim;
+@@ -1364,6 +1396,63 @@ pub const Drafter = struct {
+             for (items) |it| try x.ensurePagesRange(it.l.slot, @intCast(it.l.from), @intCast(it.anchor + block));
+             try x.syncPageTable();
+         }
++        if (x.enc_graph_on and x.k.attn_tc != null and block * (hq / hk) <= 48 and depth == 7 and H == 4608 and B <= max_batch) {
++            var metas: [max_batch]EncodeMeta = undefined;
++            var max_lnc: usize = 1;
++            var max_gnc: usize = 1;
++            for (items, 0..) |it, b| {
++                const anchor: usize = @intCast(it.anchor);
++                const hi: usize = anchor + block - 1;
++                const lo_g: usize = @intCast(it.l.from);
++                const lo_l: usize = if (anchor > window) @max(lo_g, anchor - window) else lo_g;
++                const c0_l = lo_l / chunk;
++                const nc_l = hi / chunk - c0_l + 1;
++                const c0_g = lo_g / chunk;
++                const nc_g = hi / chunk - c0_g + 1;
++                max_lnc = @max(max_lnc, nc_l);
++                max_gnc = @max(max_gnc, nc_g);
++                var rings_i32: [n_layers]i32 = undefined;
++                for (0..n_layers) |li| rings_i32[li] = @intCast(it.sl.rings[li]);
++                metas[b] = .{
++                    .k = it.sl.k,
++                    .v = it.sl.v,
++                    .rings = rings_i32,
++                    .anchor = @intCast(anchor),
++                    .slot = if (x.pool_pages > 0) @intCast(it.l.slot) else 0,
++                    .lo_local = @intCast(lo_l),
++                    .lo_global = @intCast(lo_g),
++                    .hi = @intCast(hi),
++                    .c0_local = @intCast(c0_l),
++                    .nc_local = @intCast(nc_l),
++                    .c0_global = @intCast(c0_g),
++                    .nc_global = @intCast(nc_g),
++                };
++            }
++            try cuda.copy_source.enqueue(x.d, x.enc_meta, std.mem.sliceAsBytes(metas[0..B]), x.s);
++            const gnc = std.math.ceilPowerOfTwo(usize, @max(1, max_gnc)) catch max_gnc;
++            const Body = struct {
++                x: *Drafter,
++                B: usize,
++                lnc: usize,
++                gnc: usize,
++                fn run(ptr: *anyopaque, _: cuda.Stream) anyerror!void {
++                    const self_p: *@This() = @ptrCast(@alignCast(ptr));
++                    try self_p.x.encodeBatchGraphLaunch(self_p.B, self_p.lnc, self_p.gnc);
++                }
++            };
++            var body: Body = .{ .x = x, .B = B, .lnc = max_lnc, .gnc = gnc };
++            const key: EncKey = .{ .B = @intCast(B), .lnc = @intCast(max_lnc), .gnc = @intCast(gnc) };
++            const pt_ptr: u64 = if (x.pool_pages > 0) x.page_table_dev.?.ptr else 0;
++            const print = cuda.graph_cache.fingerprintOf(&.{ x.x, x.qkv, x.q, x.po, x.pml, x.base, x.kappa, x.enc_meta, pt_ptr });
++            _ = try x.enc_graphs.run(key, x.s, print, .{ .ctx = &body, .run = Body.run });
++            return;
++        }
++        try ops.embed(x.ops_k, x.s, x.pend, B, x.target.embed, x.target.embed_norm, x.anchor, H, x.eps);
++        var a: cuda.Args = .{};
++        for ([_]u64{ x.anchor, x.mask, x.x }) |v| a.add(v);
++        a.add(@as(i32, H));
++        try go(x.k.init_rows, x.s, .{ .x = @intCast(T) }, 256, &a);
++        try x.resnorm(x.x, x.resid, x.layers[0].input_norm, x.resid, x.x, true, T);
+         for (x.layers, 0..) |ly, i| {
+             try x.matmul(x.x, T, ly.qkv, x.qkv, true);
+             const paged = i == global_layer and x.pool_pages > 0;
+@@ -1467,6 +1556,124 @@ pub const Drafter = struct {
+         }
+     }
+ 
++    /// Graph-capturable encodeBatch body: all per-stream pointers and bounds come from x.enc_meta[0..B].
++    fn encodeBatchGraphLaunch(x: *Drafter, B: usize, lnc: usize, gnc: usize) !void {
++        const H = hidden;
++        const T = B * block;
++        const hq = x.part.heads.len();
++        const hk = x.part.kv.len();
++        const qw = hq * head_dim;
++        const ni = x.part.inter.len();
++        const ld = qw + 2 * hk * head_dim;
++        const pt_ptr: u64 = if (x.pool_pages > 0) x.page_table_dev.?.ptr else 0;
++        const mp: i32 = if (x.pool_pages > 0) @intCast(x.max_pages) else 0;
++
++        try ops.embed(x.ops_k, x.s, x.pend, B, x.target.embed, x.target.embed_norm, x.anchor, H, x.eps);
++        var a: cuda.Args = .{};
++        for ([_]u64{ x.anchor, x.mask, x.x }) |v| a.add(v);
++        a.add(@as(i32, H));
++        try go(x.k.init_rows, x.s, .{ .x = @intCast(T) }, 256, &a);
++        try x.resnorm(x.x, x.resid, x.layers[0].input_norm, x.resid, x.x, true, T);
++
++        for (x.layers, 0..) |ly, i| {
++            try x.matmul(x.x, T, ly.qkv, x.qkv, true);
++            const is_global: i32 = @intFromBool(i == global_layer);
++            const paged = i == global_layer and x.pool_pages > 0;
++            const fp8_kv = paged and x.global_kv_fp8;
++            const nc_bucket: usize = if (i == global_layer) gnc else lnc;
++            {
++                var bq: cuda.Args = .{};
++                bq.add(x.qkv);
++                bq.add(@as(i32, @intCast(ld)));
++                for ([_]u64{ ly.q_norm, ly.k_norm, x.q }) |v| bq.add(v);
++                if (fp8_kv) {
++                    bq.add(x.global_ks_pool);
++                    bq.add(x.global_vs_pool);
++                }
++                bq.add(@as(i32, @intCast(hq)));
++                bq.add(@as(i32, @intCast(hk)));
++                bq.add(@as(i32, block));
++                bq.add(x.eps);
++                bq.add(x.theta);
++                bq.add(if (paged) pt_ptr else @as(u64, 0));
++                bq.add(if (paged) mp else @as(i32, 0));
++                bq.add(x.enc_meta);
++                bq.add(@as(i32, @intCast(i)));
++                try go(if (fp8_kv) x.k.block_qkv_fp8_meta else x.k.block_qkv_meta, x.s, .{ .x = block, .y = @intCast(hq + hk), .z = @intCast(B) }, head_dim, &bq);
++            }
++            for (0..B) |b| {
++                const aa: AttnArgs = .{
++                    .q = x.q + b * block * qw * 2,
++                    .kc = 0,
++                    .vc = 0,
++                    .po = x.po,
++                    .pml = x.pml,
++                    .T = block,
++                    .hq = @intCast(hq),
++                    .hk = @intCast(hk),
++                    .ring = 0,
++                    .lo = 0,
++                    .hi = 0,
++                    .c0 = 0,
++                    .scale = 1.0 / @sqrt(@as(f32, head_dim)),
++                    .pt = if (paged) pt_ptr else 0,
++                    .max_pages = if (paged) mp else 0,
++                    .slot = 0,
++                    .ksc = if (fp8_kv) x.global_ks_pool else 0,
++                    .vsc = if (fp8_kv) x.global_vs_pool else 0,
++                };
++                var c: cuda.Args = .{};
++                c.add(aa);
++                c.add(x.enc_meta);
++                c.add(@as(i32, @intCast(b)));
++                c.add(@as(i32, @intCast(i)));
++                if (fp8_kv) {
++                    try go(x.k.attn_tc_fp8_meta, x.s, .{ .x = @intCast(nc_bucket), .y = @intCast(hk) }, 96, &c);
++                } else {
++                    c.add(is_global);
++                    try go(x.k.attn_tc_meta, x.s, .{ .x = @intCast(nc_bucket), .y = @intCast(hk) }, 96, &c);
++                }
++                var m: cuda.Args = .{};
++                for ([_]u64{ x.po, x.pml }) |v| m.add(v);
++                m.add(@as(i32, @intCast(block * hq)));
++                m.add(x.att + b * block * qw * 2);
++                m.add(x.enc_meta);
++                m.add(@as(i32, @intCast(b)));
++                m.add(is_global);
++                try go(x.k.merge_meta, x.s, .{ .x = @intCast(block * hq) }, head_dim, &m);
++            }
++            const next = if (i + 1 < x.layers.len) x.layers[i + 1].input_norm else x.norm;
++            if (x.split != null) {
++                try x.reduced(x.att, T, ly.o, x.resid, ly.post_norm, x.next_resid, x.x);
++            } else {
++                try x.matmul(x.att, T, ly.o, x.y, true);
++                try x.resnorm(x.y, x.resid, ly.post_norm, x.next_resid, x.x, false, T);
++            }
++            try x.matmul(x.x, T, ly.gu, x.gu, true);
++            var g: cuda.Args = .{};
++            for ([_]u64{ x.gu, x.gu + ni * 2 }) |v| g.add(v);
++            g.add(@as(i32, @intCast(2 * ni)));
++            g.add(x.act);
++            g.add(@as(i32, @intCast(ni)));
++            try go(x.k.swiglu, x.s, .{ .x = @intCast((ni + 255) / 256), .y = @intCast(T) }, 256, &g);
++            if (x.split != null) {
++                try x.reduced(x.act, T, ly.down, x.next_resid, next, x.resid, x.x);
++            } else {
++                try x.matmul(x.act, T, ly.down, x.y, true);
++                try x.resnorm(x.y, x.next_resid, next, x.resid, x.x, false, T);
++            }
++        }
++        if (x.split != null) try x.headRows(x.x + H * 2, T - 1, x.base) else try x.matmul(x.x + H * 2, T - 1, x.unembed, x.base, true);
++        var k: cuda.Args = .{};
++        k.add(x.x + H * 2);
++        k.add(@as(i64, block * H));
++        for ([_]u64{ x.newests, x.rnn, x.rnn_bias, x.kappa }) |v| k.add(v);
++        k.add(@as(i64, depth * 3 * rank));
++        k.add(@as(i32, @intCast(B)));
++        k.add(@as(i32, rank));
++        try go(x.k.kappa_batch, x.s, .{ .x = 3 * rank / 8 }, 256, &k);
++    }
++
+     /// Greedy drafts for every held stream, its deepest's steps: each step's states and latents, the folded logits
+     /// (the FP8 phi read once for all streams), each stream's pick into its walk[j + 1] (past a stream's own depth: unread).
+     fn walkBatch(x: *Drafter, items: []const BatchItem) !void {
+diff --git a/zig/src/platform/environment.zig b/zig/src/platform/environment.zig
+index 7e9eb22..8418394 100644
+--- a/zig/src/platform/environment.zig
++++ b/zig/src/platform/environment.zig
+@@ -195,6 +195,7 @@ pub const rules = [_]Rule{
+     .{ .name = "TF_INKLING2_DSPARK_FP8", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: DSpark's layers, draft head and folded Markov head read e4m3 row-scaled copies, drafts alone; unset or blank is 1)" },
+     .{ .name = "TF_INKLING2_DSPARK_Q4", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1 on sm_80+ with DSpark FP8: compress DSpark's 5 layers and split draft head to group-128 symmetric INT4 with coalesced Tensor Core GEMM; drafts alone, target verifies every token; unset or blank is 1)" },
+     .{ .name = "TF_INKLING2_DSPARK_WALK_GRAPH", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: capture DSpark walkBatch in a CUDA graph keyed by (B, deepest_n); unset or blank is 1)" },
++    .{ .name = "TF_INKLING2_DSPARK_ENCODE_GRAPH", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: capture DSpark encodeBatch in a CUDA graph keyed by (B, local_nc, global_nc_bucket) via EncodeMeta; unset or blank is 1)" },
+     .{ .name = "TF_INKLING2_BATCH_SAMPLE", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: batch all sampled streams in verifyShared into one gather, one tf_draw_rows launch and one sync; unset or blank is 1)" },
+     .{ .name = "TF_INKLING2_DSPARK_TP2", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1 at two ranks: the DSpark drafter splits its heads, key heads and intermediate rows over both ranks as the target does, scores draft logits on each rank's resident head rows and picks over the ranks' (value, id) pairs; 0: rank 0 drafts alone with its own whole-vocabulary head; unset or blank is 1 at two ranks, 0 otherwise)" },
+     .{ .name = "TF_INKLING2_LINK_TRACE", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: every rank logs each step rank 0 sends over the link or this rank receives: kind, ids, depth, a, slot; unset or blank is 0)" },
+-- 
+2.43.0
+

@@ -1,0 +1,657 @@
+From 7c9dc8c1f8367ca6c0fe098a7c69156ea97f549a Mon Sep 17 00:00:00 2001
+From: MiaAI-Lab <MiaAI-Lab@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 13:01:17 +0200
+Subject: [PATCH] 0012: inkling2-small TP=2 RoCE all-gather on, 8-bit dense
+ projections and head
+
+Two memory and decode wins for Inkling 2 Small at TP=2, after the pair settings of MiaAI-Lab's GLM-5.3-Flash
+2x DGX Spark recipe (MiaAI-Lab/GLM-5.3-Flash-DGX-Sparks-1104: DENSE=q8, HEAD=q8, the engine's RoCE all-gather on
+for the pair). The kernels and loader here are new code for this family.
+
+- RoCE (no engine change): inkling2 already opens tp_group.openRoce at every world (native.zig), so roce.zig's
+  one-shot RDMA all-gather (after b12x's RoCEnante) carries every gather up to a prompt call's fp32 partial at two
+  ranks unless TF_ROCE=0, and at four ranks only for TF_ROCE=1. The recipe had pinned TF_ROCE=0; its scripts now
+  default it to 1 at TP=2 and 0 at TP=4.
+- TF_INKLING2_DENSE_FP8 (default 0, lossy): BF16 dense checkpoints load every layer's q, k, v, r, gate and o as
+  8-bit weights, int8 codes and an fp32 scale a 128-column group (tf_ink2_q8_rows, amax / 127), quantized on the
+  device right after each layer loads, the bf16 buffer freed at once (the load never holds both copies of more
+  than one layer). Replaces TF_INKLING2_ATTN_FP8's e4m3 copies, which are skipped. A row-scaled e4m3 weight keeps
+  3 mantissa bits: on the real layer-20 weights its output relL2 was 0.025-0.027 a projection; int8 groups give
+  0.006-0.009 (cos >= 0.99995).
+- TF_INKLING2_HEAD_FP8 (default 0, lossy): the rank's head rows likewise. DSpark is unaffected: it loads its own
+  whole head from the shards and reads only the target's embedding.
+- Decode rows: tf_ink2_q8dot_r{R}_c{NC} sums lane l's columns 4l..4l+3 of every group in group order (weight =
+  code * scale in fp32), then the xor tree, so a row's bits are the same at any R, NC or grid row (checked
+  bitwise for 1..16 rows on every launch). ops.q8Launch picks by shape, as measured on GB10: a narrow weight
+  (< 1024 outputs) a block row a row, a wide one 1/2/4 rows a block row at 2 outputs a warp, a head past the L2
+  every row at once. Against tf_ink2_rowdot/_r8/_r16 on BF16 (L2 flushed, TP=2 rank-0 shapes): 1 row 1.42-1.60x
+  a projection and 1.85x the head; one layer's six projections plus the head 1.78x at 1 row, 1.95x at 2, 1.65x at
+  8, 1.45x at 16; no shape or row count slower.
+- Prompt rows (16 and up, cuBLASLt): forward.Q8Prompt expands each layer's six weights to bf16 (tf_ink2_q8_expand,
+  code * scale rounded once) into one of two slots; layer 0 on the main stream, layer i + 1 on the side stream
+  (idle in a prompt call) while layer i runs, after layer i - 1's GEMMs read that slot. The GEMMs are unchanged.
+  Serial, the expansion is +20% of a layer's dense GEMM time at 2048 rows (0.61 ms); pipelined, it runs beside
+  the layer's exchanges. Slots: 2 x 93.4 MiB at TP=2.
+- TP=2 rank 0: 4.38 GiB of BF16 dense + 1.90 GiB of ATTN_FP8 copies -> 2.26 GiB of 8-bit weights + 0.18 GiB of
+  slots; head 0.86 -> 0.44 GiB: 4.26 GiB less (4,569,785,856 bytes).
+- Both flags 0: the BF16 and ATTN_FP8 paths, kernels and buffers are unchanged (Linear.q8 exists only when set).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ zig/kernels/cuda/inkling2/ops.cu           | 142 +++++++++++++++++++++
+ zig/src/families/inkling2/engine.zig       |  11 +-
+ zig/src/families/inkling2/forward.zig      | 109 ++++++++++++++--
+ zig/src/families/inkling2/ops.zig          |  66 ++++++++++
+ zig/src/families/inkling2/pack_weights.zig |  64 +++++++++-
+ zig/src/platform/environment.zig           |   2 +
+ 6 files changed, 381 insertions(+), 13 deletions(-)
+
+diff --git a/zig/kernels/cuda/inkling2/ops.cu b/zig/kernels/cuda/inkling2/ops.cu
+index f176fbf..0ca6cc1 100644
+--- a/zig/kernels/cuda/inkling2/ops.cu
++++ b/zig/kernels/cuda/inkling2/ops.cu
+@@ -391,6 +391,148 @@ TF_INK2_ROWDOT8_ROWS(4)
+ TF_INK2_ROWDOT8_ROWS(8)
+ TF_INK2_ROWDOT8_ROWS(16)
+ 
++// TF_INKLING2_DENSE_FP8 / TF_INKLING2_HEAD_FP8 (lossy, opt-in): 8-bit weights, int8 codes [n][C] and an fp32 scale
++// a 128-column group [n][C / 128] (amax / 127, codes rounded to nearest). C % 128 == 0. A row-scaled e4m3 copy keeps
++// 3 mantissa bits (~2.6% rms error a weight on this model); a group-scaled int8 code keeps ~0.7%.
++constexpr int kQ8Group = 128;
++
++// A block a weight row; warp w quantizes groups w, w + 8, ..: lane l takes 4 columns from 4l of a group.
++extern "C" __global__ void __launch_bounds__(256) tf_ink2_q8_rows(const uint16_t* __restrict__ W,
++                                                                 int8_t* __restrict__ codes,
++                                                                 float* __restrict__ scale, int C) {
++    const size_t row = blockIdx.x;
++    const int lane = threadIdx.x & 31, groups = C / kQ8Group;
++    for (int g = threadIdx.x >> 5; g < groups; g += blockDim.x >> 5) {
++        const size_t at = row * C + static_cast<size_t>(g) * kQ8Group + 4 * lane;
++        const uint2 u = *reinterpret_cast<const uint2*>(W + at);
++        const float v[4] = {bf(static_cast<uint16_t>(u.x & 0xffffu)), bf(static_cast<uint16_t>(u.x >> 16)),
++                            bf(static_cast<uint16_t>(u.y & 0xffffu)), bf(static_cast<uint16_t>(u.y >> 16))};
++        float m = fmaxf(fmaxf(fabsf(v[0]), fabsf(v[1])), fmaxf(fabsf(v[2]), fabsf(v[3])));
++#pragma unroll
++        for (int o = 16; o > 0; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, o));
++        const float inv = m > 0.0f ? 127.0f / m : 0.0f;
++        uint32_t q = 0;
++#pragma unroll
++        for (int i = 0; i < 4; ++i) {
++            const int c = max(-127, min(127, __float2int_rn(v[i] * inv)));
++            q |= (static_cast<uint32_t>(c) & 0xffu) << (8 * i);
++        }
++        *reinterpret_cast<uint32_t*>(codes + at) = q;
++        if (lane == 0) scale[row * groups + g] = m / 127.0f;
++    }
++}
++
++// Four int8 codes (low byte first) as exact fp32 values: each byte biased to unsigned, set as an fp32 mantissa.
++__device__ __forceinline__ void q8x4(uint32_t q, float (&f)[4]) {
++    const uint32_t u = q ^ 0x80808080u;
++    f[0] = __uint_as_float(0x4b000000u | (u & 0xffu)) - 8388736.0f;
++    f[1] = __uint_as_float(0x4b000000u | ((u >> 8) & 0xffu)) - 8388736.0f;
++    f[2] = __uint_as_float(0x4b000000u | ((u >> 16) & 0xffu)) - 8388736.0f;
++    f[3] = __uint_as_float(0x4b000000u | (u >> 24)) - 8388736.0f;
++}
++
++// Decode rows: out[r, j] = x[r] . (codes[j] * scale[j, group]) for up to R rows and NC outputs a warp, each weight
++// read once for every row and x once for NC outputs; blockIdx.y takes rows from R * blockIdx.y (narrow weights run a
++// block row a row, so the grid fills the GPU). Lane l takes columns 4l..4l+3 of every group in group order, each
++// weight as code * scale in fp32, four fmas a row, then the xor tree: a row's bits are the same at any R, NC or grid.
++template <int R, int NC>
++__device__ __forceinline__ void q8Rows(const uint16_t* __restrict__ x, const int8_t* __restrict__ W,
++                                       const float* __restrict__ scale, void* __restrict__ out, int rows, int J, int C,
++                                       int out_bf16, int act) {
++    const int lane = threadIdx.x & 31, j0 = (blockIdx.x * 8 + (threadIdx.x >> 5)) * NC;
++    const int r0 = blockIdx.y * R;
++    if (j0 >= J || r0 >= rows) return;
++    rows = min(R, rows - r0);
++    x += static_cast<size_t>(r0) * C;
++    out = static_cast<char*>(out) + static_cast<size_t>(r0) * J * (out_bf16 ? 2 : 4);
++    const int groups = C / kQ8Group;
++    float s[R][NC];
++#pragma unroll
++    for (int r = 0; r < R; ++r)
++#pragma unroll
++        for (int t = 0; t < NC; ++t) s[r][t] = 0.0f;
++#pragma unroll 2
++    for (int g = 0; g < groups; ++g) {
++        const int c = g * kQ8Group + 4 * lane;
++        float wd[NC][4];
++#pragma unroll
++        for (int t = 0; t < NC; ++t) {
++            const int j = min(j0 + t, J - 1);  // a tail warp's spare outputs reread the last row, never written
++            q8x4(__ldg(reinterpret_cast<const uint32_t*>(W + static_cast<size_t>(j) * C + c)), wd[t]);
++            const float sc = __ldg(scale + static_cast<size_t>(j) * groups + g);
++#pragma unroll
++            for (int i = 0; i < 4; ++i) wd[t][i] *= sc;
++        }
++#pragma unroll
++        for (int r = 0; r < R; ++r) {
++            if (r >= rows) break;
++            const uint2 u = __ldg(reinterpret_cast<const uint2*>(x + static_cast<size_t>(r) * C + c));
++            const float xv[4] = {bf(static_cast<uint16_t>(u.x & 0xffffu)), bf(static_cast<uint16_t>(u.x >> 16)),
++                                 bf(static_cast<uint16_t>(u.y & 0xffffu)), bf(static_cast<uint16_t>(u.y >> 16))};
++#pragma unroll
++            for (int t = 0; t < NC; ++t)
++#pragma unroll
++                for (int i = 0; i < 4; ++i) s[r][t] = __fmaf_rn(xv[i], wd[t][i], s[r][t]);
++        }
++    }
++#pragma unroll
++    for (int r = 0; r < R; ++r) {
++        if (r >= rows) break;
++#pragma unroll
++        for (int t = 0; t < NC; ++t) {
++            float v = warpSum(s[r][t]);
++            const int j = j0 + t;
++            if (lane != 0 || j >= J) continue;
++            if (act == 1) v = 1.0f / (1.0f + expf(-v));
++            if (out_bf16)
++                static_cast<uint16_t*>(out)[static_cast<size_t>(r) * J + j] = tobf(v);
++            else
++                static_cast<float*>(out)[static_cast<size_t>(r) * J + j] = v;
++        }
++    }
++}
++
++#define TF_INK2_Q8_ROWS(R, NC)                                                                                         \
++    extern "C" __global__ void __launch_bounds__(256) tf_ink2_q8dot_r##R##_c##NC(const uint16_t* __restrict__ x,      \
++        const int8_t* __restrict__ W, const float* __restrict__ scale, void* __restrict__ out, int rows, int J, int C, \
++        int out_bf16, int act) {                                                                                       \
++        q8Rows<R, NC>(x, W, scale, out, rows, J, C, out_bf16, act);                                                    \
++    }
++// the launches ops.zig's q8dot picks from (GB10: a block row a row on narrow weights; wide ones 1, 2 or 4 rows NC 2;
++// a head past the L2 every row in one block row)
++TF_INK2_Q8_ROWS(1, 1)
++TF_INK2_Q8_ROWS(1, 2)
++TF_INK2_Q8_ROWS(2, 1)
++TF_INK2_Q8_ROWS(2, 2)
++TF_INK2_Q8_ROWS(4, 1)
++TF_INK2_Q8_ROWS(4, 2)
++TF_INK2_Q8_ROWS(8, 2)
++TF_INK2_Q8_ROWS(16, 2)
++
++// Prompt rows: codes [n][C] and their group scales expanded to bf16 [n][C] (code * scale rounded once), the weight a
++// cuBLASLt BF16 GEMM reads. 16 codes a thread (one group's); `vecs` = n * C / 16.
++extern "C" __global__ void __launch_bounds__(256) tf_ink2_q8_expand(const int8_t* __restrict__ codes,
++                                                                   const float* __restrict__ scale,
++                                                                   uint16_t* __restrict__ out, long long vecs) {
++    const long long v = static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x;
++    if (v >= vecs) return;
++    const long long e = v * 16;
++    const float g = __ldg(scale + e / kQ8Group);
++    const uint4 q = __ldg(reinterpret_cast<const uint4*>(codes + e));
++    const uint32_t w[4] = {q.x, q.y, q.z, q.w};
++    uint32_t o[8];
++#pragma unroll
++    for (int i = 0; i < 4; ++i) {
++        float f[4];
++        q8x4(w[i], f);
++        o[2 * i] = static_cast<uint32_t>(tobf(f[0] * g)) | (static_cast<uint32_t>(tobf(f[1] * g)) << 16);
++        o[2 * i + 1] = static_cast<uint32_t>(tobf(f[2] * g)) | (static_cast<uint32_t>(tobf(f[3] * g)) << 16);
++    }
++    uint4* dst = reinterpret_cast<uint4*>(out + e);
++    dst[0] = make_uint4(o[0], o[1], o[2], o[3]);
++    dst[1] = make_uint4(o[4], o[5], o[6], o[7]);
++}
++
+ // Router picks per row: top-K of score + bias (ties to the lower id), weights score / sum(scores) * scale (fp32).
+ extern "C" __global__ void __launch_bounds__(512) tf_ink2_topk(const float* __restrict__ scores, const float* __restrict__ bias,
+                                                               int* __restrict__ pick, float* __restrict__ wts, int E, int K,
+diff --git a/zig/src/families/inkling2/engine.zig b/zig/src/families/inkling2/engine.zig
+index b1d3a2d..d474411 100644
+--- a/zig/src/families/inkling2/engine.zig
++++ b/zig/src/families/inkling2/engine.zig
+@@ -111,7 +111,9 @@ pub const Engine = struct {
+         errdefer stream.deinit();
+         e.* = .{ .gpa = gpa, .io = io, .d = d, .c = c, .m = try fw.Modules.load(d), .stream = stream, .w = undefined, .shape_p = undefined, .shape_d = undefined, .bp = undefined, .bd = undefined, .capacity = o.capacity, .picks = undefined, .picks_host = &.{}, .smp = undefined, .spans = &.{}, .graphs = undefined, .gengine = .{ .d = d }, .states = .{ .gpa = gpa } };
+         errdefer e.m.deinit(); // e's copy: it holds the prompt projections and the scratch reserve grows
+-        e.w = try weights.load(gpa, io, d, &e.m.dense, stream, dir, c, rank, world);
++        const env = @import("sys").environment;
++        const f8: weights.Fp8Load = .{ .k = &e.m.ops, .dense = try env.read(bool, "TF_INKLING2_DENSE_FP8", false), .head = try env.read(bool, "TF_INKLING2_HEAD_FP8", false) };
++        e.w = try weights.load(gpa, io, d, &e.m.dense, stream, dir, c, rank, world, f8);
+         errdefer e.w.deinit();
+         const heads = e.w.share.heads.len();
+         const kv = e.w.share.kv.len();
+@@ -140,14 +142,19 @@ pub const Engine = struct {
+             }
+         }
+         if (e.w.bf16_dense) { // ModelOpt, or EXL3 routed experts beside the source's BF16 dense weights
+-            if (try @import("sys").environment.read(bool, "TF_INKLING2_ATTN_FP8", false)) {
++            if (e.w.dense_fp8) {
++                // the projections are 8-bit already: TF_INKLING2_ATTN_FP8's e4m3 copies would duplicate them
++                std.log.info("inkling2: TF_INKLING2_DENSE_FP8=1, q, k, v, r, gate and o are 8-bit (int8, a scale a 128-column group), bf16 freed (lossy)", .{});
++            } else if (try @import("sys").environment.read(bool, "TF_INKLING2_ATTN_FP8", false)) {
+                 try e.w.quantizeAttention(&e.m.ops, stream);
+                 std.log.info("inkling2: TF_INKLING2_ATTN_FP8=1, decode rows read e4m3 q, gate and o (lossy)", .{});
+             }
++            if (e.w.head_fp8) std.log.info("inkling2: TF_INKLING2_HEAD_FP8=1, the head's rows are 8-bit (int8, a scale a 128-column group), bf16 freed (lossy)", .{});
+             e.m.bf16_gemm = fw.Bf16Prompt.init(gpa, d) catch |err| blk: {
+                 std.log.warn("inkling2: bf16 prompt projections on rowdot ({s})", .{@errorName(err)});
+                 break :blk null;
+             };
++            if (e.w.dense_fp8 and e.m.bf16_gemm != null) e.m.q8_prompt = try fw.Q8Prompt.init(d, e.w.layers);
+         } else {
+             for (e.w.layers) |l| for ([_]weights.Linear{ l.attn.q, l.attn.k, l.attn.v, l.attn.r, l.attn.gate, l.attn.o }) |x| try e.m.dense.reserve(stream, x.exl3);
+             try e.m.dense.reserve(stream, e.w.head.exl3); // scratch grown now, so nothing allocates inside a graph capture
+diff --git a/zig/src/families/inkling2/forward.zig b/zig/src/families/inkling2/forward.zig
+index 65d8fa5..355f3dc 100644
+--- a/zig/src/families/inkling2/forward.zig
++++ b/zig/src/families/inkling2/forward.zig
+@@ -51,6 +51,61 @@ pub const Bf16Prompt = struct {
+     }
+ };
+ 
++/// TF_INKLING2_DENSE_FP8 prompt calls (16 rows and up, cuBLASLt): each layer's six 8-bit projections expanded to bf16
++/// for the GEMMs, in two layer slots. Layer 0 expands on the main stream; while layer i runs, the side stream (idle in
++/// a prompt call: its projections join the main stream from 16 rows) expands layer i + 1 into the other slot, after
++/// layer i - 1's GEMMs read it, and layer i + 1 waits for it. Its cost lands beside the exchanges' waits.
++pub const Q8Prompt = struct {
++    slots: [2]Buf,
++    ready: [2]cuda.Event,
++    fork: cuda.Event,
++    offs: [6]usize, // byte offsets of q, k, v, r, gate and o in a slot (pack_weights.q8_order)
++    room: [6]usize, // bytes each holds: the widest layer's
++
++    pub fn init(d: *const cuda.Driver, layers: []const weights.Layer) !Q8Prompt {
++        var offs: [6]usize = undefined;
++        var room: [6]usize = @splat(0);
++        for (layers) |*l| inline for (weights.q8_order, 0..) |name, i| {
++            const w = @field(l.attn, name).q8;
++            room[i] = @max(room[i], std.mem.alignForward(usize, @as(usize, w.n) * w.k * 2, 256));
++        };
++        var total: usize = 0;
++        for (&offs, room) |*o, r| {
++            o.* = total;
++            total += r;
++        }
++        var a = try Buf.alloc(d, total);
++        errdefer a.free();
++        var b = try Buf.alloc(d, total);
++        errdefer b.free();
++        var r0 = try cuda.Event.init(d, false);
++        errdefer r0.deinit();
++        var r1 = try cuda.Event.init(d, false);
++        errdefer r1.deinit();
++        return .{ .slots = .{ a, b }, .ready = .{ r0, r1 }, .fork = try cuda.Event.init(d, false), .offs = offs, .room = room };
++    }
++
++    pub fn deinit(q: *Q8Prompt) void {
++        q.fork.deinit();
++        for (&q.ready) |*e| e.deinit();
++        for (&q.slots) |*b| b.free();
++    }
++
++    /// Layer `l`'s projections expanded into slot `slot` on `s`.
++    fn expand(q: *const Q8Prompt, k: *const ops.Kernels, s: cuda.Stream, l: *const weights.Layer, slot: usize) !void {
++        inline for (weights.q8_order, 0..) |name, i| {
++            const w = @field(l.attn, name).q8;
++            std.debug.assert(@as(usize, w.n) * w.k * 2 <= q.room[i]);
++            try ops.q8Expand(k, s, w, q.slots[slot].ptr + q.offs[i]);
++        }
++    }
++
++    /// Where slot `slot` holds projection `i` (pack_weights.q8_order).
++    fn at(q: *const Q8Prompt, slot: usize, i: usize) u64 {
++        return q.slots[slot].ptr + q.offs[i];
++    }
++};
++
+ /// The kernels a forward launches: dense and grouped EXL3 or ModelOpt, the family's attention and glue.
+ pub const Modules = struct {
+     dense: cuda.exl3.Dense,
+@@ -61,6 +116,7 @@ pub const Modules = struct {
+     side: Side,
+     prompt: ?prompt_dense.Prompt = null, // prompt rows' EXL3 dense projections (Engine.init sets it once the weights load)
+     bf16_gemm: ?Bf16Prompt = null, // prompt rows' BF16 dense projections via cuBLASLt
++    q8_prompt: ?Q8Prompt = null, // TF_INKLING2_DENSE_FP8 with cuBLASLt: prompt calls' bf16 expansions, two layers
+     mtp: Mtp,
+ 
+     pub fn load(d: *const cuda.Driver) !Modules {
+@@ -78,6 +134,7 @@ pub const Modules = struct {
+     }
+ 
+     pub fn deinit(m: *Modules) void {
++        if (m.q8_prompt) |*q| q.deinit();
+         if (m.bf16_gemm) |*g| g.deinit();
+         if (m.prompt) |*p| p.deinit();
+         if (m.moe_modelopt) |*mo| mo.unload();
+@@ -578,16 +635,17 @@ pub const Forward = struct {
+     }
+ 
+     fn dense(f: Forward, wt: weights.Linear, x: u64, rows: usize, y: u64, dt: cuda.exl3.DType) !void {
+-        try f.proj(f.stream, &f.m.dense, wt, null, x, rows, y, dt);
++        try f.proj(f.stream, &f.m.dense, wt, null, 0, x, rows, y, dt);
+     }
+ 
+     /// dense, with decode rows on `w8` when the layer holds e4m3 copies (TF_INKLING2_ATTN_FP8).
+-    fn dense8(f: Forward, wt: weights.Linear, w8: ?ops.Fp8Linear, x: u64, rows: usize, y: u64, dt: cuda.exl3.DType) !void {
+-        try f.proj(f.stream, &f.m.dense, wt, w8, x, rows, y, dt);
++    /// `ex`: the weight's bf16 expansion when a prompt call made one (Q8Prompt), else 0.
++    fn dense8(f: Forward, wt: weights.Linear, w8: ?ops.Fp8Linear, ex: u64, x: u64, rows: usize, y: u64, dt: cuda.exl3.DType) !void {
++        try f.proj(f.stream, &f.m.dense, wt, w8, ex, x, rows, y, dt);
+     }
+ 
+     /// A projection of bf16 rows: EXL3 (GEMM or decode) or BF16 (cuBLASLt for prompt rows, rowdot for decode).
+-    fn proj(f: Forward, s: cuda.Stream, de: *cuda.exl3.Dense, wt: weights.Linear, w8: ?ops.Fp8Linear, x: u64, rows: usize, y: u64, dt: cuda.exl3.DType) !void {
++    fn proj(f: Forward, s: cuda.Stream, de: *cuda.exl3.Dense, wt: weights.Linear, w8: ?ops.Fp8Linear, ex: u64, x: u64, rows: usize, y: u64, dt: cuda.exl3.DType) !void {
+         switch (wt) {
+             .exl3 => |ew| {
+                 if (!f.decode) if (f.m.prompt) |*p| if (dt != .f16 and p.takes(ew, rows)) return p.run(s, ew, x, rows, y, dt == .f32);
+@@ -607,6 +665,18 @@ pub const Forward = struct {
+                 };
+                 try ops.rowdot(&f.m.ops, s, x, bw.ptr, y, rows, bw.n, bw.k, dt == .bf16, false);
+             },
++            .q8 => |q| {
++                if (dt == .f16) return error.Inkling2Fp8Rows;
++                // prompt rows on cuBLASLt (the main stream): the layer's bf16 expansion, made a layer ahead
++                if (ex != 0 and rows >= 16 and !f.decode) if (f.m.bf16_gemm) |*g| return g.run(s, .{ .ptr = ex, .n = q.n, .k = q.k }, x, rows, y, dt == .f32);
++                // decode rows and short calls: 8-bit rows in launches of at most 16 (a row's bits at any count)
++                const ob: usize = if (dt == .bf16) 2 else 4;
++                var r0: usize = 0;
++                while (r0 < rows) : (r0 += ops.fp8_rows_max) {
++                    const m = @min(ops.fp8_rows_max, rows - r0);
++                    try ops.q8dot(&f.m.ops, s, x + r0 * q.k * 2, q, y + r0 * q.n * ob, m, dt == .bf16, false);
++                }
++            },
+         }
+     }
+ 
+@@ -708,7 +778,20 @@ pub const Forward = struct {
+         var nb: usize = 0;
+         const hd: usize = c.head_dim;
+         const kvw = f.shape.kv * hd;
++        // TF_INKLING2_DENSE_FP8 prompt GEMMs: layer 0's bf16 expansion now, each next layer's beside the one before
++        const qp: ?*const Q8Prompt = if (!f.decode and n >= 16 and f.m.bf16_gemm != null and f.w.dense_fp8) if (f.m.q8_prompt) |*q| q else null else null;
++        if (qp) |q| try q.expand(k, s, &f.w.layers[0], 0);
+         for (f.w.layers, 0..) |*l, i| {
++            if (qp) |q| {
++                if (i > 0) try s.wait(q.ready[i % 2]); // layer i's expansion, made while layer i - 1 ran
++                if (i + 1 < f.w.layers.len) {
++                    // the other slot after layer i - 1's GEMMs (queued on s before this fork) read it
++                    try q.fork.record(s);
++                    try f.m.side.stream.wait(q.fork);
++                    try q.expand(k, f.m.side.stream, &f.w.layers[i + 1], (i + 1) % 2);
++                    try q.ready[(i + 1) % 2].record(f.m.side.stream);
++                }
++            }
+             if (f.taps) |t| if (tapAt(t, i)) |j| try f.tap(t, b.x, n, j);
+             const global = l.kind == .global;
+             var mix: ops.MixArgs = .{ .partial = b.x, .query = l.attn_query, .out = b.normed, .n_blocks = @intCast(nb), .partial_bf16 = 1, .nq = @intCast(l.nq), .rows = @intCast(n), .c = @intCast(h), .eps = c.eps };
+@@ -724,17 +807,17 @@ pub const Forward = struct {
+             const ss = if (!f.decode and ((f.m.prompt != null and n >= prompt_dense.min_rows) or (f.m.bf16_gemm != null and n >= 16))) s else sd.stream;
+             try sd.fork.record(s);
+             try ss.wait(sd.fork);
+-            try f.proj(ss, &sd.dense, a.r, null, xq, n, b.r, .bf16);
+-            try f.proj(ss, &sd.dense, a.k, null, xk, n, b.kf, .f32);
+-            try f.proj(ss, &sd.dense, a.v, null, xv, n, b.vf, .f32);
++            try f.proj(ss, &sd.dense, a.r, null, exAt(qp, i, 3), xq, n, b.r, .bf16);
++            try f.proj(ss, &sd.dense, a.k, null, exAt(qp, i, 1), xk, n, b.kf, .f32);
++            try f.proj(ss, &sd.dense, a.v, null, exAt(qp, i, 2), xv, n, b.vf, .f32);
+             try ops.rowdot(k, ss, xq, a.sink, b.sink, n, f.shape.heads, h, true, false);
+             if (global) {
+                 try ops.rowdot(k, ss, xk, a.k_proj, b.dk, n, f.shape.kv * c.conv, h, false, false);
+                 try ops.rowdot(k, ss, xv, a.v_proj, b.dv, n, f.shape.kv * c.conv, h, false, false);
+             }
+             try sd.join.record(ss);
+-            try f.dense8(a.q, if (a.fp8) |q| q.q else null, xq, n, b.q, .bf16);
+-            try f.dense8(a.gate, if (a.fp8) |q| q.gate else null, xq, n, b.gate, .bf16);
++            try f.dense8(a.q, if (a.fp8) |q| q.q else null, exAt(qp, i, 0), xq, n, b.q, .bf16);
++            try f.dense8(a.gate, if (a.fp8) |q| q.gate else null, exAt(qp, i, 4), xq, n, b.gate, .bf16);
+             try s.wait(sd.join);
+             const cv = st.conv[i];
+             const hs = f.hist;
+@@ -774,7 +857,7 @@ pub const Forward = struct {
+                     try kernels.attend(&f.m.attn, s, sr, lay_i, p.stride, b.parts.slots, b.qo + r0 * hh * hd * 2, st.cache(i), b.tab + r0 * hh * kernels.extent * 2, b.parts.o, b.parts.ml, b.sink + r0 * hh * 2, b.gate + r0 * hh * hd * 2, b.att + r0 * hh * hd * 2);
+                 }
+             }
+-            try f.dense8(a.o, if (a.fp8) |q| q.o else null, b.att, n, f.slot(b.ao, n), .f32);
++            try f.dense8(a.o, if (a.fp8) |q| q.o else null, exAt(qp, i, 5), b.att, n, f.slot(b.ao, n), .f32);
+             const ao = try f.summed(b.ao, n, b.moe);
+             const boundary = i % c.block_layers == 0;
+             if (boundary) {
+@@ -825,6 +908,12 @@ pub const Forward = struct {
+     }
+ };
+ 
++/// Where a prompt call's Q8Prompt holds layer `i`'s projection `j` (pack_weights.q8_order), else 0.
++fn exAt(qp: ?*const Q8Prompt, i: usize, j: usize) u64 {
++    const q = qp orelse return 0;
++    return q.at(i % 2, j);
++}
++
+ /// A conv site's hist rows when the call records them (0: none).
+ fn histAt(h: ?Hist, i: usize, j: usize) u64 {
+     const x = h orelse return 0;
+diff --git a/zig/src/families/inkling2/ops.zig b/zig/src/families/inkling2/ops.zig
+index d2ee841..3a18939 100644
+--- a/zig/src/families/inkling2/ops.zig
++++ b/zig/src/families/inkling2/ops.zig
+@@ -54,6 +54,9 @@ pub const Kernels = struct {
+     rowdot_rows: [2]cuda.Function, // tf_ink2_rowdot_r8, _r16: tf_ink2_rowdot's bits, each weight read once for the rows
+     rowdot8: [4]cuda.Function, // tf_ink2_rowdot8_r1, _r4, _r8, _r16: TF_INKLING2_ATTN_FP8's e4m3 rows
+     fp8_rows: cuda.Function,
++    q8_rows: cuda.Function, // tf_ink2_q8_rows: TF_INKLING2_DENSE_FP8 / _HEAD_FP8's load-time int8 quantizer
++    q8_expand: cuda.Function, // tf_ink2_q8_expand: a prompt GEMM's bf16 weight from its int8 codes
++    q8dot: [q8_launches.len]cuda.Function, // tf_ink2_q8dot_r{R}_c{NC}, q8_launches' order
+     topk: cuda.Function,
+     route: cuda.Function, // tf_ink2_route: rowdot's sigmoid scores and topk's picks in one launch
+     route_fused: bool, // TF_INKLING2_ROUTE_FUSED (default on): decode rows take `route`
+@@ -86,6 +89,13 @@ pub const Kernels = struct {
+             .rowdot_rows = .{ try mod.function("tf_ink2_rowdot_r8"), try mod.function("tf_ink2_rowdot_r16") },
+             .rowdot8 = .{ try mod.function("tf_ink2_rowdot8_r1"), try mod.function("tf_ink2_rowdot8_r4"), try mod.function("tf_ink2_rowdot8_r8"), try mod.function("tf_ink2_rowdot8_r16") },
+             .fp8_rows = try mod.function("tf_ink2_fp8_rows"),
++            .q8_rows = try mod.function("tf_ink2_q8_rows"),
++            .q8_expand = try mod.function("tf_ink2_q8_expand"),
++            .q8dot = blk: {
++                var f: [q8_launches.len]cuda.Function = undefined;
++                inline for (q8_launches, 0..) |l, i| f[i] = try mod.function(std.fmt.comptimePrint("tf_ink2_q8dot_r{d}_c{d}", .{ l[0], l[1] }));
++                break :blk f;
++            },
+             .topk = try mod.function("tf_ink2_topk"),
+             .route = try mod.function("tf_ink2_route"),
+             .route_fused = try @import("sys").environment.read(bool, "TF_INKLING2_ROUTE_FUSED", true),
+@@ -174,6 +184,62 @@ pub fn fp8Rows(k: *const Kernels, s: cuda.Stream, w: u64, codes: u64, scale: u64
+     try go(k.fp8_rows, s, .{ .x = @intCast(n) }, 256, &a);
+ }
+ 
++/// An 8-bit [n, k] weight (TF_INKLING2_DENSE_FP8 / TF_INKLING2_HEAD_FP8, bf16 freed at load): int8 codes [n, k] and
++/// an fp32 scale a 128-column group [n, k / 128] (amax / 127). k % 128 == 0.
++pub const Q8Linear = struct { codes: u64, scale: u64, n: u32, k: u32 };
++
++pub const q8_group = 128;
++
++/// ops.cu's tf_ink2_q8dot_r{R}_c{NC} launches: R rows a block row, NC outputs a warp.
++const q8_launches = [_][2]u32{ .{ 1, 1 }, .{ 1, 2 }, .{ 2, 1 }, .{ 2, 2 }, .{ 4, 1 }, .{ 4, 2 }, .{ 8, 2 }, .{ 16, 2 } };
++
++/// The launch q8dot takes for `rows` (1..16) of `w` (an index into q8_launches), measured on GB10: a narrow weight
++/// (under 1024 outputs) runs a block row a row (its grid is too small otherwise); a wide one that the L2 holds 1, 2 or
++/// 4 rows a block row at 2 outputs a warp; a weight past the L2 (the head) every row in one block row. Every launch
++/// gives a row the same bits (q8Rows' sums do not depend on R, NC or the grid).
++fn q8Launch(w: Q8Linear, rows: usize) usize {
++    const bytes = @as(usize, w.n) * w.k;
++    if (w.n < 1024) return if (rows <= 4) 0 else if (rows <= 8) 1 else 3;
++    if (bytes > 16 << 20) return switch (rows) {
++        1 => 0,
++        2 => 2,
++        3, 4 => 4,
++        5...8 => 6,
++        else => 7,
++    };
++    return if (rows == 1) 0 else if (rows == 2) 2 else 5;
++}
++
++/// out[row, j] = x[row] . (codes[j] * scale[j, group]) for 1..16 rows, bf16 or fp32 out, sigmoid when `sigmoid`.
++pub fn q8dot(k: *const Kernels, s: cuda.Stream, x: u64, w: Q8Linear, out: u64, rows: usize, out_bf16: bool, sigmoid: bool) !void {
++    if (rows == 0 or rows > fp8_rows_max or w.k % q8_group != 0) return error.Inkling2Fp8Rows;
++    const i = q8Launch(w, rows);
++    const r: usize = q8_launches[i][0];
++    const nc: usize = q8_launches[i][1];
++    var a: cuda.Args = .{};
++    for ([_]u64{ x, w.codes, w.scale, out }) |v| a.add(v);
++    for ([_]i32{ int(rows), int(w.n), int(w.k), @intFromBool(out_bf16), @intFromBool(sigmoid) }) |v| a.add(v);
++    try go(k.q8dot[i], s, .{ .x = @intCast((w.n + 8 * nc - 1) / (8 * nc)), .y = @intCast((rows + r - 1) / r) }, 256, &a);
++}
++
++/// Quantize bf16 [n, c] at `w` into int8 `codes` [n, c] and fp32 `scale` [n, c / 128] (amax / 127 a group).
++pub fn q8Rows(k: *const Kernels, s: cuda.Stream, w: u64, codes: u64, scale: u64, n: usize, c: usize) !void {
++    if (c % q8_group != 0) return error.Inkling2Fp8Rows;
++    var a: cuda.Args = .{};
++    for ([_]u64{ w, codes, scale }) |v| a.add(v);
++    a.add(int(c));
++    try go(k.q8_rows, s, .{ .x = @intCast(n) }, 256, &a);
++}
++
++/// `w` as bf16 [n, k] at `out` (code * scale, rounded once): a prompt GEMM's weight.
++pub fn q8Expand(k: *const Kernels, s: cuda.Stream, w: Q8Linear, out: u64) !void {
++    const vecs: i64 = @intCast(@as(usize, w.n) * w.k / 16);
++    var a: cuda.Args = .{};
++    for ([_]u64{ w.codes, w.scale, out }) |v| a.add(v);
++    a.add(vecs);
++    try go(k.q8_expand, s, .{ .x = @intCast(@divTrunc(vecs + 255, 256)) }, 256, &a);
++}
++
+ /// The router's picks and weights from fp32 sigmoid scores [rows, experts] and the selection bias.
+ pub fn topk(k: *const Kernels, s: cuda.Stream, scores: u64, bias: u64, pick: u64, wts: u64, rows: usize, experts: usize, top: usize, scale: f32) !void {
+     if (experts > 512 * 8 or top > 32) return error.Inkling2RouterShape;
+diff --git a/zig/src/families/inkling2/pack_weights.zig b/zig/src/families/inkling2/pack_weights.zig
+index 230a01f..185843c 100644
+--- a/zig/src/families/inkling2/pack_weights.zig
++++ b/zig/src/families/inkling2/pack_weights.zig
+@@ -21,6 +21,17 @@ pub const Bf16Linear = struct {
+ pub const Linear = union(enum) {
+     exl3: cuda.exl3.Weight,
+     bf16: Bf16Linear,
++    q8: ops.Q8Linear, // TF_INKLING2_DENSE_FP8 / TF_INKLING2_HEAD_FP8: 8-bit codes, the bf16 copy freed at load
++};
++
++/// Load-time 8-bit weights (lossy, opt-in; BF16 dense checkpoints only): `dense` takes every layer's q, k, v, r,
++/// gate and o, `head` the rank's unembedding rows, as int8 codes with an fp32 scale a 128-column group (a row-scaled
++/// e4m3 copy measured ~2.6% rms error on these weights, int8 groups ~0.7%). Each is quantized on the device right
++/// after it loads and its bf16 buffer freed, so the load never holds both copies of more than one layer.
++pub const Fp8Load = struct {
++    k: ?*const ops.Kernels = null,
++    dense: bool = false,
++    head: bool = false,
+ };
+ 
+ pub const LayerExperts = union(enum) {
+@@ -53,6 +64,9 @@ pub const Attention = struct {
+     fp8: ?Attn8 = null, // TF_INKLING2_ATTN_FP8: decode rows' e4m3 copies of the wide projections
+ };
+ 
++/// A layer's 8-bit projections in the order a prompt call expands them into its bf16 slots (forward.Q8Prompt).
++pub const q8_order = .{ "q", "k", "v", "r", "gate", "o" };
++
+ /// The wide bf16 projections (86% of a layer's attention bytes) as e4m3 rows; k, v and r stay bf16 (narrow, and
+ /// they run beside q on the side stream, where e4m3 rows were no faster on GB10).
+ pub const Attn8 = struct { q: ops.Fp8Linear, gate: ops.Fp8Linear, o: ops.Fp8Linear };
+@@ -79,6 +93,8 @@ pub const Weights = struct {
+     share: shard.Share,
+     is_modelopt: bool = false, // ModelOpt NVFP4/MXFP8 routed experts (else EXL3)
+     bf16_dense: bool = false, // attention projections and head BF16: ModelOpt, or EXL3 experts alone
++    dense_fp8: bool = false, // TF_INKLING2_DENSE_FP8: the layers' projections are 8-bit (Linear.q8), no bf16 copy
++    head_fp8: bool = false, // TF_INKLING2_HEAD_FP8: the head is 8-bit (Linear.q8), no bf16 copy
+     padded_vocab: usize = 0,
+     embed: u64 = 0, // bf16 [vocab][hidden], whole on every rank
+     embed_norm: u64 = 0,
+@@ -125,6 +141,44 @@ pub const Weights = struct {
+         try s.synchronize();
+     }
+ 
++    /// A bf16 Linear as int8 codes and group scales on `s`; its bf16 buffer is freed once the stream drains.
++    fn toQ8(w: *Weights, k: *const ops.Kernels, s: cuda.Stream, lin: Linear) !Linear {
++        const b = switch (lin) {
++            .bf16 => |x| x,
++            else => return error.Inkling2Fp8Weights,
++        };
++        if (b.k % ops.q8_group != 0) return error.Inkling2Fp8Rows;
++        const codes: usize = (@as(usize, b.n) * b.k + 255) / 256 * 256;
++        var buf = try cuda.DeviceBuffer.alloc(w.d, codes + @as(usize, b.n) * (b.k / ops.q8_group) * 4);
++        errdefer buf.free();
++        try ops.q8Rows(k, s, b.ptr, buf.ptr, buf.ptr + codes, b.n, b.k);
++        try s.synchronize();
++        try w.buffers.append(w.gpa, buf);
++        w.bytes += buf.len;
++        w.drop(b.ptr);
++        return .{ .q8 = .{ .codes = buf.ptr, .scale = buf.ptr + codes, .n = b.n, .k = b.k } };
++    }
++
++    /// Free the buffer `put` made at `ptr` (a weight now held another way).
++    fn drop(w: *Weights, ptr: u64) void {
++        var i = w.buffers.items.len;
++        while (i > 0) {
++            i -= 1;
++            if (w.buffers.items[i].ptr != ptr) continue;
++            var b = w.buffers.swapRemove(i);
++            w.bytes -= b.len;
++            b.free();
++            return;
++        }
++        unreachable; // every Linear's bf16 rows came from put
++    }
++
++    /// The layer's projections as 8-bit weights (TF_INKLING2_DENSE_FP8), their bf16 rows freed.
++    fn layerToQ8(w: *Weights, k: *const ops.Kernels, s: cuda.Stream, l: *Layer) !void {
++        const a = &l.attn;
++        inline for (q8_order) |name| @field(a, name) = try w.toQ8(k, s, @field(a, name));
++    }
++
+     fn put(ctx: *anyopaque, bytes: []const u8) anyerror!u64 {
+         const w: *Weights = @ptrCast(@alignCast(ctx));
+         const b = try cuda.DeviceBuffer.fromHost(w.d, bytes);
+@@ -355,7 +409,7 @@ const Loader = struct {
+ };
+ 
+ /// The rank's weights of `layers`, the embedding whole, its vocabulary's head rows.
+-pub fn load(gpa: std.mem.Allocator, io: std.Io, d: *const cuda.Driver, dense: *cuda.exl3.Dense, stream: cuda.Stream, dir: []const u8, c: cfg.Config, rank: usize, world: usize) !Weights {
++pub fn load(gpa: std.mem.Allocator, io: std.Io, d: *const cuda.Driver, dense: *cuda.exl3.Dense, stream: cuda.Stream, dir: []const u8, c: cfg.Config, rank: usize, world: usize, f8: Fp8Load) !Weights {
+     const book: ?exl3.Codebook = blk: {
+         const path = try std.fs.path.join(gpa, &.{ dir, "config.json" });
+         defer gpa.free(path);
+@@ -381,6 +435,12 @@ pub fn load(gpa: std.mem.Allocator, io: std.Io, d: *const cuda.Driver, dense: *c
+         break :blk p;
+     };
+     var w: Weights = .{ .gpa = gpa, .d = d, .config = c, .share = undefined, .is_modelopt = is_modelopt, .bf16_dense = bf16_dense, .padded_vocab = padded };
++    if ((f8.dense or f8.head) and (!bf16_dense or f8.k == null)) {
++        std.log.warn("inkling2: TF_INKLING2_DENSE_FP8 / TF_INKLING2_HEAD_FP8 take BF16 dense weights; this checkpoint keeps its own", .{});
++    } else {
++        w.dense_fp8 = f8.dense;
++        w.head_fp8 = f8.head;
++    }
+     const u = w.units();
+     w.share = try shard.Share.ofUnits(&c, padded, u[0], u[1], rank, world);
+     errdefer w.deinit();
+@@ -388,6 +448,7 @@ pub fn load(gpa: std.mem.Allocator, io: std.Io, d: *const cuda.Driver, dense: *c
+     w.layers = try gpa.alloc(Layer, c.layers);
+     for (w.layers, 0..) |*l, i| {
+         l.* = try L.layer(@intCast(i));
++        if (w.dense_fp8) try w.layerToQ8(f8.k.?, stream, l);
+         ck.release(); // the pages read so far, before they crowd the device's allocations
+     }
+     w.embed = try L.put((try L.expect("embed.weight", .{}, .bf16, &.{ c.vocab, c.hidden })).bytes);
+@@ -398,6 +459,7 @@ pub fn load(gpa: std.mem.Allocator, io: std.Io, d: *const cuda.Driver, dense: *c
+     if (bf16_dense) {
+         const head_t = try L.expect("unembed.weight", .{}, .bf16, &.{ padded, c.hidden });
+         w.head = .{ .bf16 = .{ .ptr = try L.rows(head_t, v.lo, v.hi), .n = @intCast(v.len()), .k = c.hidden } };
++        if (w.head_fp8) w.head = try w.toQ8(f8.k.?, stream, w.head);
+     } else {
+         w.head = .{ .exl3 = try exl3.linear(gpa, &ck, L.sink, prefix ++ "unembed", padded, c.hidden, if (w.share.whole()) .whole else .{ .cols = v }) };
+     }
+diff --git a/zig/src/platform/environment.zig b/zig/src/platform/environment.zig
+index eddeacc..fb96ac7 100644
+--- a/zig/src/platform/environment.zig
++++ b/zig/src/platform/environment.zig
+@@ -183,6 +183,8 @@ pub const rules = [_]Rule{
+     .{ .name = "TF_INKLING2_RANK", .scope = .inkling2, .kind = .u32, .forms = "a whole rank index, 0..world-1 (unset with TF_INKLING2_WORLD gives one rank)" },
+     .{ .name = "TF_INKLING2_WORLD", .scope = .inkling2, .kind = .u32, .min = 1, .forms = "a whole rank count, 2 or 4 on CUDA (unset with TF_INKLING2_RANK gives one rank)" },
+     .{ .name = "TF_INKLING2_ATTN_FP8", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1, lossy: decode rows read e4m3 row-scaled copies of the q, gate and o projections; unset or blank is 0)" },
++    .{ .name = "TF_INKLING2_DENSE_FP8", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1, lossy: BF16 dense checkpoints load q, k, v, r, gate and o as 8-bit weights, int8 codes with an fp32 scale a 128-column group, and free the bf16 copies; decode on 8-bit rows, prompt GEMMs on a bf16 expansion made a layer ahead; replaces TF_INKLING2_ATTN_FP8; unset or blank is 0)" },
++    .{ .name = "TF_INKLING2_HEAD_FP8", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1, lossy: a BF16 checkpoint's head rows load as 8-bit weights, int8 codes with an fp32 scale a 128-column group, and the bf16 copy is freed; the DSpark drafter keeps its own head; unset or blank is 0)" },
+     .{ .name = "TF_INKLING2_EXL3_FAST", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: EXL3 mcg experts decode on tf_exl3_grouped_dec_1 and, from 768 rows with uniform 2-4 bit widths, run the 64-member tiled prompt kernels, fp32 sums in another order; unset or blank is 1)" },
+     .{ .name = "TF_INKLING2_PREFILL_TC", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1, lossy: prompt experts quantize activations to NVFP4 and run sm_121a block-scaled FP4 mma; unset or blank is 0)" },
+     .{ .name = "TF_INKLING2_DSPARK_FP8", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: DSpark's layers, draft head and folded Markov head read e4m3 row-scaled copies, drafts alone; unset or blank is 1)" },
+-- 
+2.43.0
+

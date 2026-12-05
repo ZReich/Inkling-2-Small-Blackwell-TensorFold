@@ -1,0 +1,1044 @@
+From b372440dc3dc37a4d13fd46bec7d9cc45d082b74 Mon Sep 17 00:00:00 2001
+From: Zach Reichert <ZReich@users.noreply.github.com>
+Date: Fri, 4 Dec 2026 06:28:05 +0000
+Subject: [PATCH] 0095: inkling2-small: EXP-009 2.25-bit Sink-Protected Page-0
+ Anchor-WHT global KV (TF_INKLING2_KV_ANCHOR2)
+
+---
+ zig/kernels/cuda/inkling2/attention.cu        | 448 ++++++++++++++++++
+ zig/kernels/cuda/inkling2/kv2.cuh             | 115 +++++
+ zig/kernels/cuda/inkling2/prompt_attention.cu | 111 +++++
+ zig/src/families/inkling2/forward.zig         |  38 +-
+ zig/src/families/inkling2/kept.zig            |  19 +-
+ zig/src/families/inkling2/kernels.zig         |  66 ++-
+ zig/src/platform/environment.zig              |   1 +
+ 7 files changed, 787 insertions(+), 11 deletions(-)
+ create mode 100644 zig/kernels/cuda/inkling2/kv2.cuh
+
+diff --git a/zig/kernels/cuda/inkling2/attention.cu b/zig/kernels/cuda/inkling2/attention.cu
+index 1b222de..5da834e 100644
+--- a/zig/kernels/cuda/inkling2/attention.cu
++++ b/zig/kernels/cuda/inkling2/attention.cu
+@@ -9,6 +9,7 @@
+ #include "common/pdl.cuh"
+ #include "common/qmm_frag.cuh"
+ #include "kv4.cuh"
++#include "kv2.cuh"
+ 
+ namespace ink2 {
+ 
+@@ -1193,3 +1194,450 @@ tf_ink2_attn_sl_prompt4(const uint16_t* __restrict__ q,
+         }
+     }
+ }
++
++// EXP-009: Sink-Protected Page-0 Anchor-WHT 2.25-bit global KV kernels (TF_INKLING2_KV_ANCHOR2=1).
++extern "C" __global__ void __launch_bounds__(32)
++    tf_ink2_prep2(TF_INK2_PREP_ARGS, uint16_t* __restrict__ kst, uint16_t* __restrict__ vst) {
++    using namespace ink2;
++    const int row = blockIdx.x, y = blockIdx.y, lane = threadIdx.x;
++    const int pos = rpos[row];
++    const Seg s = segs[rseg[row]];
++    const float tau = (global && pos >= static_cast<int>(floor_pos))
++                          ? 1.0f + alpha * logf(static_cast<float>(pos + 1) / floor_pos)
++                          : 1.0f;
++    float x[4];
++    if (y < heads) {
++        const uint16_t* src = q_raw + (static_cast<size_t>(row) * heads + y) * kDim;
++        for (int i = 0; i < 4; ++i) x[i] = bf(src[lane * 4 + i]) * bf(q_scale[y * kDim + lane * 4 + i]);
++        clip(x, qk_clip);
++        for (int i = 0; i < 4; ++i) x[i] = global ? bf(tobf(x[i])) * tau : x[i];
++        kv4::hadamard(x, lane);
++        uint16_t* dst = q_out + (static_cast<size_t>(row) * heads + y) * kDim;
++        for (int i = 0; i < 4; ++i) dst[lane * 4 + i] = tobf(x[i]);
++        float r = lane < kRel ? bf(rel_raw[(static_cast<size_t>(row) * heads + y) * kRel + lane]) *
++                                    bf(rel_scale[y * kRel + lane])
++                              : 0.0f;
++        const float norm = sqrtf(warpSum(r * r));
++        if (norm > rel_clip) r *= rel_clip / norm;
++        if (lane < kRel) rel_out[(static_cast<size_t>(row) * heads + y) * kRel + lane] = tobf(r);
++        return;
++    }
++    const bool key = y < heads + kv_heads;
++    const int h = key ? y - heads : y - heads - kv_heads;
++    uint16_t* raw_io = const_cast<uint16_t*>(key ? k_raw : v_raw) + (static_cast<size_t>(row) * kv_heads + h) * kDim;
++    for (int i = 0; i < 4; ++i) x[i] = bf(raw_io[lane * 4 + i]);
++    if (key) {
++        clip(x, qk_clip);
++    } else {
++        const float r = rsqrtf(warpSum(x[0] * x[0] + x[1] * x[1] + x[2] * x[2] + x[3] * x[3]) / kDim + eps);
++        for (int i = 0; i < 4; ++i) x[i] *= r;
++    }
++    for (int i = 0; i < 4; ++i) x[i] = bf(tobf(x[i]));
++    kv4::hadamard(x, lane);
++    if (pos < kv2::kPage) {
++        uint16_t* dst = (key ? kst : vst) + kv2::sinkTailOffset(s.pad, kv_heads, h, pos) + lane * 4;
++        for (int i = 0; i < 4; ++i) dst[i] = tobf(x[i]);
++    } else {
++        for (int i = 0; i < 4; ++i) raw_io[lane * 4 + i] = tobf(x[i]);
++    }
++}
++
++extern "C" __global__ void __launch_bounds__(32)
++    tf_ink2_pack_anchor2(const uint16_t* __restrict__ k_rot, const uint16_t* __restrict__ v_rot,
++                         uint8_t* __restrict__ kc, uint8_t* __restrict__ vc, uint8_t* __restrict__ ks,
++                         uint8_t* __restrict__ vs, uint16_t* __restrict__ kst, uint16_t* __restrict__ vst,
++                         const ink2::Seg* __restrict__ segs, const int* __restrict__ pt, int max_pages, int kv_heads) {
++    using namespace ink2;
++    const Seg s = segs[blockIdx.z];
++    const int slot = s.pad, p0 = s.p0, n = s.n, row0 = s.row0;
++    const int y = blockIdx.y, lane = threadIdx.x;
++    const bool key = y < kv_heads;
++    const int h = key ? y : y - kv_heads;
++    const int p_end = p0 + n;
++    const int b_first = max(kv2::kPage, p0 & ~63);
++    const int b0 = b_first + static_cast<int>(blockIdx.x) * kv2::kPage;
++    if (b0 >= p_end) return;
++    const uint16_t* rot = key ? k_rot : v_rot;
++    uint16_t* st_base = (key ? kst : vst) + kv2::sinkTailOffset(slot, kv_heads, h, 0);
++    if (b0 + kv2::kPage > p_end) {
++        const int t_lo = max(b0, p0);
++        for (int t = t_lo; t < p_end; ++t) {
++            const uint16_t* src = rot + (static_cast<size_t>(row0 + t - p0) * kv_heads + h) * kDim + lane * 4;
++            uint16_t* dst = st_base + static_cast<size_t>(64 + (t & 127)) * kDim + lane * 4;
++#pragma unroll
++            for (int i = 0; i < 4; ++i) dst[i] = src[i];
++        }
++        return;
++    }
++    const bool mirror_tail = (b0 == (p_end & ~63) - kv2::kPage);
++    float sum[4] = {0.0f, 0.0f, 0.0f, 0.0f};
++    for (int t = 0; t < kv2::kPage; ++t) {
++        const int pos = b0 + t;
++        const uint16_t* src = (pos < p0) ? (st_base + static_cast<size_t>(64 + (pos & 127)) * kDim + lane * 4)
++                                         : (rot + (static_cast<size_t>(row0 + pos - p0) * kv_heads + h) * kDim + lane * 4);
++        uint16_t* mdst = (mirror_tail && pos >= p0)
++                             ? (st_base + static_cast<size_t>(64 + (pos & 127)) * kDim + lane * 4)
++                             : nullptr;
++#pragma unroll
++        for (int i = 0; i < 4; ++i) {
++            const uint16_t v16 = src[i];
++            if (mdst) mdst[i] = v16;
++            sum[i] += bf(v16);
++        }
++    }
++    const int phys_page = pt[slot * max_pages + (b0 >> 10)];
++    uint8_t* codes = key ? kc : vc;
++    uint8_t* meta = key ? ks : vs;
++    const size_t mb = kv2::metaBase(phys_page, kv_heads, h);
++    const int blk = (b0 & 1023) >> 6;
++    uint8_t* anc_dst = meta + mb + kv2::kScaleBytes + blk * kDim + lane * 4;
++    float anc[4];
++#pragma unroll
++    for (int i = 0; i < 4; ++i) {
++        const uint8_t b8 = kv2::toFp8(sum[i] * (1.0f / 64.0f));
++        anc_dst[i] = b8;
++        anc[i] = kv2::fromFp8(b8);
++    }
++    __half* sc_dst = reinterpret_cast<__half*>(meta + mb) + (b0 & 1023);
++    for (int t = 0; t < kv2::kPage; ++t) {
++        const int pos = b0 + t;
++        const uint16_t* src = (pos < p0) ? (st_base + static_cast<size_t>(64 + (pos & 127)) * kDim + lane * 4)
++                                         : (rot + (static_cast<size_t>(row0 + pos - p0) * kv_heads + h) * kDim + lane * 4);
++        float r[4];
++        float ss = 0.0f;
++#pragma unroll
++        for (int i = 0; i < 4; ++i) {
++            r[i] = bf(src[i]) - anc[i];
++            ss += r[i] * r[i];
++        }
++        ss = warpSum(ss);
++        const float rms = fmaxf(sqrtf(ss * (1.0f / 128.0f)), 1e-6f);
++        const __half rms_h = __float2half_rn(rms);
++        const float inv = 1.0f / fmaxf(__half2float(rms_h), 1e-6f);
++        const uint8_t p = kv2::quant1(r[0] * inv) | (kv2::quant1(r[1] * inv) << 2) |
++                          (kv2::quant1(r[2] * inv) << 4) | (kv2::quant1(r[3] * inv) << 6);
++        codes[kv2::codeOffset(phys_page, kv_heads, h, (b0 & 1023) + t) + lane] = p;
++        if (lane == 0) sc_dst[t] = rms_h;
++    }
++}
++
++extern "C" __global__ void __launch_bounds__(32)
++    tf_ink2_prep_conv2(TF_INK2_PREP_ARGS, uint8_t* __restrict__ kmeta, uint8_t* __restrict__ vmeta,
++                       ink2::ConvPrep cp, const int* __restrict__ pt, int max_pages,
++                       uint16_t* __restrict__ kst, uint16_t* __restrict__ vst) {
++    using namespace ink2;
++    tf_pdl::enter();
++    const int y = blockIdx.y, lane = threadIdx.x;
++    if (y < heads) {
++        const int row = blockIdx.x;
++        if (row < cp.n_streams && false) return;
++        const int pos = rpos[row];
++        const float tau = (global && pos >= static_cast<int>(floor_pos))
++                              ? 1.0f + alpha * logf(static_cast<float>(pos + 1) / floor_pos)
++                              : 1.0f;
++        float x[4];
++        const uint16_t* src = q_raw + (static_cast<size_t>(row) * heads + y) * kDim;
++        for (int i = 0; i < 4; ++i) x[i] = bf(src[lane * 4 + i]) * bf(q_scale[y * kDim + lane * 4 + i]);
++        clip(x, qk_clip);
++        for (int i = 0; i < 4; ++i) x[i] = global ? bf(tobf(x[i])) * tau : x[i];
++        kv4::hadamard(x, lane);
++        uint16_t* dst = q_out + (static_cast<size_t>(row) * heads + y) * kDim;
++        for (int i = 0; i < 4; ++i) dst[lane * 4 + i] = tobf(x[i]);
++        float r = lane < kRel ? bf(rel_raw[(static_cast<size_t>(row) * heads + y) * kRel + lane]) *
++                                    bf(rel_scale[y * kRel + lane])
++                              : 0.0f;
++        const float norm = sqrtf(warpSum(r * r));
++        if (norm > rel_clip) r *= rel_clip / norm;
++        if (lane < kRel) rel_out[(static_cast<size_t>(row) * heads + y) * kRel + lane] = tobf(r);
++        return;
++    }
++    if (static_cast<int>(blockIdx.x) >= cp.n_streams) return;
++    const int4 sg = cp.segs[blockIdx.x];
++    if (sg.y <= 0) return;
++    const bool key = y < heads + kv_heads;
++    const int h = key ? y - heads : y - heads - kv_heads;
++    const int C = kv_heads * kDim, c0 = h * kDim + lane * 4;
++    const float* in = reinterpret_cast<const float*>(key ? k_raw : v_raw);
++    float* st = (key ? cp.k_state : cp.v_state) + static_cast<size_t>(sg.z) * cp.state_stride;
++    const uint16_t* w = key ? cp.k_w : cp.v_w;
++    const float* dyn = key ? cp.k_dyn : cp.v_dyn;
++    float* hist = key ? cp.k_hist : cp.v_hist;
++    float h0[4], h1[4], h2[4];
++    for (int i = 0; i < 4; ++i) {
++        h0[i] = st[c0 + i];
++        h1[i] = st[C + c0 + i];
++        h2[i] = st[2 * C + c0 + i];
++    }
++    uint16_t* st_base = (key ? kst : vst) + kv2::sinkTailOffset(sg.z, kv_heads, h, 0);
++    const int first_pos = rpos[sg.x];
++    if (first_pos >= 128 && (first_pos & 63) < 32) {
++        const int b0 = (first_pos & ~63) - kv2::kPage;
++        const int phys_page = pt[sg.z * max_pages + (b0 >> 10)];
++        kv2::packBlock64Warp(st_base, lane, b0, phys_page, kv_heads, h,
++                             reinterpret_cast<uint8_t*>(key ? kc : vc), key ? kmeta : vmeta);
++    }
++    for (int t = sg.x; t < sg.x + sg.y; ++t) {
++        const size_t at = static_cast<size_t>(t) * C + c0;
++        float x[4];
++        for (int i = 0; i < 4; ++i) {
++            const int c = c0 + i;
++            const float xin = in[at + i];
++            if (hist) hist[at + i] = xin;
++            float cy;
++            if (dyn) {
++                const float* d = dyn + (static_cast<size_t>(t) * kv_heads + h) * 4;
++                cy = __fadd_rn(__fmul_rn(__fadd_rn(bf(w[c]), d[0]), xin),
++                               __fmul_rn(__fadd_rn(bf(w[C + c]), d[1]), h2[i]));
++                cy = __fadd_rn(cy, __fmul_rn(__fadd_rn(bf(w[2 * C + c]), d[2]), h1[i]));
++                cy = __fadd_rn(cy, __fmul_rn(__fadd_rn(bf(w[3 * C + c]), d[3]), h0[i]));
++                cy = __fdiv_rn(__fadd_rn(cy, xin), 3.0f);
++            } else {
++                const uint16_t* wc = w + static_cast<size_t>(c) * 4;
++                cy = __fadd_rn(__fmul_rn(bf(wc[0]), h0[i]), __fmul_rn(bf(wc[1]), h1[i]));
++                cy = __fadd_rn(cy, __fmul_rn(bf(wc[2]), h2[i]));
++                cy = __fadd_rn(cy, __fmul_rn(bf(wc[3]), xin));
++                cy = __fdiv_rn(__fadd_rn(cy, xin), 2.2360679774997896f);
++            }
++            x[i] = bf(tobf(cy));
++            h0[i] = h1[i];
++            h1[i] = h2[i];
++            h2[i] = xin;
++        }
++        if (key) {
++            clip(x, qk_clip);
++        } else {
++            const float r = rsqrtf(warpSum(x[0] * x[0] + x[1] * x[1] + x[2] * x[2] + x[3] * x[3]) / kDim + eps);
++            for (int i = 0; i < 4; ++i) x[i] *= r;
++        }
++        for (int i = 0; i < 4; ++i) x[i] = bf(tobf(x[i]));
++        kv4::hadamard(x, lane);
++        const int pos = rpos[t];
++        const int idx = (pos < kv2::kPage) ? pos : (64 + (pos & 127));
++        uint16_t* dst = st_base + static_cast<size_t>(idx) * kDim + lane * 4;
++        for (int i = 0; i < 4; ++i) dst[i] = tobf(x[i]);
++    }
++    for (int i = 0; i < 4; ++i) {
++        st[c0 + i] = h0[i];
++        st[C + c0 + i] = h1[i];
++        st[2 * C + c0 + i] = h2[i];
++    }
++}
++
++extern "C" __global__ void __launch_bounds__(128)
++    tf_ink2_attn_db2(const uint16_t* q, const uint8_t* kc, const uint8_t* vc,
++                     const uint16_t* tab, const Seg* segs, const int2* tiles,
++                     float* __restrict__ part_o, float2* __restrict__ part_ml, int heads, int kv_heads, int ring,
++                     int window, int chunk, int c0, int chunks, float scale, int split,
++                     const uint8_t* kmeta, const uint8_t* vmeta, const int* pt, int max_pages,
++                     const uint16_t* kst, const uint16_t* vst) {
++    using namespace ink2;
++    tf_pdl::enter();
++    const int2 t = tiles[blockIdx.x];
++    const Seg s = segs[t.x];
++    const int kvh = blockIdx.y;
++    const int group = heads / kv_heads;
++    const int total = s.n * group;
++    const int m0 = t.y;
++    const int slot = s.pad;
++    const int full_end = (s.p0 >= 128) ? (s.p0 & ~63) : 0;
++    const int tile_hi = s.p0 + min(m0 + kKeys - 1, total - 1) / group;
++    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, tr = lane & 3;
++    const int w0 = m0 + warp * 16;
++    const bool busy = w0 < total;
++    const int b = blockIdx.z;
++    const int k_sub = split ? kSub : chunk;
++    const int c = split ? b / (chunk / kSub) : b;
++    const int sub = split ? b % (chunk / kSub) : 0;
++    const int b_lo = (c0 + c) * chunk + sub * k_sub;
++    const int b_hi = b_lo + k_sub - 1;
++    if (b_lo > tile_hi) return;
++    const int k_lo = b_lo;
++    const int k_hi = min(b_hi, tile_hi);
++
++    __shared__ __align__(16) uint16_t ks[kKeys * kPad];
++    __shared__ __align__(16) uint16_t vs[kKeys * kPad];
++
++    int pos[2], row[2], prow[2];
++    bool ok[2];
++    uint32_t qa[8][4];
++    for (int i = 0; i < 2; ++i) {
++        const int m = w0 + i * 8 + g;
++        ok[i] = m < total;
++        if (ok[i]) {
++            const int lr = m / group;
++            pos[i] = s.p0 + lr;
++            row[i] = s.row0 + lr;
++            prow[i] = row[i] * heads + kvh * group + (m % group);
++        } else {
++            pos[i] = row[i] = prow[i] = 0;
++        }
++    }
++    if (busy) {
++        for (int k = 0; k < 8; ++k) {
++            const uint16_t* q0 = ok[0] ? q + static_cast<size_t>(prow[0]) * kDim + k * 16 : nullptr;
++            const uint16_t* q1 = ok[1] ? q + static_cast<size_t>(prow[1]) * kDim + k * 16 : nullptr;
++            qa[k][0] = q0 ? pack(q0[2 * tr], q0[2 * tr + 1]) : 0u;
++            qa[k][1] = q1 ? pack(q1[2 * tr], q1[2 * tr + 1]) : 0u;
++            qa[k][2] = q0 ? pack(q0[8 + 2 * tr], q0[9 + 2 * tr]) : 0u;
++            qa[k][3] = q1 ? pack(q1[8 + 2 * tr], q1[9 + 2 * tr]) : 0u;
++        }
++    }
++    float acc[16][4];
++    for (int n = 0; n < 16; ++n) acc[n][0] = acc[n][1] = acc[n][2] = acc[n][3] = 0.0f;
++    float m[2] = {-INFINITY, -INFINITY};
++    float l[2] = {0.0f, 0.0f};
++
++    constexpr int kPer = kKeys * (kDim / 8) / 128;
++    const int col = (threadIdx.x & 15) * 8;
++    const uint16_t* kst_h = kst + kv2::sinkTailOffset(slot, kv_heads, kvh, 0);
++    const uint16_t* vst_h = vst + kv2::sinkTailOffset(slot, kv_heads, kvh, 0);
++
++    uint16_t kr[kPer], vr[kPer];
++    __half kq[kPer], vq[kPer];
++    uint2 ka_p = make_uint2(0, 0), va_p = make_uint2(0, 0);
++    bool next_raw = false;
++
++    auto fetch = [&](int kt) {
++        next_raw = (kt == 0 || kt >= full_end);
++        if (next_raw) return;
++        const int phys_page = pt[slot * max_pages + (kt >> 10)];
++        const int tok0 = kt & 1023;
++        const int blk = tok0 >> 6;
++        const size_t mb = kv2::metaBase(phys_page, kv_heads, kvh);
++        const __half* ks_p = reinterpret_cast<const __half*>(kmeta + mb) + tok0;
++        const __half* vs_p = reinterpret_cast<const __half*>(vmeta + mb) + tok0;
++        ka_p = *reinterpret_cast<const uint2*>(kmeta + mb + kv2::kScaleBytes + blk * kDim + col);
++        va_p = *reinterpret_cast<const uint2*>(vmeta + mb + kv2::kScaleBytes + blk * kDim + col);
++        const size_t cb0 = kv2::codeOffset(phys_page, kv_heads, kvh, tok0) + (col >> 2);
++#pragma unroll
++        for (int j = 0; j < kPer; ++j) {
++            const int key = (threadIdx.x + j * 128) >> 4;
++            const int kp = kt + key;
++            if (kp >= k_lo && kp <= k_hi) {
++                kr[j] = *reinterpret_cast<const uint16_t*>(kc + cb0 + static_cast<size_t>(key) * kv2::kCodeBytes);
++                vr[j] = *reinterpret_cast<const uint16_t*>(vc + cb0 + static_cast<size_t>(key) * kv2::kCodeBytes);
++                kq[j] = ks_p[key];
++                vq[j] = vs_p[key];
++            }
++        }
++    };
++
++    const int kt0 = (k_lo / kKeys) * kKeys;
++    if (kt0 <= k_hi) fetch(kt0);
++    for (int kt = kt0; kt <= k_hi; kt += kKeys) {
++        __syncthreads();
++        const bool cur_raw = next_raw;
++        float k_anc[8], v_anc[8];
++        if (!cur_raw) {
++            const uint8_t* kb = reinterpret_cast<const uint8_t*>(&ka_p);
++            const uint8_t* vb = reinterpret_cast<const uint8_t*>(&va_p);
++#pragma unroll
++            for (int i = 0; i < 8; ++i) {
++                k_anc[i] = kv2::fromFp8(kb[i]);
++                v_anc[i] = kv2::fromFp8(vb[i]);
++            }
++        }
++#pragma unroll
++        for (int j = 0; j < kPer; ++j) {
++            const int key = (threadIdx.x + j * 128) >> 4;
++            const int kp = kt + key;
++            uint4 kv = make_uint4(0, 0, 0, 0), vv = make_uint4(0, 0, 0, 0);
++            if (kp >= k_lo && kp <= k_hi) {
++                if (cur_raw) {
++                    const int idx = (kt == 0) ? key : (64 + (kp & 127));
++                    kv = *reinterpret_cast<const uint4*>(kst_h + static_cast<size_t>(idx) * kDim + col);
++                    vv = *reinterpret_cast<const uint4*>(vst_h + static_cast<size_t>(idx) * kDim + col);
++                } else {
++                    kv = kv2::deq8(kr[j], kq[j], k_anc);
++                    vv = kv2::deq8(vr[j], vq[j], v_anc);
++                }
++            }
++            *reinterpret_cast<uint4*>(ks + key * kPad + col) = kv;
++            *reinterpret_cast<uint4*>(vs + key * kPad + col) = vv;
++        }
++        __syncthreads();
++        if (kt + kKeys <= k_hi) fetch(kt + kKeys);
++        if (busy) {
++            float sc[8][4];
++#pragma unroll
++            for (int j = 0; j < 8; ++j) {
++                sc[j][0] = sc[j][1] = sc[j][2] = sc[j][3] = 0.0f;
++#pragma unroll
++                for (int k = 0; k < 8; ++k) {
++                    const uint16_t* kptr = ks + (8 * j + g) * kPad + k * 16;
++                    const uint32_t b0 = pack(kptr[2 * tr], kptr[2 * tr + 1]);
++                    const uint32_t b1 = pack(kptr[8 + 2 * tr], kptr[9 + 2 * tr]);
++                    qmm_frag::mma(sc[j], qa[k][0], qa[k][1], qa[k][2], qa[k][3], b0, b1);
++                }
++            }
++            float mx[2] = {-INFINITY, -INFINITY};
++#pragma unroll
++            for (int j = 0; j < 8; ++j) {
++#pragma unroll
++                for (int e = 0; e < 4; ++e) {
++                    const int i = e >> 1;
++                    const int kp = kt + 8 * j + 2 * tr + (e & 1);
++                    const bool live = ok[i] && kp <= pos[i];
++                    const int d = pos[i] - kp;
++                    const float bias = (live && d < kExtent) ? bf(tab[static_cast<size_t>(prow[i]) * kExtent + d]) : 0.0f;
++                    sc[j][e] = live ? (sc[j][e] * scale + bias) * kLog2e : -INFINITY;
++                    mx[i] = fmaxf(mx[i], sc[j][e]);
++                }
++            }
++            float alpha[2], mu[2];
++#pragma unroll
++            for (int i = 0; i < 2; ++i) {
++                mx[i] = fmaxf(mx[i], __shfl_xor_sync(0xffffffffu, mx[i], 1));
++                mx[i] = fmaxf(mx[i], __shfl_xor_sync(0xffffffffu, mx[i], 2));
++                const float mn = fmaxf(m[i], mx[i]);
++                mu[i] = mn == -INFINITY ? 0.0f : mn;
++                alpha[i] = exp2f(m[i] - mu[i]);
++                m[i] = mn;
++                l[i] *= alpha[i];
++            }
++            uint32_t pk[8][2];
++#pragma unroll
++            for (int j = 0; j < 8; ++j) {
++                uint16_t p[4];
++#pragma unroll
++                for (int e = 0; e < 4; ++e) {
++                    const int i = e >> 1;
++                    const float w = exp2f(sc[j][e] - mu[i]);
++                    p[e] = tobf(w);
++                    l[i] += w;
++                }
++                pk[j][0] = pack(p[0], p[1]);
++                pk[j][1] = pack(p[2], p[3]);
++            }
++#pragma unroll
++            for (int n = 0; n < 16; ++n) {
++                acc[n][0] *= alpha[0]; acc[n][1] *= alpha[0];
++                acc[n][2] *= alpha[1]; acc[n][3] *= alpha[1];
++            }
++#pragma unroll
++            for (int u = 0; u < 4; ++u) {
++#pragma unroll
++                for (int n = 0; n < 16; ++n) {
++                    const int d = 8 * n + g;
++                    const int kb = 16 * u + 2 * tr;
++                    const uint32_t b0 = pack(vs[kb * kPad + d], vs[(kb + 1) * kPad + d]);
++                    const uint32_t b1 = pack(vs[(kb + 8) * kPad + d], vs[(kb + 9) * kPad + d]);
++                    qmm_frag::mma(acc[n], pk[2 * u][0], pk[2 * u][1], pk[2 * u + 1][0], pk[2 * u + 1][1], b0, b1);
++                }
++            }
++        }
++    }
++    if (!busy) return;
++    for (int i = 0; i < 2; ++i) {
++        l[i] += __shfl_xor_sync(0xffffffffu, l[i], 1);
++        l[i] += __shfl_xor_sync(0xffffffffu, l[i], 2);
++        if (!ok[i] || b_lo > pos[i]) continue;
++        const size_t at = static_cast<size_t>(prow[i]) * chunks + (split ? b : (c - c0));
++        if (tr == 0) part_ml[at] = make_float2(m[i], l[i]);
++        float* o = part_o + at * kDim + 2 * tr;
++        for (int n = 0; n < 16; ++n) {
++            o[8 * n] = acc[n][2 * i];
++            o[8 * n + 1] = acc[n][2 * i + 1];
++        }
++    }
++}
+diff --git a/zig/kernels/cuda/inkling2/kv2.cuh b/zig/kernels/cuda/inkling2/kv2.cuh
+new file mode 100644
+index 0000000..ecc21ef
+--- /dev/null
++++ b/zig/kernels/cuda/inkling2/kv2.cuh
+@@ -0,0 +1,115 @@
++// EXP-009 Sink-Protected Page-0 Anchor-WHT 2.25-bit global KV cache (TF_INKLING2_KV_ANCHOR2=1).
++#pragma once
++#include <cstdint>
++#include <cuda_bf16.h>
++#include <cuda_fp16.h>
++#include <cuda_fp8.h>
++
++namespace kv2 {
++
++constexpr int kDim = 128;
++constexpr int kPage = 64;
++constexpr int kPoolTokens = 1024;
++constexpr int kBlocksPerPage = kPoolTokens / kPage;
++constexpr int kCodeBytes = kDim / 4;
++constexpr int kScaleBytes = kPoolTokens * 2;
++constexpr int kAncBytes = kBlocksPerPage * kDim;
++constexpr int kMetaBytesPerHead = kScaleBytes + kAncBytes;
++constexpr int kSinkTailTokens = 192;
++
++constexpr float kLm0 = -1.5104f;
++constexpr float kLm1 = -0.4528f;
++constexpr float kLm2 = 0.4528f;
++constexpr float kLm3 = 1.5104f;
++constexpr float kTh0 = -0.9816f;
++constexpr float kTh1 = 0.0f;
++constexpr float kTh2 = 0.9816f;
++
++__device__ __forceinline__ uint8_t quant1(float v) {
++    return static_cast<uint8_t>((v >= kTh0) + (v >= kTh1) + (v >= kTh2));
++}
++
++__device__ __forceinline__ float lmVal(int c) {
++    return (c == 0) ? kLm0 : ((c == 1) ? kLm1 : ((c == 2) ? kLm2 : kLm3));
++}
++
++__device__ __forceinline__ uint8_t toFp8(float v) {
++    const __nv_fp8_storage_t s = __nv_cvt_float_to_fp8(v, __NV_SATFINITE, __NV_E4M3);
++    return static_cast<uint8_t>(s);
++}
++
++__device__ __forceinline__ float fromFp8(uint8_t b) {
++    const __half_raw hr = __nv_cvt_fp8_to_halfraw(static_cast<__nv_fp8_storage_t>(b), __NV_E4M3);
++    return __half2float(*reinterpret_cast<const __half*>(&hr));
++}
++
++__device__ __forceinline__ size_t codeOffset(int phys_page, int kv_heads, int kvh, int tok_in_page) {
++    return ((static_cast<size_t>(phys_page) * kv_heads + kvh) * kPoolTokens + tok_in_page) * kCodeBytes;
++}
++
++__device__ __forceinline__ size_t metaBase(int phys_page, int kv_heads, int kvh) {
++    return (static_cast<size_t>(phys_page) * kv_heads + kvh) * kMetaBytesPerHead;
++}
++
++__device__ __forceinline__ size_t sinkTailOffset(int slot, int kv_heads, int kvh, int idx) {
++    return ((static_cast<size_t>(slot) * kv_heads + kvh) * kSinkTailTokens + idx) * kDim;
++}
++
++__device__ __forceinline__ uint4 deq8(uint16_t packed, __half rms_h, const float* anc8) {
++    const float sc = __half2float(rms_h);
++    uint32_t w[4];
++#pragma unroll
++    for (int i = 0; i < 4; ++i) {
++        const int c0 = (packed >> (4 * i)) & 3;
++        const int c1 = (packed >> (4 * i + 2)) & 3;
++        const float f0 = __fmaf_rn(lmVal(c0), sc, anc8[2 * i]);
++        const float f1 = __fmaf_rn(lmVal(c1), sc, anc8[2 * i + 1]);
++        const __nv_bfloat162 b = __floats2bfloat162_rn(f0, f1);
++        w[i] = *reinterpret_cast<const uint32_t*>(&b);
++    }
++    return make_uint4(w[0], w[1], w[2], w[3]);
++}
++
++// Warp-level pack of one completed 64-token block [b0..b0+63] from sink_tail ring into (codes, meta).
++__device__ __forceinline__ void packBlock64Warp(const uint16_t* __restrict__ st_base, int lane, int b0, int phys_page,
++                                                int kv_heads, int kvh, uint8_t* __restrict__ codes,
++                                                uint8_t* __restrict__ meta) {
++    float sum[4] = {0.0f, 0.0f, 0.0f, 0.0f};
++    for (int t = 0; t < kPage; ++t) {
++        const uint16_t* src = st_base + static_cast<size_t>(64 + ((b0 + t) & 127)) * kDim + lane * 4;
++#pragma unroll
++        for (int i = 0; i < 4; ++i) sum[i] += __bfloat162float(*reinterpret_cast<const __nv_bfloat16*>(src + i));
++    }
++    const size_t mb = metaBase(phys_page, kv_heads, kvh);
++    const int blk = (b0 & 1023) >> 6;
++    uint8_t* anc_dst = meta + mb + kScaleBytes + blk * kDim + lane * 4;
++    float anc[4];
++#pragma unroll
++    for (int i = 0; i < 4; ++i) {
++        const uint8_t b8 = toFp8(sum[i] * (1.0f / 64.0f));
++        anc_dst[i] = b8;
++        anc[i] = fromFp8(b8);
++    }
++    __half* sc_dst = reinterpret_cast<__half*>(meta + mb) + (b0 & 1023);
++    for (int t = 0; t < kPage; ++t) {
++        const uint16_t* src = st_base + static_cast<size_t>(64 + ((b0 + t) & 127)) * kDim + lane * 4;
++        float r[4];
++        float ss = 0.0f;
++#pragma unroll
++        for (int i = 0; i < 4; ++i) {
++            r[i] = __bfloat162float(*reinterpret_cast<const __nv_bfloat16*>(src + i)) - anc[i];
++            ss += r[i] * r[i];
++        }
++#pragma unroll
++        for (int o = 16; o > 0; o >>= 1) ss += __shfl_xor_sync(0xffffffffu, ss, o);
++        const float rms = fmaxf(sqrtf(ss * (1.0f / 128.0f)), 1e-6f);
++        const __half rms_h = __float2half_rn(rms);
++        const float inv = 1.0f / fmaxf(__half2float(rms_h), 1e-6f);
++        const uint8_t p = quant1(r[0] * inv) | (quant1(r[1] * inv) << 2) | (quant1(r[2] * inv) << 4) |
++                          (quant1(r[3] * inv) << 6);
++        codes[codeOffset(phys_page, kv_heads, kvh, (b0 & 1023) + t) + lane] = p;
++        if (lane == 0) sc_dst[t] = rms_h;
++    }
++}
++
++}  // namespace kv2
+diff --git a/zig/kernels/cuda/inkling2/prompt_attention.cu b/zig/kernels/cuda/inkling2/prompt_attention.cu
+index acedd75..1246765 100644
+--- a/zig/kernels/cuda/inkling2/prompt_attention.cu
++++ b/zig/kernels/cuda/inkling2/prompt_attention.cu
+@@ -5,6 +5,7 @@
+ 
+ #include "common/qmm_frag.cuh"
+ #include "kv4.cuh"
++#include "kv2.cuh"
+ 
+ namespace ink2p {
+ 
+@@ -991,3 +992,113 @@ extern "C" __global__ void __launch_bounds__(ink2p::kThreads, 1)
+     }
+ #endif
+ }
++
++// EXP-009 pre-expander: expands 16K anchor2 global KV chunk into swizzled E4M3 slab for prompt4_fp8_preexp.
++extern "C" __global__ void __launch_bounds__(ink2p::kThreads, 2)
++    tf_ink2_expand_kv2_fp8(const uint8_t* __restrict__ kc, const uint8_t* __restrict__ vc,
++                           const uint8_t* __restrict__ kmeta, const uint8_t* __restrict__ vmeta,
++                           const ink2p::Seg* __restrict__ segs, const int* __restrict__ pt, int max_pages,
++                           int kv_heads, int ring, int chunk, int chunk_idx,
++                           const uint16_t* __restrict__ kst, const uint16_t* __restrict__ vst,
++                           uint8_t* __restrict__ out_slab) {
++#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
++    using namespace ink2p;
++    using namespace ink2p_fp8;
++    const Seg s = segs[0];
++    const int slot = s.pad;
++    const int slot_end = s.p0 + s.n;
++    const int full_end = (slot_end >= kv2::kPage) ? (slot_end & ~63) : 0;
++    const int tile_hi = slot_end - 1;
++    const int b_lo = chunk_idx * chunk;
++    const int b_hi = b_lo + chunk - 1;
++    if (b_lo > tile_hi) return;
++    const int k_hi = min(b_hi, tile_hi);
++    const int n_tiles = (k_hi - b_lo) / kKeys + 1;
++    const int it = static_cast<int>(blockIdx.x);
++    if (it >= n_tiles) return;
++    const int kvh = static_cast<int>(blockIdx.y);
++    const int full_tiles = chunk / kKeys;
++    const int kt = b_lo + it * kKeys;
++    const bool raw_tile = (kt == 0 || kt >= full_end);
++
++    __shared__ float k_anc[kDim];
++    __shared__ float v_anc[kDim];
++    const int tid = threadIdx.x;
++    const int phys_page = raw_tile ? 0 : pt[slot * max_pages + (kt >> 10)];
++    const int tok0 = kt & 1023;
++    const int blk = tok0 >> 6;
++    const size_t mb = raw_tile ? 0 : kv2::metaBase(phys_page, kv_heads, kvh);
++    if (!raw_tile && tid < kDim) {
++        k_anc[tid] = kv2::fromFp8(kmeta[mb + kv2::kScaleBytes + blk * kDim + tid]);
++        v_anc[tid] = kv2::fromFp8(vmeta[mb + kv2::kScaleBytes + blk * kDim + tid]);
++    }
++    __syncthreads();
++
++    uint8_t* ks = out_slab + (static_cast<size_t>(kvh) * full_tiles + it) * 16384;
++    uint8_t* vs = ks + 8192;
++    const uint16_t* kst_h = kst + kv2::sinkTailOffset(slot, kv_heads, kvh, 0);
++    const uint16_t* vst_h = vst + kv2::sinkTailOffset(slot, kv_heads, kvh, 0);
++    const __half* ks_p = reinterpret_cast<const __half*>(kmeta + mb) + tok0;
++    const __half* vs_p = reinterpret_cast<const __half*>(vmeta + mb) + tok0;
++    const size_t cb0 = raw_tile ? 0 : kv2::codeOffset(phys_page, kv_heads, kvh, tok0);
++
++    auto load8_e4m3 = [&](bool is_k, int key, int d0) -> uint2 {
++        const int kp = kt + key;
++        if (kp < b_lo || kp > k_hi) return make_uint2(0u, 0u);
++        float f[8];
++        if (raw_tile) {
++            const int idx = (kt == 0) ? key : (64 + (kp & 127));
++            const uint16_t* src = (is_k ? kst_h : vst_h) + static_cast<size_t>(idx) * kDim + d0;
++#pragma unroll
++            for (int i = 0; i < 8; ++i) f[i] = bf(src[i]) * 2.0f;
++        } else {
++            const uint16_t packed = *reinterpret_cast<const uint16_t*>((is_k ? kc : vc) + cb0 +
++                                                                        static_cast<size_t>(key) * kv2::kCodeBytes + (d0 >> 2));
++            const float sc = __half2float((is_k ? ks_p : vs_p)[key]) * 2.0f;
++            const float* anc = is_k ? k_anc : v_anc;
++#pragma unroll
++            for (int i = 0; i < 8; ++i) f[i] = __fmaf_rn(kv2::lmVal((packed >> (2 * i)) & 3), sc, anc[d0 + i] * 2.0f);
++        }
++        return make_uint2(pack4_e4m3(f[0], f[1], f[2], f[3]), pack4_e4m3(f[4], f[5], f[6], f[7]));
++    };
++
++#pragma unroll
++    for (int iter = 0; iter < 2; ++iter) {
++        const int e = tid + iter * kThreads;
++        const int key = e >> 3;
++        const int c16 = e & 7;
++        uint2 r0 = load8_e4m3(true, key, c16 * 16);
++        uint2 r1 = load8_e4m3(true, key, c16 * 16 + 8);
++        *reinterpret_cast<uint4*>(ks + piece8(key, c16)) = make_uint4(r0.x, r0.y, r1.x, r1.y);
++    }
++
++    const int q = tid >> 4;
++    const int d_oct = tid & 15;
++    const int kbase = (q >> 2) * 16 + (q & 3) * 2;
++    const int orig_k[4] = {kbase, kbase + 1, kbase + 8, kbase + 9};
++    const int vc16 = q >> 2;
++    const int voff = (q & 3) * 4;
++    const int d0 = d_oct * 8;
++    uint2 vb[4];
++#pragma unroll
++    for (int ki = 0; ki < 4; ++ki) vb[ki] = load8_e4m3(false, orig_k[ki], d0);
++    {
++        uint32_t r0 = vb[0].x, r1 = vb[1].x, r2 = vb[2].x, r3 = vb[3].x;
++        uint32_t t01_lo = __byte_perm(r0, r1, 0x5140), t23_lo = __byte_perm(r2, r3, 0x5140);
++        uint32_t t01_hi = __byte_perm(r0, r1, 0x7362), t23_hi = __byte_perm(r2, r3, 0x7362);
++        *reinterpret_cast<uint32_t*>(vs + vpiece8(d0 + 0, vc16) + voff) = __byte_perm(t01_lo, t23_lo, 0x5410);
++        *reinterpret_cast<uint32_t*>(vs + vpiece8(d0 + 1, vc16) + voff) = __byte_perm(t01_lo, t23_lo, 0x7632);
++        *reinterpret_cast<uint32_t*>(vs + vpiece8(d0 + 2, vc16) + voff) = __byte_perm(t01_hi, t23_hi, 0x5410);
++        *reinterpret_cast<uint32_t*>(vs + vpiece8(d0 + 3, vc16) + voff) = __byte_perm(t01_hi, t23_hi, 0x7632);
++    }
++    {
++        uint32_t r0 = vb[0].y, r1 = vb[1].y, r2 = vb[2].y, r3 = vb[3].y;
++        uint32_t t01_lo = __byte_perm(r0, r1, 0x5140), t23_lo = __byte_perm(r2, r3, 0x5140);
++        uint32_t t01_hi = __byte_perm(r0, r1, 0x7362), t23_hi = __byte_perm(r2, r3, 0x7362);
++        *reinterpret_cast<uint32_t*>(vs + vpiece8(d0 + 4, vc16) + voff) = __byte_perm(t01_lo, t23_lo, 0x5410);
++        *reinterpret_cast<uint32_t*>(vs + vpiece8(d0 + 5, vc16) + voff) = __byte_perm(t01_lo, t23_lo, 0x7632);
++        *reinterpret_cast<uint32_t*>(vs + vpiece8(d0 + 6, vc16) + voff) = __byte_perm(t01_hi, t23_hi, 0x5410);
++        *reinterpret_cast<uint32_t*>(vs + vpiece8(d0 + 7, vc16) + voff) = __byte_perm(t01_hi, t23_hi, 0x7632);
++    }
++#endif
++}
+diff --git a/zig/src/families/inkling2/forward.zig b/zig/src/families/inkling2/forward.zig
+index 68a0f63..354964b 100644
+--- a/zig/src/families/inkling2/forward.zig
++++ b/zig/src/families/inkling2/forward.zig
+@@ -419,6 +419,10 @@ pub fn globalPoolTokens() usize {
+     return @import("sys").environment.read(u32, "TF_INKLING2_GLOBAL_POOL_TOKENS", 0) catch 0;
+ }
+ 
++pub fn kvAnchor2Enabled() bool {
++    return @import("sys").environment.read(bool, "TF_INKLING2_KV_ANCHOR2", false) catch false;
++}
++
+ /// Bytes of one cache slot of a stream: K and V rings a layer plus four conv states (the per-stream cost).
+ pub fn slotBytes(c: *const cfg.Config, s: Shape) u64 {
+     const pool = if (s.kv4) globalPoolTokens() else 0;
+@@ -429,7 +433,8 @@ pub fn slotBytes(c: *const cfg.Config, s: Shape) u64 {
+             // Amortize the fixed pooled global KV across 4 concurrent streams for admission accounting.
+             const pool_pages = (pool + page_tokens - 1) / page_tokens;
+             const pool_ring = pool_pages * page_tokens;
+-            const per_rank_global = 2 * @as(u64, pool_ring) * s.kv * (kernels.code4_bytes + kernels.scale4_bytes);
++            const bpt: usize = if (kvAnchor2Enabled()) (kernels.code2_bytes + kernels.meta2_bytes_per_tok) else (kernels.code4_bytes + kernels.scale4_bytes);
++            const per_rank_global = 2 * @as(u64, pool_ring) * s.kv * bpt;
+             total += per_rank_global / 4;
+         } else {
+             total += 2 * @as(u64, if (s.kv4) l.cacheBytes4(s.kv) else if (s.kv8) l.cacheBytes8(s.kv) else l.cacheBytes(s.kv));
+@@ -532,6 +537,9 @@ pub const State = struct {
+     kv: usize = 0,
+     kv8: bool = false,
+     kv4: bool = false,
++    kv2: bool = false,
++    kst: []u64 = &.{},
++    vst: []u64 = &.{},
+     // Paged global int4 KV pool (TF_INKLING2_GLOBAL_POOL_TOKENS > 0): 1024-token pages shared across all slots.
+     pool_pages: usize = 0,
+     max_pages: usize = 0,
+@@ -545,15 +553,21 @@ pub const State = struct {
+     layer_global: []bool = &.{},
+ 
+     pub fn init(gpa: std.mem.Allocator, d: *const cuda.Driver, c: *const cfg.Config, s: Shape, slots: usize) !State {
+-        var st: State = .{ .gpa = gpa, .kv = s.kv, .kv8 = s.kv8 and !s.kv4, .kv4 = s.kv4, .slots = slots };
++        const pool_toks_chk = if (s.kv4) globalPoolTokens() else 0;
++        const use_kv2 = s.kv4 and pool_toks_chk > 0 and kvAnchor2Enabled();
++        var st: State = .{ .gpa = gpa, .kv = s.kv, .kv8 = s.kv8 and !s.kv4, .kv4 = s.kv4, .kv2 = use_kv2, .slots = slots };
+         errdefer st.deinit();
+         st.kc = try gpa.alloc(u64, c.layers);
+         st.vc = try gpa.alloc(u64, c.layers);
+         st.ks = try gpa.alloc(u64, c.layers);
+         st.vs = try gpa.alloc(u64, c.layers);
+         st.layer_global = try gpa.alloc(bool, c.layers);
++        st.kst = try gpa.alloc(u64, c.layers);
++        st.vst = try gpa.alloc(u64, c.layers);
+         @memset(st.ks, 0);
+         @memset(st.vs, 0);
++        @memset(st.kst, 0);
++        @memset(st.vst, 0);
+         st.conv = try gpa.alloc([4]u64, c.layers);
+         st.pos = try gpa.alloc(usize, slots);
+         @memset(st.pos, 0);
+@@ -571,20 +585,28 @@ pub const State = struct {
+             st.free_pages = st.pool_pages;
+             st.slot_active = try gpa.alloc(bool, slots);
+             @memset(st.slot_active, false);
+-            std.log.info("inkling2: paged global int4 KV pool: {d} tokens ({d} pages x {d}) shared across {d} slots (max {d} pages/slot)", .{ st.pool_pages * page_tokens, st.pool_pages, page_tokens, slots, st.max_pages });
++            std.log.info("inkling2: paged global {s} KV pool: {d} tokens ({d} pages x {d}) shared across {d} slots (max {d} pages/slot)", .{ if (st.kv2) "anchor2 (2.25bpp, Page-0 BF16)" else "int4", st.pool_pages * page_tokens, st.pool_pages, page_tokens, slots, st.max_pages });
+         }
+         for (0..c.layers) |i| {
+             const l = s.layer(c, i);
+             const is_g = c.layer[i] == .global;
+             st.layer_global[i] = is_g;
+             if (s.kv4) {
++                const is_a2 = is_g and st.kv2;
+                 const tokens_total = if (is_g and st.pool_pages > 0) st.pool_pages * page_tokens else slots * @as(usize, l.ring);
+-                const cb = tokens_total * s.kv * kernels.code4_bytes;
+-                const sb = tokens_total * s.kv * kernels.scale4_bytes;
++                const c_bpt: usize = if (is_a2) kernels.code2_bytes else kernels.code4_bytes;
++                const s_bpt: usize = if (is_a2) kernels.meta2_bytes_per_tok else kernels.scale4_bytes;
++                const cb = tokens_total * s.kv * c_bpt;
++                const sb = tokens_total * s.kv * s_bpt;
+                 st.kc[i] = try alloc(d, &st.bufs, gpa, cb);
+                 st.vc[i] = try alloc(d, &st.bufs, gpa, cb);
+                 st.ks[i] = try alloc(d, &st.bufs, gpa, sb);
+                 st.vs[i] = try alloc(d, &st.bufs, gpa, sb);
++                if (is_a2) {
++                    const stb = slots * s.kv * kernels.sink_tail_tokens * c.head_dim * 2;
++                    st.kst[i] = try alloc(d, &st.bufs, gpa, stb);
++                    st.vst[i] = try alloc(d, &st.bufs, gpa, stb);
++                }
+             } else if (s.kv8) {
+                 const cb = @as(usize, l.ring) * s.kv * kernels.head_dim;
+                 const sb = @as(usize, l.ring) * s.kv * 4;
+@@ -658,12 +680,16 @@ pub const State = struct {
+ 
+     pub fn cache(st: *const State, i: usize) kernels.Cache {
+         const paged = st.pool_pages > 0 and st.layer_global[i];
++        const is_a2 = paged and st.kv2;
+         return .{
+             .k = st.kc[i],
+             .v = st.vc[i],
+             .ks = st.ks[i],
+             .vs = st.vs[i],
+             .int4 = st.kv4,
++            .anchor2 = is_a2,
++            .kst = if (is_a2) st.kst[i] else 0,
++            .vst = if (is_a2) st.vst[i] else 0,
+             .page_table = if (paged) st.page_table_dev.?.ptr else 0,
+             .max_pages = if (paged) @intCast(st.max_pages) else 0,
+         };
+@@ -701,6 +727,8 @@ pub const State = struct {
+         if (st.page_free.len > 0) st.gpa.free(st.page_free);
+         if (st.slot_active.len > 0) st.gpa.free(st.slot_active);
+         if (st.layer_global.len > 0) st.gpa.free(st.layer_global);
++        if (st.kst.len > 0) st.gpa.free(st.kst);
++        if (st.vst.len > 0) st.gpa.free(st.vst);
+         for (st.bufs.items) |*b| b.free();
+         st.bufs.deinit(st.gpa);
+         st.gpa.free(st.kc);
+diff --git a/zig/src/families/inkling2/kept.zig b/zig/src/families/inkling2/kept.zig
+index f298178..f23ca93 100644
+--- a/zig/src/families/inkling2/kept.zig
++++ b/zig/src/families/inkling2/kept.zig
+@@ -10,8 +10,13 @@ const Snap = struct { slot: usize, at: usize, buf: ?cuda.DeviceBuffer };
+ /// Bytes a state takes on this rank: every sliding layer's K and V ring of one slot, then its conv states.
+ pub fn bytes(c: *const cfg.Config, st: *const fw.State, conv: usize) u64 {
+     var total: u64 = conv;
++    const st_bytes: u64 = if (st.kv2) st.kv * @import("kernels.zig").sink_tail_tokens * c.head_dim * 2 else 0;
+     for (0..c.layers) |i| {
+-        if (c.layer[i] == .sliding) total += 2 * (ringBytes(c, st) + scaleBytes(st));
++        if (c.layer[i] == .sliding) {
++            total += 2 * (ringBytes(c, st) + scaleBytes(st));
++        } else if (st.kv2) {
++            total += 2 * st_bytes;
++        }
+     }
+     return total;
+ }
+@@ -100,8 +105,18 @@ fn copy(d: *const cuda.Driver, stream: cuda.Stream, c: *const cfg.Config, st: *c
+     const rb = ringBytes(c, st);
+     const sb = scaleBytes(st);
+     var off: u64 = 0;
++    const stb: usize = if (st.kv2) st.kv * @import("kernels.zig").sink_tail_tokens * c.head_dim * 2 else 0;
+     for (0..c.layers) |i| {
+-        if (c.layer[i] != .sliding) continue;
++        if (c.layer[i] != .sliding) {
++            if (st.kv2) {
++                for ([_]u64{ st.kst[i], st.vst[i] }) |base| {
++                    const src = base + slot * stb;
++                    try move(d, stream, if (out) buf + off else src, if (out) src else buf + off, stb);
++                    off += stb;
++                }
++            }
++            continue;
++        }
+         for ([_]u64{ st.kc[i], st.vc[i] }) |base| {
+             const src = base + slot * rb;
+             try move(d, stream, if (out) buf + off else src, if (out) src else buf + off, rb);
+diff --git a/zig/src/families/inkling2/kernels.zig b/zig/src/families/inkling2/kernels.zig
+index 9ab5682..757ebb9 100644
+--- a/zig/src/families/inkling2/kernels.zig
++++ b/zig/src/families/inkling2/kernels.zig
+@@ -64,6 +64,9 @@ pub const Layer = struct {
+ /// An int4 row's bytes a (key head, slot): its codes (two a byte) and its four fp16 group scales (kv4.cuh).
+ pub const code4_bytes = head_dim / 2;
+ pub const scale4_bytes = head_dim / 32 * 2;
++pub const code2_bytes = head_dim / 4;
++pub const meta2_bytes_per_tok = 4;
++pub const sink_tail_tokens = 192;
+ 
+ /// A layer's caches (addresses): K and V rows; with `ks`/`vs`, fp8 codes and their fp32 scale a (key head, slot),
+ /// the scale of the row at element offset e at ks[e / 128] (bf16 rows when 0). With `int4`, the codes of element e
+@@ -74,6 +77,9 @@ pub const Cache = struct {
+     ks: u64 = 0,
+     vs: u64 = 0,
+     int4: bool = false,
++    anchor2: bool = false,
++    kst: u64 = 0,
++    vst: u64 = 0,
+     page_table: u64 = 0,
+     max_pages: u32 = 0,
+ 
+@@ -145,6 +151,11 @@ pub const Kernels = struct {
+     attn_prompt4: cuda.Function,
+     attn_prompt4_fp8: cuda.Function,
+     expand_kv4_fp8: cuda.Function,
++    expand_kv2_fp8: cuda.Function,
++    prep2: cuda.Function,
++    pack_anchor2: cuda.Function,
++    prep_conv2: cuda.Function,
++    attn_db2: cuda.Function,
+     attn_prompt4_fp8_preexp: cuda.Function,
+     prompt4_fp8: bool = false,
+     prompt4_preexp: bool = false,
+@@ -179,6 +190,7 @@ pub const Kernels = struct {
+         const attn_prompt4_fp8 = try pmod.function("tf_ink2_attn_prompt4_fp8");
+         try attn_prompt4_fp8.allowDynamicShared(prompt4_fp8_shared);
+         const expand_kv4_fp8 = try pmod.function("tf_ink2_expand_kv4_fp8");
++        const expand_kv2_fp8 = try pmod.function("tf_ink2_expand_kv2_fp8");
+         const attn_prompt4_fp8_preexp = try pmod.function("tf_ink2_attn_prompt4_fp8_preexp");
+         try attn_prompt4_fp8_preexp.allowDynamicShared(prompt4_preexp_shared);
+         const attn_db = try mod.function("tf_ink2_attn_db");
+@@ -209,6 +221,11 @@ pub const Kernels = struct {
+             .attn_prompt4 = attn_prompt4,
+             .attn_prompt4_fp8 = attn_prompt4_fp8,
+             .expand_kv4_fp8 = expand_kv4_fp8,
++            .expand_kv2_fp8 = expand_kv2_fp8,
++            .prep2 = try mod.function("tf_ink2_prep2"),
++            .pack_anchor2 = try mod.function("tf_ink2_pack_anchor2"),
++            .prep_conv2 = try mod.function("tf_ink2_prep_conv2"),
++            .attn_db2 = try mod.function("tf_ink2_attn_db2"),
+             .attn_prompt4_fp8_preexp = attn_prompt4_fp8_preexp,
+             .prompt4_fp8 = try env.read(bool, "TF_INKLING2_PROMPT4_FP8", true),
+             .prompt4_preexp = try env.read(bool, "TF_INKLING2_PROMPT4_PREEXP", true),
+@@ -277,6 +294,18 @@ pub fn prep(k: *const Kernels, s: cuda.Stream, r: Rows, l: Layer, c: Prep, raw:
+     a.add(int(l.ring));
+     a.add(int(@intFromBool(l.tau)));
+     for ([_]f32{ c.qk_clip, c.rel_clip, c.floor, c.alpha, c.eps }) |v| a.add(v);
++    if (kv.anchor2) {
++        a.add(kv.kst);
++        a.add(kv.vst);
++        try go(k.prep2, s, .{ .x = r.rows, .y = r.heads + 2 * r.kv_heads }, 32, &a);
++        var pa: cuda.Args = .{};
++        for ([_]u64{ raw[1], raw[2], kv.k, kv.v, kv.ks, kv.vs, kv.kst, kv.vst, r.segs, kv.page_table }) |v| pa.add(v);
++        pa.add(int(kv.max_pages));
++        pa.add(int(r.kv_heads));
++        const blocks: u32 = (r.rows + 63) / 64 + 1;
++        try go(k.pack_anchor2, s, .{ .x = blocks, .y = 2 * r.kv_heads, .z = r.streams }, 32, &pa);
++        return;
++    }
+     addScales(&a, kv);
+     if (kv.int4) {
+         a.add(kv.page_table);
+@@ -329,6 +358,12 @@ pub fn prepConv(k: *const Kernels, s: cuda.Stream, r: Rows, l: Layer, c: Prep, r
+         a.add(int(kv.max_pages));
+     }
+     const rows = @max(r.rows, @as(u32, @intCast(cp.n_streams)));
++    if (kv.anchor2) {
++        a.add(kv.kst);
++        a.add(kv.vst);
++        try goDep(k, k.prep_conv2, s, .{ .x = rows, .y = r.heads + 2 * r.kv_heads }, 32, 0, &a);
++        return;
++    }
+     try goDep(k, k.prep_conv[kind(kv)], s, .{ .x = rows, .y = r.heads + 2 * r.kv_heads }, 32, 0, &a);
+ }
+ 
+@@ -433,7 +468,13 @@ pub fn attendWithSlab(k: *const Kernels, s: cuda.Stream, r: Rows, l: Layer, stri
+             a.add(kv.page_table);
+             a.add(int(kv.max_pages));
+         }
+-        try attnGo(k, s, kv, true, .{ .x = r.n_tiles, .y = r.kv_heads, .z = slots_rh }, &a);
++        if (kv.anchor2) {
++            a.add(kv.kst);
++            a.add(kv.vst);
++            try goDep(k, k.attn_db2, s, .{ .x = r.n_tiles, .y = r.kv_heads, .z = slots_rh }, 128, 0, &a);
++        } else {
++            try attnGo(k, s, kv, true, .{ .x = r.n_tiles, .y = r.kv_heads, .z = slots_rh }, &a);
++        }
+     } else if (r.streams == 1) { // one stream's rows: 128 pairs a block share each K/V tile, the fold's bits
+         var p: cuda.Args = .{};
+         for ([_]u64{ q, kv.k, kv.v, tab, r.segs, part_o, part_ml }) |v| p.add(v);
+@@ -445,7 +486,7 @@ pub fn attendWithSlab(k: *const Kernels, s: cuda.Stream, r: Rows, l: Layer, stri
+             p.add(int(kv.max_pages));
+         }
+         const blocks = std.math.divCeil(u32, r.rows * (r.heads / r.kv_heads), prompt_pairs) catch unreachable;
+-        if (kv.int4 and k.prompt4_fp8 and k.prompt4_preexp and preexp_slab != 0 and r.rows >= 256 and l.chunk % tile_keys == 0) {
++        if (kv.int4 and k.prompt4_fp8 and k.prompt4_preexp and preexp_slab != 0 and (r.rows >= 256 or kv.anchor2) and l.chunk % tile_keys == 0) {
+             const live_chunks = slotsFor(l, r.last_pos + 1);
+             const full_tiles = l.chunk / tile_keys;
+             var ci: u32 = 0;
+@@ -453,8 +494,15 @@ pub fn attendWithSlab(k: *const Kernels, s: cuda.Stream, r: Rows, l: Layer, stri
+                 var ep: cuda.Args = .{};
+                 for ([_]u64{ kv.k, kv.v, kv.ks, kv.vs, r.segs, kv.page_table }) |v| ep.add(v);
+                 for ([_]u32{ kv.max_pages, r.kv_heads, l.ring, l.chunk, ci }) |v| ep.add(int(v));
+-                ep.add(preexp_slab);
+-                try go(k.expand_kv4_fp8, s, .{ .x = full_tiles, .y = r.kv_heads, .z = 1 }, prompt_threads, &ep);
++                if (kv.anchor2) {
++                    ep.add(kv.kst);
++                    ep.add(kv.vst);
++                    ep.add(preexp_slab);
++                    try go(k.expand_kv2_fp8, s, .{ .x = full_tiles, .y = r.kv_heads, .z = 1 }, prompt_threads, &ep);
++                } else {
++                    ep.add(preexp_slab);
++                    try go(k.expand_kv4_fp8, s, .{ .x = full_tiles, .y = r.kv_heads, .z = 1 }, prompt_threads, &ep);
++                }
+ 
+                 var cp: cuda.Args = .{};
+                 for ([_]u64{ q, kv.k, kv.v, tab, r.segs, part_o, part_ml }) |v| cp.add(v);
+@@ -471,6 +519,16 @@ pub fn attendWithSlab(k: *const Kernels, s: cuda.Stream, r: Rows, l: Layer, stri
+         } else {
+             try goShared(if (kv.fp8()) k.attn_prompt8 else k.attn_prompt, s, .{ .x = blocks, .y = r.kv_heads, .z = stride }, prompt_threads, prompt_shared, &p);
+         }
++    } else if (kv.anchor2) {
++        for ([_]u32{ r.heads, r.kv_heads, l.ring, 0, l.chunk, 0, stride }) |v| a.add(int(v));
++        a.add(scale);
++        a.add(int(0));
++        addScales(&a, kv);
++        a.add(kv.page_table);
++        a.add(int(kv.max_pages));
++        a.add(kv.kst);
++        a.add(kv.vst);
++        try goDep(k, k.attn_db2, s, .{ .x = r.n_tiles, .y = r.kv_heads, .z = stride }, 128, 0, &a);
+     } else { // a block a chunk, its sub-chunks folded in order
+         for ([_]u32{ r.heads, r.kv_heads, l.ring, l.chunk, 0, stride }) |v| a.add(int(v));
+         a.add(scale);
+diff --git a/zig/src/platform/environment.zig b/zig/src/platform/environment.zig
+index a6c378c..e08eb01 100644
+--- a/zig/src/platform/environment.zig
++++ b/zig/src/platform/environment.zig
+@@ -236,6 +236,7 @@ pub const rules = [_]Rule{
+     .{ .name = "TF_INKLING2_MOE_HALF", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: at two ranks a prompt call's experts swap runs whole on the side stream beside the slot combine of the rank's own rows, the same bits; unset or blank is 0)" },
+     .{ .name = "TF_INKLING2_COPY_DRAFTS", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: verified context copies of the stream's history, priced against its plain rounds; a copy ahead takes the round and DSpark holds no drafts for it; greedy output keeps its bits; unset or blank is 0)" },
+     .{ .name = "TF_INKLING2_JSON_COPY", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: dual raw + JSON-escaped prompt suffix index for TF_INKLING2_COPY_DRAFTS; unset or blank is 0)" },
++    .{ .name = "TF_INKLING2_KV_ANCHOR2", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: EXP-009 2.25-bit Sink-Protected Page-0 Anchor-WHT global KV pool on --kv-cache int4; unset or blank is 0)" },
+     .{ .name = "TF_INKLING2_DOWN_FUSE", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: a tiled prompt experts call's down sums each row's 8 slots in its epilogue, completion counters a row and 256-column block, tf_exl3_slots_combine's order; the same bits; unset or blank is 1)" },
+     .{ .name = "TF_INKLING2_PROMPT_NB", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: the 64-member tiled prompt experts kernels with the item's 16-member block count fixed at compile time; the same bits; unset or blank is 1)" },
+     .{ .name = "TF_INKLING2_EXL3_NO_SLOT_ROWS", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: grouped expert calls with routing weights skip the dead fp32 slot-row stores of the down epilogue, tf_exl3_down_combine_nd; the same bits; unset or blank is 0)" },
+-- 
+2.43.0
+

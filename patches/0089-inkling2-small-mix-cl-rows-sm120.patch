@@ -1,0 +1,68 @@
+From b74096251c697c3eac487a3dad1c99dcc7aa7258 Mon Sep 17 00:00:00 2001
+From: Zach Reichert <ZReich@users.noreply.github.com>
+Date: Thu, 3 Dec 2026 22:28:57 +0000
+Subject: [PATCH] 0089: inkling2-small: lift mix_cl_rows 12->32 on >=96-SM GPUs
+ (sm_120 188 SMs)
+
+---
+ zig/src/families/inkling2/ops.zig | 10 +++++++++-
+ zig/src/platform/environment.zig  |  1 +
+ 2 files changed, 10 insertions(+), 1 deletion(-)
+
+diff --git a/zig/src/families/inkling2/ops.zig b/zig/src/families/inkling2/ops.zig
+index d7dfae3..ddbb82b 100644
+--- a/zig/src/families/inkling2/ops.zig
++++ b/zig/src/families/inkling2/ops.zig
+@@ -74,6 +74,7 @@ pub const Kernels = struct {
+     mix: cuda.Function,
+     mix_cl: cuda.Function, // tf_ink2_mix_cl: tf_ink2_mix's bits from an 8-CTA cluster a row
+     mix_cluster: bool, // TF_INKLING2_MIX_CLUSTER (default on): decode rows with a query take `mix_cl`
++    mix_cl_max: usize, // max rows for mix_cl (12 on GB10 48 SMs; 32 on >=96 SMs like sm_120 188 SMs)
+     mix_cl_c4608: ?cuda.Function = null, // TF_INKLING2_MIX_CL_FIXED: mix_cl with C = 4608 fixed (C = 4608 calls)
+     mix_rows: cuda.Function,
+     mix_pre: cuda.Function, // tf_ink2_mix_pre: a completed block's rr and its later mix scores (TF_INKLING2_MIX_PRE)
+@@ -127,6 +128,12 @@ pub const Kernels = struct {
+         errdefer mod.unload();
+         var rows_mod = try cuda.Module.load(d, cuda.kernels.inkling2_rows);
+         errdefer rows_mod.unload();
++        var dev: cuda.abi.Device = 0;
++        try d.check(d.api.cuCtxGetDevice(&dev), "cuCtxGetDevice");
++        var sms: c_int = 0;
++        try d.check(d.api.cuDeviceGetAttribute(&sms, .multiprocessor_count, dev), "cuDeviceGetAttribute");
++        const default_mix_cl_max: usize = if (sms >= 96) 32 else mix_cl_rows;
++        const mix_cl_max: usize = try @import("sys").environment.read(u32, "TF_INKLING2_MIX_CL_ROWS", @intCast(default_mix_cl_max));
+         return .{
+             .mod = mod,
+             .rows_mod = rows_mod,
+@@ -143,6 +150,7 @@ pub const Kernels = struct {
+             .mix_cl = try mod.function("tf_ink2_mix_cl"),
+             .mix_cl_c4608 = if (try @import("sys").environment.read(bool, "TF_INKLING2_MIX_CL_FIXED", true)) try mod.function("tf_ink2_mix_cl_c4608") else null,
+             .mix_cluster = try @import("sys").environment.read(bool, "TF_INKLING2_MIX_CLUSTER", true) and try d.currentCapability() >= 90, // clusters: sm_90 on
++            .mix_cl_max = mix_cl_max,
+             .mix_rows = try mod.function("tf_ink2_mix_rows"),
+             .mix_pre = try mod.function("tf_ink2_mix_pre"),
+             .mix_rows_pre = try mod.function("tf_ink2_mix_rows_pre"),
+@@ -272,7 +280,7 @@ pub fn mix(k: *const Kernels, s: cuda.Stream, m: MixArgs) !void {
+     // equal bits either way; tf_ink2_mix (decode rows) a dependent launch under TF_INKLING2_PDL, mix_rows plain.
+     // tf_ink2_mix_cl (ops.cu: __cluster_dims__ 1 x 8) measured 1.4-3.4x faster than tf_ink2_mix up to 12 rows with a
+     // query on GB10 (tools/mix_cluster), slower at 16 rows with 3 queries and without a query.
+-    if (m.rows <= mix_cl_rows and m.query != 0 and k.mix_cluster) return goDep(k, if (k.mix_cl_c4608) |f| (if (m.c == 4608) f else k.mix_cl) else k.mix_cl, s, .{ .x = @intCast(m.rows), .y = mix_cl_ctas }, 512 / mix_cl_ctas, &a);
++    if (m.rows <= k.mix_cl_max and m.query != 0 and k.mix_cluster) return goDep(k, if (k.mix_cl_c4608) |f| (if (m.c == 4608) f else k.mix_cl) else k.mix_cl, s, .{ .x = @intCast(m.rows), .y = mix_cl_ctas }, 512 / mix_cl_ctas, &a);
+     if (m.rows <= 16) return goDep(k, k.mix, s, .{ .x = @intCast(m.rows) }, 512, &a);
+     try go(k.mix_rows, s, .{ .x = @intCast(m.rows) }, 512, &a);
+ }
+diff --git a/zig/src/platform/environment.zig b/zig/src/platform/environment.zig
+index 5045c71..aaa8642 100644
+--- a/zig/src/platform/environment.zig
++++ b/zig/src/platform/environment.zig
+@@ -214,6 +214,7 @@ pub const rules = [_]Rule{
+     .{ .name = "TF_INKLING2_TAP_SHIFT", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: DSpark's taps 5..41 are those layers' outputs, not their inputs; unset or blank is 0)" },
+     .{ .name = "TF_INKLING2_ORDERED_EXCHANGE", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: prompt-call partials meet as an ordered fp32 reduce-scatter and a bf16 all-gather; unset or blank is 1)" },
+     .{ .name = "TF_INKLING2_MIX_CLUSTER", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: decode rows' residual mix with a query from an 8-CTA cluster a row, the same bits; unset or blank is 1)" },
++    .{ .name = "TF_INKLING2_MIX_CL_ROWS", .scope = .inkling2, .kind = .u32, .forms = "max decode rows taking tf_ink2_mix_cl / mix_cl_c4608 (unset: 32 on >=96-SM GPUs like sm_120, 12 on GB10; bit-exact)" },
+     .{ .name = "TF_INKLING2_ROUTE_FUSED", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: decode rows' router scores and picks in one launch, the same bits; unset or blank is 1)" },
+     .{ .name = "TF_INKLING2_DECODE_KV_CONV_PREP", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: calls of up to 32 rows run the K and V short convs inside the attention prep launch, the same bits; unset or blank is 1)" },
+     .{ .name = "TF_INKLING2_ATTN_DB", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: decode attention loads each next K/V tile while summing the current one, the same bits; 0: never; unset or blank: where GB10 measured faster, int4 always, fp8 on global layers, bf16 while its grid fits a block a multiprocessor)" },
+-- 
+2.43.0
+

@@ -1,0 +1,167 @@
+From 8b9c93d3d715610feb943078028ca955c58393ca Mon Sep 17 00:00:00 2001
+From: MiaAI-Lab <MiaAI-Lab@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 02:28:25 +0200
+Subject: [PATCH] 0077: batch DSpark encodeBatch attention and merge across
+ streams (grid.z=B, 0 spills, 0 extra VRAM)
+
+---
+ zig/kernels/cuda/inkling2/mtp.cu     | 27 ++++++++++--
+ zig/src/families/inkling2/dspark.zig | 65 ++++++++++++++++++++++++----
+ 2 files changed, 81 insertions(+), 11 deletions(-)
+
+diff --git a/zig/kernels/cuda/inkling2/mtp.cu b/zig/kernels/cuda/inkling2/mtp.cu
+index 60a2dde..a8669a9 100644
+--- a/zig/kernels/cuda/inkling2/mtp.cu
++++ b/zig/kernels/cuda/inkling2/mtp.cu
+@@ -2124,10 +2124,17 @@ extern "C" __global__ void __launch_bounds__(128) tf_ink2s_block_qkv_fp8_meta(
+ }
+ 
+ extern "C" __global__ void __launch_bounds__(96, 3) tf_ink2s_attn_tc_meta(
+-    AttnArgs a, const EncodeMeta* __restrict__ meta, int b, int layer, int is_global) {
++    AttnArgs a, const EncodeMeta* __restrict__ meta, int b_base, int layer, int is_global, int po_stride_chunks) {
++    const int b = b_base + static_cast<int>(blockIdx.z);
+     const EncodeMeta& m = meta[b];
+     const int nc = is_global ? m.nc_global : m.nc_local;
+     if (static_cast<int>(blockIdx.x) >= nc) return;
++    if (blockIdx.z > 0) {
++        const size_t nqt = static_cast<size_t>(a.T) * a.hq;
++        a.q += static_cast<size_t>(blockIdx.z) * nqt * ink2s::kD;
++        a.po += static_cast<size_t>(blockIdx.z) * po_stride_chunks * nqt * ink2s::kD;
++        a.pml += static_cast<size_t>(blockIdx.z) * po_stride_chunks * nqt * 2;
++    }
+     a.kc = reinterpret_cast<const uint16_t*>(m.k[layer]);
+     a.vc = reinterpret_cast<const uint16_t*>(m.v[layer]);
+     a.ring = m.rings[layer];
+@@ -2139,9 +2146,16 @@ extern "C" __global__ void __launch_bounds__(96, 3) tf_ink2s_attn_tc_meta(
+ }
+ 
+ extern "C" __global__ void __launch_bounds__(96, 3) tf_ink2s_attn_tc_fp8_meta(
+-    AttnArgs a, const EncodeMeta* __restrict__ meta, int b, int layer) {
++    AttnArgs a, const EncodeMeta* __restrict__ meta, int b_base, int layer, int po_stride_chunks) {
++    const int b = b_base + static_cast<int>(blockIdx.z);
+     const EncodeMeta& m = meta[b];
+     if (static_cast<int>(blockIdx.x) >= m.nc_global) return;
++    if (blockIdx.z > 0) {
++        const size_t nqt = static_cast<size_t>(a.T) * a.hq;
++        a.q += static_cast<size_t>(blockIdx.z) * nqt * ink2s::kD;
++        a.po += static_cast<size_t>(blockIdx.z) * po_stride_chunks * nqt * ink2s::kD;
++        a.pml += static_cast<size_t>(blockIdx.z) * po_stride_chunks * nqt * 2;
++    }
+     a.kc = reinterpret_cast<const uint16_t*>(m.k[layer]);
+     a.vc = reinterpret_cast<const uint16_t*>(m.v[layer]);
+     a.ring = m.rings[layer];
+@@ -2154,9 +2168,16 @@ extern "C" __global__ void __launch_bounds__(96, 3) tf_ink2s_attn_tc_fp8_meta(
+ 
+ extern "C" __global__ void __launch_bounds__(128) tf_ink2s_merge_meta(
+     const float* __restrict__ po, const float* __restrict__ pml, int nqt, uint16_t* __restrict__ out,
+-    const EncodeMeta* __restrict__ meta, int b, int is_global) {
++    const EncodeMeta* __restrict__ meta, int b_base, int is_global, int po_stride_chunks) {
+     using namespace ink2s;
++    const int bz = static_cast<int>(blockIdx.y);
++    const int b = b_base + bz;
+     const int chunks = is_global ? meta[b].nc_global : meta[b].nc_local;
++    if (bz > 0) {
++        po += static_cast<size_t>(bz) * po_stride_chunks * nqt * kD;
++        pml += static_cast<size_t>(bz) * po_stride_chunks * nqt * 2;
++        out += static_cast<size_t>(bz) * nqt * kD;
++    }
+     const size_t rh = blockIdx.x;
+     const int d = threadIdx.x;
+     float mx = -INFINITY;
+diff --git a/zig/src/families/inkling2/dspark.zig b/zig/src/families/inkling2/dspark.zig
+index 72871f6..5746f1a 100644
+--- a/zig/src/families/inkling2/dspark.zig
++++ b/zig/src/families/inkling2/dspark.zig
+@@ -1601,9 +1601,10 @@ pub const Drafter = struct {
+                 bq.add(@as(i32, @intCast(i)));
+                 try go(if (fp8_kv) x.k.block_qkv_fp8_meta else x.k.block_qkv_meta, x.s, .{ .x = block, .y = @intCast(hq + hk), .z = @intCast(B) }, head_dim, &bq);
+             }
+-            for (0..B) |b| {
++            const batch_attn = B > 1 and B * nc_bucket <= x.chunks;
++            if (batch_attn) {
+                 const aa: AttnArgs = .{
+-                    .q = x.q + b * block * qw * 2,
++                    .q = x.q,
+                     .kc = 0,
+                     .vc = 0,
+                     .po = x.po,
+@@ -1625,22 +1626,70 @@ pub const Drafter = struct {
+                 var c: cuda.Args = .{};
+                 c.add(aa);
+                 c.add(x.enc_meta);
+-                c.add(@as(i32, @intCast(b)));
++                c.add(@as(i32, 0));
+                 c.add(@as(i32, @intCast(i)));
+                 if (fp8_kv) {
+-                    try go(x.k.attn_tc_fp8_meta, x.s, .{ .x = @intCast(nc_bucket), .y = @intCast(hk) }, 96, &c);
++                    c.add(@as(i32, @intCast(nc_bucket)));
++                    try go(x.k.attn_tc_fp8_meta, x.s, .{ .x = @intCast(nc_bucket), .y = @intCast(hk), .z = @intCast(B) }, 96, &c);
+                 } else {
+                     c.add(is_global);
+-                    try go(x.k.attn_tc_meta, x.s, .{ .x = @intCast(nc_bucket), .y = @intCast(hk) }, 96, &c);
++                    c.add(@as(i32, @intCast(nc_bucket)));
++                    try go(x.k.attn_tc_meta, x.s, .{ .x = @intCast(nc_bucket), .y = @intCast(hk), .z = @intCast(B) }, 96, &c);
+                 }
+                 var m: cuda.Args = .{};
+                 for ([_]u64{ x.po, x.pml }) |v| m.add(v);
+                 m.add(@as(i32, @intCast(block * hq)));
+-                m.add(x.att + b * block * qw * 2);
++                m.add(x.att);
+                 m.add(x.enc_meta);
+-                m.add(@as(i32, @intCast(b)));
++                m.add(@as(i32, 0));
+                 m.add(is_global);
+-                try go(x.k.merge_meta, x.s, .{ .x = @intCast(block * hq) }, head_dim, &m);
++                m.add(@as(i32, @intCast(nc_bucket)));
++                try go(x.k.merge_meta, x.s, .{ .x = @intCast(block * hq), .y = @intCast(B) }, head_dim, &m);
++            } else {
++                for (0..B) |b| {
++                    const aa: AttnArgs = .{
++                        .q = x.q + b * block * qw * 2,
++                        .kc = 0,
++                        .vc = 0,
++                        .po = x.po,
++                        .pml = x.pml,
++                        .T = block,
++                        .hq = @intCast(hq),
++                        .hk = @intCast(hk),
++                        .ring = 0,
++                        .lo = 0,
++                        .hi = 0,
++                        .c0 = 0,
++                        .scale = 1.0 / @sqrt(@as(f32, head_dim)),
++                        .pt = if (paged) pt_ptr else 0,
++                        .max_pages = if (paged) mp else 0,
++                        .slot = 0,
++                        .ksc = if (fp8_kv) x.global_ks_pool else 0,
++                        .vsc = if (fp8_kv) x.global_vs_pool else 0,
++                    };
++                    var c: cuda.Args = .{};
++                    c.add(aa);
++                    c.add(x.enc_meta);
++                    c.add(@as(i32, @intCast(b)));
++                    c.add(@as(i32, @intCast(i)));
++                    if (fp8_kv) {
++                        c.add(@as(i32, 0));
++                        try go(x.k.attn_tc_fp8_meta, x.s, .{ .x = @intCast(nc_bucket), .y = @intCast(hk) }, 96, &c);
++                    } else {
++                        c.add(is_global);
++                        c.add(@as(i32, 0));
++                        try go(x.k.attn_tc_meta, x.s, .{ .x = @intCast(nc_bucket), .y = @intCast(hk) }, 96, &c);
++                    }
++                    var m: cuda.Args = .{};
++                    for ([_]u64{ x.po, x.pml }) |v| m.add(v);
++                    m.add(@as(i32, @intCast(block * hq)));
++                    m.add(x.att + b * block * qw * 2);
++                    m.add(x.enc_meta);
++                    m.add(@as(i32, @intCast(b)));
++                    m.add(is_global);
++                    m.add(@as(i32, 0));
++                    try go(x.k.merge_meta, x.s, .{ .x = @intCast(block * hq) }, head_dim, &m);
++                }
+             }
+             const next = if (i + 1 < x.layers.len) x.layers[i + 1].input_norm else x.norm;
+             if (x.split != null) {
+-- 
+2.43.0
+

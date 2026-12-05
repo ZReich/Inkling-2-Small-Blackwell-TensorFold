@@ -1,0 +1,166 @@
+From 1ccbae784bd64de32a3d3c3f6d6f447928b52512 Mon Sep 17 00:00:00 2001
+From: MiaAI-Lab <MiaAI-Lab@users.noreply.github.com>
+Date: Tue, 1 Dec 2026 18:37:25 +0200
+Subject: [PATCH] 0074: batch sampled verifyShared draws into one gather, one
+ tf_draw_rows launch, and one sync
+
+---
+ zig/src/families/inkling2/engine.zig  | 43 +++++++++++++++++++++++++++
+ zig/src/families/inkling2/sampler.zig | 30 +++++++++++++++++--
+ zig/src/platform/environment.zig      |  1 +
+ 3 files changed, 71 insertions(+), 3 deletions(-)
+
+diff --git a/zig/src/families/inkling2/engine.zig b/zig/src/families/inkling2/engine.zig
+index 561f0f1..d027019 100644
+--- a/zig/src/families/inkling2/engine.zig
++++ b/zig/src/families/inkling2/engine.zig
+@@ -107,6 +107,7 @@ pub const Engine = struct {
+     chunk_gen: u64 = 0,
+     pass_rows: usize = prompt_rows, // the most rows one prompt pass takes (prompt_rows or wide_rows)
+     tail_merge: bool = false, // TF_INKLING2_TAIL_MERGE: no last pass under the tiled expert kernels' rows (tailAt)
++    batch_sample: bool = true, // TF_INKLING2_BATCH_SAMPLE: batch all sampled streams in verifyShared into one gather/draw/sync
+ 
+     pub fn init(gpa: std.mem.Allocator, io: std.Io, d: *const cuda.Driver, dir: []const u8, rank: usize, world: usize, o: Options) !*Engine {
+         const e = try gpa.create(Engine);
+@@ -117,6 +118,7 @@ pub const Engine = struct {
+         e.* = .{ .gpa = gpa, .io = io, .d = d, .c = c, .m = try fw.Modules.load(d), .stream = stream, .w = undefined, .shape_p = undefined, .shape_d = undefined, .bp = undefined, .bd = undefined, .capacity = o.capacity, .picks = undefined, .picks_host = &.{}, .smp = undefined, .spans = &.{}, .graphs = undefined, .gengine = .{ .d = d }, .states = .{ .gpa = gpa } };
+         errdefer e.m.deinit(); // e's copy: it holds the prompt projections and the scratch reserve grows
+         const env = @import("sys").environment;
++        e.batch_sample = try env.read(bool, "TF_INKLING2_BATCH_SAMPLE", true);
+         const f8: weights.Fp8Load = .{ .k = &e.m.ops, .dense = try env.read(bool, "TF_INKLING2_DENSE_FP8", false), .head = try env.read(bool, "TF_INKLING2_HEAD_FP8", false) };
+         e.w = try weights.load(gpa, io, d, &e.m.dense, stream, dir, c, rank, world, f8);
+         errdefer e.w.deinit();
+@@ -505,6 +507,16 @@ pub const Engine = struct {
+             try e.drawTop1Parts(&e.bd, parts, rows);
+             return;
+         }
++        if (e.batch_sample and parts.len > 1 and rows <= e.smp.rows) {
++            const all_sampled = blk: {
++                for (parts) |p| if (e.seqs[p.slot].sampling == null) break :blk false;
++                break :blk true;
++            };
++            if (all_sampled) {
++                try e.drawSampledParts(&e.bd, parts, rows);
++                return;
++            }
++        }
+         var row: usize = 0;
+         for (parts) |p| {
+             e.slot = p.slot;
+@@ -513,6 +525,37 @@ pub const Engine = struct {
+         }
+     }
+ 
++    /// Draw all sampled parts in one tobf, one RoCE gather, one tf_draw_rows launch, one sync, and one download.
++    fn drawSampledParts(e: *Engine, b: *fw.Buffers, parts: []const Part, rows: usize) !void {
++        const st = &e.st.?;
++        const sh = e.w.share;
++        const n = sh.vocab.len();
++        const real = @min(n, @as(usize, e.c.real_vocab) -| sh.vocab.lo);
++        try ops.tobf(&e.m.ops, e.stream, b.logits.ptr, rows, n, real, e.smp.full.ptr, e.smp.vocab, sh.vocab.lo, n);
++        var rules: [shared_rows]sampler.Rule = undefined;
++        var metas: [shared_rows]i32 = undefined;
++        var out_all: [shared_rows]u32 = undefined;
++        var row: usize = 0;
++        for (parts) |p| {
++            const sm = e.seqs[p.slot].sampling.?;
++            const r_rule = sampler.rule(sm);
++            const first: u64 = st.pos[p.slot] - p.ids.len + 1;
++            for (0..p.ids.len) |k| {
++                rules[row + k] = r_rule;
++                metas[row + k] = @intCast(first + k - 1);
++            }
++            row += p.ids.len;
++        }
++        try e.smp.drawBatch(e.stream, e.exchange, e.spans, sh.rank, rows, rules[0..rows], metas[0..rows], out_all[0..rows]);
++        try e.gathered();
++        row = 0;
++        for (parts) |p| {
++            e.slot = p.slot;
++            @memcpy(p.out[0..p.ids.len], out_all[row..][0..p.ids.len]);
++            row += p.ids.len;
++        }
++    }
++
+     /// Reduce per-CTA greedy top-1 partials for all `rows` in one kernel, one gather, and one host sync.
+     fn drawTop1Parts(e: *Engine, b: *fw.Buffers, parts: []const Part, rows: usize) !void {
+         const sh = e.w.share;
+diff --git a/zig/src/families/inkling2/sampler.zig b/zig/src/families/inkling2/sampler.zig
+index 79ec7c6..76d6c25 100644
+--- a/zig/src/families/inkling2/sampler.zig
++++ b/zig/src/families/inkling2/sampler.zig
+@@ -23,6 +23,7 @@ pub const Sampler = struct {
+     d: *const cuda.Driver,
+     module: cuda.Module,
+     tf_draw: cuda.Function,
++    tf_draw_rows: cuda.Function,
+     vocab: usize, // a whole row's columns: every rank's padded span
+     rows: usize,
+     full: cuda.DeviceBuffer, // bf16 [rows][vocab]: every rank's columns in place
+@@ -36,18 +37,19 @@ pub const Sampler = struct {
+         var m = try cuda.Module.load(d, cuda.kernels.sample);
+         errdefer m.unload();
+         const f = try m.function("tf_draw");
++        const f_rows = try m.function("tf_draw_rows");
+         var full = try cuda.DeviceBuffer.alloc(d, rows * vocab * 2);
+         errdefer full.free();
+         var pack = try cuda.DeviceBuffer.alloc(d, rows * vocab * 2);
+         errdefer pack.free();
+-        var r = try cuda.DeviceBuffer.alloc(d, @sizeOf(Rule));
++        var r = try cuda.DeviceBuffer.alloc(d, @max(1, rows) * @sizeOf(Rule));
+         errdefer r.free();
+-        var meta = try cuda.DeviceBuffer.alloc(d, 16);
++        var meta = try cuda.DeviceBuffer.alloc(d, @max(16, rows * 4));
+         errdefer meta.free();
+         var tok = try cuda.DeviceBuffer.alloc(d, rows * 4);
+         errdefer tok.free();
+         const prob = try cuda.DeviceBuffer.alloc(d, rows * 4);
+-        return .{ .d = d, .module = m, .tf_draw = f, .vocab = vocab, .rows = rows, .full = full, .pack = pack, .rule = r, .meta = meta, .tok = tok, .prob = prob };
++        return .{ .d = d, .module = m, .tf_draw = f, .tf_draw_rows = f_rows, .vocab = vocab, .rows = rows, .full = full, .pack = pack, .rule = r, .meta = meta, .tok = tok, .prob = prob };
+     }
+ 
+     pub fn deinit(s: *Sampler) void {
+@@ -84,6 +86,28 @@ pub const Sampler = struct {
+         try s.tok.download(0, std.mem.sliceAsBytes(out[0..rows]));
+     }
+ 
++    /// `rows` rows of `full` (rank `rank`'s columns written) made whole in one gather, then drawn with per-row
++    /// rules and metas (row r keys position metas[r] + 1 under rules[r]) in one tf_draw_rows launch and one sync.
++    pub fn drawBatch(s: *Sampler, stream: cuda.Stream, exchange: Exchange, spans: []const Span, rank: usize, rows: usize, rules: []const Rule, metas: []const i32, out: []u32) !void {
++        std.debug.assert(rows <= s.rows and rules.len >= rows and metas.len >= rows and out.len >= rows);
++        switch (exchange) {
++            .local => {},
++            .nccl => |x| if (!try s.gatherCols(stream, x, spans, rank, rows))
++                try x.lib.group(Spread{ .lib = x.lib, .comm = x.comm, .stream = stream, .full = s.full.ptr, .vocab = s.vocab, .spans = spans, .rows = rows }, Spread.post),
++        }
++        try s.rule.uploadAsync(0, std.mem.sliceAsBytes(rules[0..rows]), stream.handle);
++        try s.meta.uploadAsync(0, std.mem.sliceAsBytes(metas[0..rows]), stream.handle);
++        var args: cuda.Args = .{};
++        args.add(s.full.ptr);
++        args.add(@as(u32, @intCast(s.vocab)));
++        args.add(s.rule.ptr);
++        args.add(s.meta.ptr);
++        args.add(s.tok.ptr);
++        try cuda.launch.launch(s.tf_draw_rows, .{ .grid = .{ .x = @intCast(rows) }, .block = .{ .x = 1024 } }, stream, &args);
++        try stream.synchronize();
++        try s.tok.download(0, std.mem.sliceAsBytes(out[0..rows]));
++    }
++
+     /// Equal spans: this rank's columns of every row packed, one all-gather, every other rank's columns put in place
+     /// (one collective, not rows * world broadcasts). False when the spans differ or the pack cannot hold them.
+     fn gatherCols(s: *Sampler, stream: cuda.Stream, x: Exchange.Nccl, spans: []const Span, rank: usize, rows: usize) !bool {
+diff --git a/zig/src/platform/environment.zig b/zig/src/platform/environment.zig
+index a255c11..7e9eb22 100644
+--- a/zig/src/platform/environment.zig
++++ b/zig/src/platform/environment.zig
+@@ -195,6 +195,7 @@ pub const rules = [_]Rule{
+     .{ .name = "TF_INKLING2_DSPARK_FP8", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: DSpark's layers, draft head and folded Markov head read e4m3 row-scaled copies, drafts alone; unset or blank is 1)" },
+     .{ .name = "TF_INKLING2_DSPARK_Q4", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1 on sm_80+ with DSpark FP8: compress DSpark's 5 layers and split draft head to group-128 symmetric INT4 with coalesced Tensor Core GEMM; drafts alone, target verifies every token; unset or blank is 1)" },
+     .{ .name = "TF_INKLING2_DSPARK_WALK_GRAPH", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: capture DSpark walkBatch in a CUDA graph keyed by (B, deepest_n); unset or blank is 1)" },
++    .{ .name = "TF_INKLING2_BATCH_SAMPLE", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: batch all sampled streams in verifyShared into one gather, one tf_draw_rows launch and one sync; unset or blank is 1)" },
+     .{ .name = "TF_INKLING2_DSPARK_TP2", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1 at two ranks: the DSpark drafter splits its heads, key heads and intermediate rows over both ranks as the target does, scores draft logits on each rank's resident head rows and picks over the ranks' (value, id) pairs; 0: rank 0 drafts alone with its own whole-vocabulary head; unset or blank is 1 at two ranks, 0 otherwise)" },
+     .{ .name = "TF_INKLING2_LINK_TRACE", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: every rank logs each step rank 0 sends over the link or this rank receives: kind, ids, depth, a, slot; unset or blank is 0)" },
+     .{ .name = "TF_INKLING2_LINK_ENVELOPE", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: pack header + up to 80 ids into one 384-byte broadcast envelope instead of two broadcasts; unset or blank is 1)" },
+-- 
+2.43.0
+

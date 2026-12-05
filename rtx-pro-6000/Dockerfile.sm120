@@ -1,0 +1,70 @@
+FROM docker.io/nvidia/cuda:13.3.1-devel-ubuntu24.04 AS toolchain
+RUN apt-get update && \
+    apt-get install -y --no-install-recommends ca-certificates curl git xz-utils && \
+    rm -rf /var/lib/apt/lists/*
+
+FROM toolchain AS codecs
+RUN apt-get update && \
+    apt-get install -y --no-install-recommends cmake make nasm && \
+    rm -rf /var/lib/apt/lists/* && \
+    mkdir -p /opt/codecs/lib /opt/codecs/doc && \
+    curl -fsSL --retry 3 -o /tmp/libjpeg-turbo.tar.gz "https://github.com/libjpeg-turbo/libjpeg-turbo/releases/download/3.1.4.1/libjpeg-turbo-3.1.4.1.tar.gz" && \
+    tar -xzf /tmp/libjpeg-turbo.tar.gz -C /tmp && \
+    cmake -S /tmp/libjpeg-turbo-3.1.4.1 -B /tmp/build-jpeg -DCMAKE_BUILD_TYPE=Release -DENABLE_SHARED=ON -DENABLE_STATIC=OFF -DWITH_TURBOJPEG=ON && \
+    cmake --build /tmp/build-jpeg --target turbojpeg -j"$(nproc)" && \
+    cp -a /tmp/build-jpeg/libturbojpeg.so.0* /opt/codecs/lib/ && \
+    cp /tmp/libjpeg-turbo-3.1.4.1/LICENSE.md /opt/codecs/doc/libjpeg-turbo-LICENSE.md && \
+    curl -fsSL --retry 3 -o /tmp/libwebp.tar.gz "https://storage.googleapis.com/downloads.webmproject.org/releases/webp/libwebp-1.6.0.tar.gz" && \
+    tar -xzf /tmp/libwebp.tar.gz -C /tmp && \
+    cmake -S /tmp/libwebp-1.6.0 -B /tmp/build-webp -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=ON -DWEBP_BUILD_ANIM_UTILS=OFF -DWEBP_BUILD_CWEBP=OFF -DWEBP_BUILD_DWEBP=OFF -DWEBP_BUILD_GIF2WEBP=OFF -DWEBP_BUILD_IMG2WEBP=OFF -DWEBP_BUILD_VWEBP=OFF -DWEBP_BUILD_WEBPINFO=OFF -DWEBP_BUILD_WEBPMUX=OFF -DWEBP_BUILD_EXTRAS=OFF -DWEBP_BUILD_LIBWEBPMUX=OFF && \
+    cmake --build /tmp/build-webp --target webpdecoder -j"$(nproc)" && \
+    cp -a /tmp/build-webp/libwebpdecoder.so.3* /opt/codecs/lib/ && \
+    cp /tmp/libwebp-1.6.0/COPYING /opt/codecs/doc/libwebp-BSD-3-Clause.txt && \
+    rm -rf /tmp/libjpeg-turbo* /tmp/build-jpeg /tmp/libwebp* /tmp/build-webp
+
+FROM toolchain AS build
+RUN curl -fsSL --retry 3 -o /tmp/zig.tar.xz "https://ziglang.org/download/0.17.0/zig-x86_64-linux-0.17.0.tar.xz" && \
+    echo "1cbe9df9f27e6b78d14ccbca43b6703a404ef79ef1c463de901d7f088d4e2026  /tmp/zig.tar.xz" | sha256sum -c - && \
+    mkdir -p /opt/zig && tar -xJf /tmp/zig.tar.xz -C /opt/zig --strip-components=1 && rm /tmp/zig.tar.xz && \
+    /opt/zig/zig version
+RUN git init -q /tensorfold && cd /tensorfold && \
+    git remote add origin "https://github.com/ajensenwaud/TensorFold.git" && \
+    git fetch -q --depth 1 origin "29b5f9385c290b21da5721c8f6c5a63cea4085b6" && \
+    git checkout -q --detach FETCH_HEAD
+COPY patches /opt/tf-patches
+RUN cd /tensorfold && \
+    for p in /opt/tf-patches/*.patch; do [ -e "$p" ] || continue; git apply --check "$p" && git apply "$p" || exit 1; done
+RUN --mount=type=cache,id=tensorfold-zig-global,target=/root/.cache/zig \
+    cd /tensorfold && \
+    /opt/zig/zig build -Dnvcc=/usr/local/cuda/bin/nvcc -Dsm=120 -Doptimize=fast --prefix /opt/tensorfold -j"$(nproc)" fatbins native && \
+    test -x /opt/tensorfold/native/bin/tensorfold-native
+# libtfgrammar.so (structured output, required tool calls) over xgrammar v0.2.8 at its pinned commit
+ARG XGRAMMAR_REPO=https://github.com/mlc-ai/xgrammar
+ARG XGRAMMAR_TAG=v0.2.8
+ARG XGRAMMAR_REF=97787376faee5ed8466cfad57c99855e4ce2f6aa
+RUN --mount=type=cache,id=tensorfold-zig-global,target=/root/.cache/zig \
+    git clone -q --depth 1 --branch "${XGRAMMAR_TAG}" --recurse-submodules --shallow-submodules "${XGRAMMAR_REPO}" /opt/xgrammar && \
+    test "$(git -C /opt/xgrammar rev-parse HEAD)" = "${XGRAMMAR_REF}" && \
+    cd /tensorfold && /opt/zig/zig build grammar -Dxgrammar=/opt/xgrammar -Doptimize=ReleaseFast --prefix /opt/tensorfold -j"$(nproc)" && \
+    test -s /opt/tensorfold/native/lib/libtfgrammar.so && \
+    mkdir -p /opt/tensorfold/share/doc/tensorfold/LICENSES-grammar && \
+    cp /opt/xgrammar/LICENSE /opt/tensorfold/share/doc/tensorfold/LICENSES-grammar/xgrammar-Apache-2.0.txt && \
+    cp /opt/xgrammar/NOTICE /opt/tensorfold/share/doc/tensorfold/LICENSES-grammar/xgrammar-NOTICE.txt && \
+    cp /opt/xgrammar/3rdparty/dlpack/LICENSE /opt/tensorfold/share/doc/tensorfold/LICENSES-grammar/dlpack-Apache-2.0.txt
+RUN mkdir -p /opt/tensorfold/share/doc/tensorfold && cd /tensorfold && \
+    for f in LICENSE LICENSE.md LICENSES NOTICE THIRD_PARTY_NOTICES.md; do \
+      if [ -e "$f" ]; then cp -a "$f" /opt/tensorfold/share/doc/tensorfold/ || exit 1; fi; done
+
+FROM docker.io/nvidia/cuda:13.3.1-runtime-ubuntu24.04
+RUN apt-get update && \
+    apt-get install -y --no-install-recommends ca-certificates && \
+    rm -rf /var/lib/apt/lists/*
+COPY --from=build /opt/tensorfold /opt/tensorfold
+COPY --from=codecs /opt/codecs/lib/ /opt/tensorfold/native/lib/
+COPY --from=codecs /opt/codecs/doc/ /opt/tensorfold/share/doc/tensorfold/LICENSES-codecs/
+RUN ln -s /opt/tensorfold/native/bin/tensorfold-native /usr/local/bin/tensorfold-native && \
+    tensorfold-native --version && \
+    ls -lh /opt/tensorfold/native/lib/libtfgrammar.so /opt/tensorfold/native/lib/libturbojpeg.so.0* /opt/tensorfold/native/lib/libwebpdecoder.so.3*
+LABEL tf.kernels=embedded tf.sm=120 tf.grammar=xgrammar-v0.2.8 tf.codecs=turbojpeg-3.1.4.1+webp-1.6.0
+ENV CUDA_CACHE_PATH=/cache/nv
+WORKDIR /workspace
